@@ -641,7 +641,7 @@ class TestGemma4VisionSplitRecipe(unittest.TestCase):
         self.assertIn("scale", manifest["boundaries"][0]["observer"])
 
     def test_granularities_keep_distinct_artifact_sets_and_default(self) -> None:
-        """Encoder groups the stack; both and the API default keep their meaning."""
+        """Every granularity keeps its artifact set and manifest composition."""
         split = [
             "vision_patch_embedder",
             "vision_encoder_layer_00",
@@ -663,6 +663,10 @@ class TestGemma4VisionSplitRecipe(unittest.TestCase):
                 ("layer", split),
                 ("both", ["vision_prefill", *split]),
                 ("encoder", encoder),
+                (
+                    "encoder_with_post",
+                    ["vision_patch_embedder", "vision_encoder_with_post"],
+                ),
             ):
                 with self.subTest(tag=tag, granularity=granularity):
                     export_model = FakeExportModel(num_vision_layers=3)
@@ -703,41 +707,87 @@ class TestGemma4VisionSplitRecipe(unittest.TestCase):
                             sorted(p.name for p in out.glob("vision_*.circle")),
                             sorted(f"{stem}.{tag}.circle" for stem in stems),
                         )
+                        self.assertEqual(
+                            [
+                                name
+                                for _, _, name, _ in calls
+                                if name.startswith("vision_")
+                            ],
+                            [f"{stem}.{tag}.circle" for stem in stems],
+                        )
+                        self.assertEqual(
+                            {
+                                p.name
+                                for p in out.glob("*.circle")
+                                if not p.name.startswith("vision_")
+                            },
+                            {
+                                f"token_embedding.{tag}.circle",
+                                f"multimodal_fusion_prefill.{tag}.circle",
+                                f"decoder_layer_prefill_0.{tag}.circle",
+                                f"decoder_layer_decode_0.{tag}.circle",
+                                f"lm_head.{tag}.circle",
+                            },
+                        )
                         for _, _, name, kwargs in calls:
                             if name.startswith("vision_"):
                                 self.assertIs(kwargs["config"], config)
                                 self.assertTrue(kwargs["strict"])
-                        if granularity != "encoder":
+                        self.assertTrue((out / "vision_profile.json").exists())
+                        if granularity in (None, "monolithic"):
+                            self.assertFalse((out / "vision_pipeline.json").exists())
                             continue
                         manifest = json.loads(
                             (out / "vision_pipeline.json").read_text()
                         )
-                        self.assertEqual(manifest["granularity"], "encoder")
-                        self.assertIsNone(manifest["monolithic_artifact"])
+                        self.assertEqual(manifest["granularity"], granularity)
+                        expected_monolithic = (
+                            f"vision_prefill.{tag}.circle"
+                            if granularity == "both"
+                            else None
+                        )
+                        self.assertEqual(
+                            manifest["monolithic_artifact"], expected_monolithic
+                        )
+                        self.assertEqual(
+                            len(manifest["stages"]),
+                            len(stems) - (granularity == "both"),
+                        )
+                        self.assertEqual(
+                            len(manifest["boundaries"]), len(manifest["stages"]) - 1
+                        )
+                        if granularity not in ("encoder", "encoder_with_post"):
+                            continue
+                        stage_ids = (
+                            ["patch_embedder", "encoder_with_post"]
+                            if granularity == "encoder_with_post"
+                            else [
+                                "patch_embedder",
+                                "encoder",
+                                "pooler",
+                                "post_projection",
+                            ]
+                        )
                         self.assertEqual(manifest["schema_version"], 1)
                         self.assertEqual(manifest["artifact_tag"], tag)
                         self.assertEqual(
                             [s["id"] for s in manifest["stages"]],
-                            ["patch_embedder", "encoder", "pooler", "post_projection"],
+                            stage_ids,
                         )
                         self.assertEqual(
                             [s["artifact"] for s in manifest["stages"]],
-                            [f"{stem}.{tag}.circle" for stem in encoder],
+                            [f"{stem}.{tag}.circle" for stem in stems],
                         )
                         self.assertEqual(
                             [
                                 (b["producer"], b["consumer"])
                                 for b in manifest["boundaries"]
                             ],
-                            [
-                                ("patch_embedder", "encoder"),
-                                ("encoder", "pooler"),
-                                ("pooler", "post_projection"),
-                            ],
+                            list(zip(stage_ids, stage_ids[1:])),
                         )
                         stage = manifest["stages"][1]
                         self.assertEqual(stage["num_layers"], 3)
-                        self.assertEqual(stage["kind"], "encoder")
+                        self.assertEqual(stage["kind"], granularity)
                         self.assertNotIn("layer_index", stage)
                         self.assertEqual(
                             [t["name"] for t in stage["inputs"]],
@@ -749,7 +799,27 @@ class TestGemma4VisionSplitRecipe(unittest.TestCase):
                             ],
                         )
                         self.assertEqual(stage["inputs"][0]["shape"], [1, 4, 2])
-                        self.assertEqual(stage["outputs"][0]["shape"], [1, 4, 2])
+                        output = stage["outputs"][0]
+                        self.assertEqual(
+                            output["shape"],
+                            [4, 4] if granularity == "encoder_with_post" else [1, 4, 2],
+                        )
+                        self.assertEqual(
+                            output["name"],
+                            (
+                                "visual_embeds"
+                                if granularity == "encoder_with_post"
+                                else "hidden_states"
+                            ),
+                        )
+                        self.assertEqual(output["compute_dtype"], "float32")
+                        self.assertEqual(stage["inputs"][0]["compute_dtype"], "float32")
+                        boundary = manifest["boundaries"][0]["observer"]
+                        self.assertEqual(boundary["scale"]["values"], [0.25])
+                        self.assertEqual(boundary["zero_point"]["values"], [0])
+                        self.assertEqual(
+                            stage["inputs"][1:], manifest["shared_encoder_inputs"]
+                        )
                         context = torch.load(
                             out / manifest["shared_encoder_inputs_artifact"],
                             weights_only=True,
@@ -769,31 +839,36 @@ class TestGemma4VisionSplitRecipe(unittest.TestCase):
                             )
                         self.assertEqual(manifest["static_profile"]["num_patches"], 4)
 
-    def test_encoder_forwards_spatial_pooling_options(self) -> None:
+    def test_encoder_and_composite_forward_spatial_pooling_options(self) -> None:
         """Encoder granularity retains both configured pooler export policies."""
-        for spatial_pooling in (False, True):
-            with self.subTest(spatial_pooling=spatial_pooling):
-                export_model = FakeExportModel(num_vision_layers=3)
-                with (
-                    tempfile.TemporaryDirectory() as tmpdir,
-                    patch.object(
-                        gemma_export,
-                        "_prepare_gemma4_export_model",
-                        return_value=(export_model, "q"),
-                    ),
-                    patch.object(gemma_export, "_convert_and_save"),
+        for granularity in ("encoder", "encoder_with_post"):
+            for spatial_pooling in (False, True):
+                with self.subTest(
+                    granularity=granularity, spatial_pooling=spatial_pooling
                 ):
-                    gemma_export.export_gemma4_per_layer(
-                        q_model=torch.nn.Identity(),
-                        max_seq_len=4,
-                        output_dir=tmpdir,
-                        model_args=_model_args(),
-                        vision_granularity="encoder",
-                        spatial_pooling=spatial_pooling,
+                    export_model = FakeExportModel(num_vision_layers=3)
+                    with (
+                        tempfile.TemporaryDirectory() as tmpdir,
+                        patch.object(
+                            gemma_export,
+                            "_prepare_gemma4_export_model",
+                            return_value=(export_model, "q"),
+                        ),
+                        patch.object(gemma_export, "_convert_and_save"),
+                    ):
+                        gemma_export.export_gemma4_per_layer(
+                            q_model=torch.nn.Identity(),
+                            max_seq_len=4,
+                            output_dir=tmpdir,
+                            model_args=_model_args(),
+                            vision_granularity=granularity,
+                            spatial_pooling=spatial_pooling,
+                        )
+                    gemma_model = cast(
+                        FakeGemmaModel, export_model.wrapped.model.wrapped
                     )
-                gemma_model = cast(FakeGemmaModel, export_model.wrapped.model.wrapped)
-                vision = cast(FakeVision, gemma_model.vision_tower.wrapped)
-                self.assertIs(vision.last_spatial_pooling, spatial_pooling)
+                    vision = cast(FakeVision, gemma_model.vision_tower.wrapped)
+                    self.assertIs(vision.last_spatial_pooling, spatial_pooling)
 
     def test_invalid_vision_options_fail_before_model_preparation(self) -> None:
         """Invalid split options should fail before loading or wrapping a model."""
@@ -841,7 +916,9 @@ class TestGemma4VisionSplitRecipe(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             config_path = Path(tmpdir) / "export.json"
             config_path.write_text(json.dumps(cfg))
-            cfg = load_recipe_config(config_path, ["export.vision.granularity=encoder"])
+            cfg = load_recipe_config(
+                config_path, ["export.vision.granularity=encoder_with_post"]
+            )
         ctx = RecipeContext(cfg=cfg, adapter=Gemma4Adapter(), model=model)
 
         with patch.object(
@@ -857,7 +934,7 @@ class TestGemma4VisionSplitRecipe(unittest.TestCase):
             model_args=_model_args(),
             prefill_decode=True,
             strict=False,
-            vision_granularity="encoder",
+            vision_granularity="encoder_with_post",
             spatial_pooling=False,
             ple_embedding_format="auto",
             ple_prefill_split=False,

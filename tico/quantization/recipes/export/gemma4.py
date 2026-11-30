@@ -82,7 +82,9 @@ from tico.quantization.wrapq.wrappers.llama.export_adapters import (
 )
 from tico.quantization.wrapq.wrappers.ptq_wrapper import PTQWrapper
 
-_VISION_EXPORT_GRANULARITIES = frozenset({"monolithic", "encoder", "layer", "both"})
+_VISION_EXPORT_GRANULARITIES = frozenset(
+    {"monolithic", "encoder", "encoder_with_post", "layer", "both"}
+)
 _PLE_EMBEDDING_FORMATS = frozenset({"auto", "circle", "pt"})
 
 
@@ -365,6 +367,12 @@ def _save_vision_pipeline_manifest(
     context_artifact: str,
 ) -> None:
     """Write the execution and shared-input contract for split vision graphs."""
+    if granularity == "encoder_with_post":
+        boundary_contracts = bundle.encoder_with_post_boundary_contracts
+    elif granularity == "encoder":
+        boundary_contracts = bundle.encoder_boundary_contracts
+    else:
+        boundary_contracts = bundle.boundary_contracts
     manifest = {
         "schema_version": 1,
         "profile": profile.name,
@@ -402,11 +410,7 @@ def _save_vision_pipeline_manifest(
                 "consumer": boundary.consumer,
                 "observer": _observer_manifest(boundary.observer),
             }
-            for boundary in (
-                bundle.encoder_boundary_contracts
-                if granularity == "encoder"
-                else bundle.boundary_contracts
-            )
+            for boundary in boundary_contracts
         ],
         "stages": stage_artifacts,
     }
@@ -526,17 +530,23 @@ def _export_gemma4_vision_stages(
         bundle.position_embeddings_cos,
         bundle.position_embeddings_sin,
     )
-    encoder_stages = (
-        [
+    encoder_stages: list[tuple[str, str, torch.nn.Module, dict[str, int]]]
+    if granularity in {"encoder", "encoder_with_post"}:
+        encoder_module = (
+            bundle.encoder_with_post
+            if granularity == "encoder_with_post"
+            else bundle.encoder
+        )
+        encoder_stages = [
             (
-                "encoder",
-                "vision_encoder",
-                bundle.encoder,
-                {"num_layers": len(bundle.encoder_layers)},
+                granularity,
+                f"vision_{granularity}",
+                encoder_module,
+                {"num_layers": len(bundle.encoder.layers)},
             )
         ]
-        if granularity == "encoder"
-        else [
+    else:
+        encoder_stages = [
             (
                 f"encoder_layer_{layer_index}",
                 _vision_encoder_stage_stem(layer_index),
@@ -545,7 +555,6 @@ def _export_gemma4_vision_stages(
             )
             for layer_index, layer in enumerate(bundle.encoder_layers)
         ]
-    )
     for stage_id, stem, encoder_stage, metadata in encoder_stages:
         artifact = _circle_name(stem, artifact_tag)
         _convert_and_save(
@@ -558,7 +567,11 @@ def _export_gemma4_vision_stages(
         stage_artifacts.append(
             {
                 "id": stage_id,
-                "kind": "encoder" if granularity == "encoder" else "encoder_layer",
+                "kind": (
+                    granularity
+                    if granularity in {"encoder", "encoder_with_post"}
+                    else "encoder_layer"
+                ),
                 "artifact": artifact,
                 **metadata,
                 "inputs": [
@@ -583,6 +596,42 @@ def _export_gemma4_vision_stages(
                 ],
                 "outputs": [
                     {
+                        "name": (
+                            "visual_embeds"
+                            if granularity == "encoder_with_post"
+                            else "hidden_states"
+                        ),
+                        "shape": (
+                            [profile.num_visual_tokens, text_hidden_size]
+                            if granularity == "encoder_with_post"
+                            else list(hidden_states.shape)
+                        ),
+                        "compute_dtype": str(
+                            pixel_values.dtype
+                            if granularity == "encoder_with_post"
+                            else hidden_states.dtype
+                        ).removeprefix("torch."),
+                    }
+                ],
+            }
+        )
+
+    if granularity != "encoder_with_post":
+        pooler_artifact = _circle_name("vision_pooler", artifact_tag)
+        _convert_and_save(
+            bundle.pooler,
+            (hidden_states,),
+            output_dir / pooler_artifact,
+            strict=strict,
+            config=compile_config,
+        )
+        stage_artifacts.append(
+            {
+                "id": "pooler",
+                "kind": "pooler",
+                "artifact": pooler_artifact,
+                "inputs": [
+                    {
                         "name": "hidden_states",
                         "shape": list(hidden_states.shape),
                         "compute_dtype": str(hidden_states.dtype).removeprefix(
@@ -590,72 +639,49 @@ def _export_gemma4_vision_stages(
                         ),
                     }
                 ],
+                "outputs": [
+                    {
+                        "name": "pooled_hidden_states",
+                        "shape": list(pooled_hidden_states.shape),
+                        "compute_dtype": str(pooled_hidden_states.dtype).removeprefix(
+                            "torch."
+                        ),
+                    }
+                ],
             }
         )
 
-    pooler_artifact = _circle_name("vision_pooler", artifact_tag)
-    _convert_and_save(
-        bundle.pooler,
-        (hidden_states,),
-        output_dir / pooler_artifact,
-        strict=strict,
-        config=compile_config,
-    )
-    stage_artifacts.append(
-        {
-            "id": "pooler",
-            "kind": "pooler",
-            "artifact": pooler_artifact,
-            "inputs": [
-                {
-                    "name": "hidden_states",
-                    "shape": list(hidden_states.shape),
-                    "compute_dtype": str(hidden_states.dtype).removeprefix("torch."),
-                }
-            ],
-            "outputs": [
-                {
-                    "name": "pooled_hidden_states",
-                    "shape": list(pooled_hidden_states.shape),
-                    "compute_dtype": str(pooled_hidden_states.dtype).removeprefix(
-                        "torch."
-                    ),
-                }
-            ],
-        }
-    )
-
-    post_projection_artifact = _circle_name("vision_post_projection", artifact_tag)
-    _convert_and_save(
-        bundle.post_projection,
-        (pooled_hidden_states,),
-        output_dir / post_projection_artifact,
-        strict=strict,
-        config=compile_config,
-    )
-    stage_artifacts.append(
-        {
-            "id": "post_projection",
-            "kind": "post_projection",
-            "artifact": post_projection_artifact,
-            "inputs": [
-                {
-                    "name": "pooled_hidden_states",
-                    "shape": list(pooled_hidden_states.shape),
-                    "compute_dtype": str(pooled_hidden_states.dtype).removeprefix(
-                        "torch."
-                    ),
-                }
-            ],
-            "outputs": [
-                {
-                    "name": "visual_embeds",
-                    "shape": [profile.num_visual_tokens, text_hidden_size],
-                    "compute_dtype": str(pixel_values.dtype).removeprefix("torch."),
-                }
-            ],
-        }
-    )
+        post_projection_artifact = _circle_name("vision_post_projection", artifact_tag)
+        _convert_and_save(
+            bundle.post_projection,
+            (pooled_hidden_states,),
+            output_dir / post_projection_artifact,
+            strict=strict,
+            config=compile_config,
+        )
+        stage_artifacts.append(
+            {
+                "id": "post_projection",
+                "kind": "post_projection",
+                "artifact": post_projection_artifact,
+                "inputs": [
+                    {
+                        "name": "pooled_hidden_states",
+                        "shape": list(pooled_hidden_states.shape),
+                        "compute_dtype": str(pooled_hidden_states.dtype).removeprefix(
+                            "torch."
+                        ),
+                    }
+                ],
+                "outputs": [
+                    {
+                        "name": "visual_embeds",
+                        "shape": [profile.num_visual_tokens, text_hidden_size],
+                        "compute_dtype": str(pixel_values.dtype).removeprefix("torch."),
+                    }
+                ],
+            }
+        )
 
     _save_vision_pipeline_manifest(
         path=output_dir / "vision_pipeline.json",
@@ -1236,9 +1262,10 @@ def export_gemma4_per_layer(
     dynamic token embedding, fixed-slot multimodal fusion, every text decoder
     layer, and final norm/LM head. ``vision_granularity`` selects the existing
     monolithic vision graph, a split patch/encoder-stack/pool/post-projection
-    pipeline (``encoder``), per-layer encoder artifacts (``layer``), or monolithic
-    plus per-layer artifacts (``both``). Split encoders share mask and RoPE inputs instead
-    of embedding duplicate profile tensors.
+    pipeline (``encoder``), patch plus combined encoder/pool/post-projection
+    (``encoder_with_post``), per-layer encoder artifacts (``layer``), or monolithic
+    plus per-layer artifacts (``both``). Split encoders share external mask and
+    RoPE inputs instead of embedding duplicate profile tensors.
 
     When Per-Layer Embeddings are enabled (``hidden_size_per_layer_input > 0``)
     the exporter additionally emits:

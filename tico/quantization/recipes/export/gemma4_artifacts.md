@@ -293,7 +293,7 @@ export:
   artifacts:
     - circle_per_layer
   vision:
-    granularity: encoder    # monolithic | encoder | layer | both
+    granularity: encoder    # monolithic | encoder | encoder_with_post | layer | both
     spatial_pooling: true   # default; applies to e2b_66x36_264 and its geometry alias
 ```
 
@@ -302,14 +302,16 @@ With `spatial_pooling: true`, the 36×66 row-major patch grid is grouped into
 The pooler retains its 280 output slots, frozen activation boundaries and final
 scaling. The default is `true`; set `false` to keep the pooling MatMul. Other
 layouts and quantization policies that require the pooling matrix continue to
-use MatMul. The option applies to all four granularities, including the separate
-pooler graph in `encoder` mode. Integer rounding can differ between target
+use MatMul. The option applies to all five granularities, including the separate
+pooler graph in `encoder` mode and the combined graph in `encoder_with_post`.
+Integer rounding can differ between target
 kernels.
 
 | Granularity | Vision graphs |
 |---|---|
 | `monolithic` | One graph containing patch embedding, all encoder layers, pooling, and post projection. |
 | `encoder` | Four graphs: patch embedder, the complete encoder stack, pooler, and post projection. |
+| `encoder_with_post` | Two graphs: a separate patch embedder, then the complete encoder stack + pooler + entire post projection in one graph. |
 | `layer` | Patch embedder, one graph per encoder layer, pooler, and post projection. |
 | `both` | The `monolithic` and `layer` forms together. It does not add the `encoder` graph. |
 
@@ -334,6 +336,7 @@ come from the loaded model rather than the E2B example values below.
 | `vision_prefill.q.circle` | Monolithic vision tower plus `embed_vision` projection. Input `pixel_values` `[1, 2520, 768]`, output visual tokens `[264, 1536]`. |
 | `vision_patch_embedder.q.circle` | Split stage 1: patch embedding plus the baked positional embedding, output `[1, 2520, 768]`. |
 | `vision_encoder.q.circle` | `encoder` stage 2: all encoder layers in model order in one graph. Inputs are `hidden_states`, `attention_mask`, `position_embeddings_cos`, `position_embeddings_sin`; output `hidden_states` `[1, 2520, 768]`. |
+| `vision_encoder_with_post.q.circle` | `encoder_with_post` stage 2: the complete encoder stack, pooler, and full post projection. Same four encoder inputs; final `visual_embeds` output `[264, 1536]`. |
 | `vision_encoder_layer_00..15.q.circle` | Split stage 2: the 16 vision encoder layers. Each takes `hidden_states` and the three tensors stored in `vision_context.pt`. |
 | `vision_pooler.q.circle` | Split stage 3: pools 2520 patches into 280 soft tokens. |
 | `vision_post_projection.q.circle` | Split stage 4: selects the 264 valid tokens and applies `embed_vision`, output `[264, 1536]`. |
@@ -402,6 +405,64 @@ neighboring serialized boundaries directly chainable without recalibration.
 
 Pooling, padding removal, valid-token selection, standardization, and the final
 projection keep their existing stage responsibilities and model/profile settings.
+
+### Encoder with post projection
+
+`encoder_with_post` exports the patch embedder separately and combines the
+entire encoder stack, pooler, and full post projection into one Circle.
+Select it through YAML (`export.vision.granularity: encoder_with_post`) or the
+existing CLI override:
+
+```bash
+python -m tico.quantization.examples.export \
+  --config tico/quantization/examples/configs/gemma4_export.yaml \
+  --checkpoint ./out/gemma4_quantized/quantized_model.pt \
+  --set export.vision.granularity=encoder_with_post \
+  --output-dir ./out/gemma4_quantized/encoder_with_post_circle_layers
+```
+
+For floating-point export, replace `--checkpoint ...` with `--source model`.
+The same option works with `gemma4_e4b_export.yaml`; dimensions and layer count
+come from the loaded model and static profile. The existing Python and YAML
+defaults remain unchanged.
+
+In a clean output directory, the only vision Circle files are
+`vision_patch_embedder.<tag>.circle` and
+`vision_encoder_with_post.<tag>.circle`, with `<tag>` equal to `q` or `f32`.
+The export also writes `vision_context.pt`, `vision_pipeline.json`, and
+`vision_profile.json`; text, PLE, and other requested artifacts retain their
+existing settings. Export does not remove artifacts from earlier runs.
+
+```text
+vision_patch_embedder(pixel_values)
+  -> hidden_states
+vision_encoder_with_post(hidden_states, attention_mask, position_embeddings_cos, position_embeddings_sin)
+  -> visual_embeds
+```
+
+The four inputs follow the encoder contract above: hidden states `[1, S, H]`,
+mask `[1, 1, S, S]`, and each RoPE tensor `[1, S, D]`. Mask and RoPE remain
+external inputs from `vision_context.pt`. The output is final visual embeddings
+`[V, T]`, where `V` is the valid pooled-token count and `T` the text hidden width.
+The complete post projection retains padded-token removal, reshape, related
+observers, configured standardization, dtype conversion, and `embed_vision`.
+Its output semantics match the existing four-stage and monolithic paths.
+
+The manifest contains exactly two stages, `patch_embedder` and
+`encoder_with_post`, with one artifact boundary connecting them. `num_layers`
+records the whole encoder stack; the four inputs, final output, profile, and
+external context reference describe its contract. Encoder-to-pooler and
+pooler-to-post-projection connections are internal operations. All existing
+frozen observer applications remain, including repeated quantizers at those
+former artifact boundaries. No source observer is recalibrated. Compute/raw
+context dtypes and serialized integer dtype/qparams remain distinct as above.
+
+The existing `StaticGemma4Runtime` debug path constructs a monolithic adapter
+directly and does not consume `vision_pipeline.json`. This option changes saved
+artifact composition without changing that runtime path. Relative to `encoder`,
+vision graph calls decrease from four to two and artifact boundaries from three
+to one. Actual NPU comparisons must measure vision latency, intermediate tensor
+transfer cost, memory, and final visual embedding numerical agreement.
 
 ### Static vision profile ownership
 
