@@ -267,6 +267,32 @@ class MSEObserverTest(unittest.TestCase):
         torch.testing.assert_close(small_scale, large_scale)
         torch.testing.assert_close(small_zp, large_zp, rtol=0, atol=1e-6)
 
+    def test_alternating_search_keeps_selected_zero_point(self) -> None:
+        """Alternating refinement must not discard the incumbent zero-point.
+
+        Regression: on this outlier batch the scale search shrinks the scale
+        so far that the derived zero-point center jumps to 254 and the
+        num_zp_grid window [234, 255] excludes the selected zp=221; without
+        retaining it, alternating search ended at zp=234 with MSE 1.748 —
+        worse than both the plain search and MinMax.
+        """
+        values = torch.tensor(
+            [-55.71969223022461, 9.203100204467773] + [5.9334211349487305] * 100000
+        )
+
+        plain = MSEObserver(name="plain", dtype=UINT8, alternating_search=False)
+        plain.collect(values)
+        plain.compute_qparams()
+
+        alternating = MSEObserver(name="alt", dtype=UINT8, alternating_search=True)
+        alternating.collect(values)
+        alternating.compute_qparams()
+
+        plain_mse = _mean_squared_fake_quant_error(plain, values)
+        alternating_mse = _mean_squared_fake_quant_error(alternating, values)
+        self.assertLessEqual(alternating_mse, plain_mse)
+        self.assertLess(alternating_mse, 1e-3)
+
     def test_constant_zero_batch_yields_valid_degenerate_grid(self) -> None:
         observer = self._uint4()
         observer.collect(torch.zeros(5))

@@ -180,18 +180,17 @@ class MSEObserver(AffineObserverBase):
         batch_min = values.amin(dim=0)
         batch_max = values.amax(dim=0)
 
-        scale, _ = self._search_scale(values, batch_min, batch_max, fixed_zp=None)
+        scale, zp = self._search_scale(values, batch_min, batch_max, fixed_zp=None)
 
         if self.qscheme.is_symmetric():
             return scale, torch.zeros_like(scale)
         if not self.alternating_search:
-            return scale, self._derived_zero_point(batch_min, scale)
+            return scale, zp
 
         for _ in range(self.max_alternating_iters):
-            zp = self._search_zero_point(values, batch_min, scale)
+            zp = self._search_zero_point(values, batch_min, scale, current_zp=zp)
             scale, _ = self._search_scale(values, batch_min, batch_max, fixed_zp=zp)
-        zp = self._search_zero_point(values, batch_min, scale)
-        return scale, zp
+        return scale, self._search_zero_point(values, batch_min, scale, current_zp=zp)
 
     def _channelwise_flat(self, x: torch.Tensor) -> torch.Tensor:
         """Reshape an input to float32 ``[rows, channels]`` for search.
@@ -293,13 +292,22 @@ class MSEObserver(AffineObserverBase):
         values: torch.Tensor,
         batch_min: torch.Tensor,
         scale: torch.Tensor,
+        current_zp: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Grid-search the best integer zero-point per channel at fixed scale.
+
+        The candidate grid is the ``num_zp_grid``-wide neighborhood of the
+        derived zero-point plus, when given, the previously selected
+        zero-point. Retaining that incumbent point makes the step
+        non-increasing even when a scale update moved the derived center
+        outside the incumbent's window.
 
         Args:
             values: Float32 ``[rows, C]`` batch view.
             batch_min: Per-channel batch minimum ``[C]``.
             scale: Per-channel fixed scale ``[C]``.
+            current_zp: Per-channel zero-point of the incumbent candidate to
+                keep in the grid, or ``None`` to search the plain window.
 
         Returns:
             Per-channel float zero-point (integer-valued) ``[C]``.
@@ -311,6 +319,9 @@ class MSEObserver(AffineObserverBase):
             -half, half + 1, device=values.device, dtype=torch.float32
         )
         zps = (init.unsqueeze(1) + offsets.unsqueeze(0)).clamp(qmin, qmax)  # [C, Z]
+        if current_zp is not None:
+            retained = current_zp.to(values.device, torch.float32).clamp(qmin, qmax)
+            zps = torch.cat([zps, retained.unsqueeze(1)], dim=1)  # [C, Z + 1]
         scales = scale.unsqueeze(1).expand_as(zps)
 
         best_idx = self._accumulated_error(values, scales, zps).argmin(dim=1)
