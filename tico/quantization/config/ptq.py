@@ -26,7 +26,7 @@ from typing import (
 )
 
 from tico.quantization.config.base import BaseConfig
-from tico.quantization.config.specs import affine, QuantSpec
+from tico.quantization.config.specs import _resolve_affine_observer, affine, QuantSpec
 from tico.quantization.config.utils import auto_qscheme_for, dtype_is_unsigned
 from tico.quantization.wrapq.dtypes import DType
 from tico.quantization.wrapq.qscheme import QScheme
@@ -161,6 +161,12 @@ def _normalize_overrides(
         context=context,
         current_name=current_name,
     )
+
+    # Observer names are only resolvable in YAML configs; normalize override
+    # leaves written as raw kwargs the same way so a string resolves to the
+    # observer class instead of failing at wrap time.
+    if isinstance(normalized.get("observer"), str):
+        normalized["observer"] = _resolve_affine_observer(normalized["observer"])
 
     local_dtype = normalized.get("dtype", inherited_dtype)
     local_qscheme = normalized.get("qscheme", inherited_qscheme)

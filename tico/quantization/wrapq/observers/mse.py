@@ -395,9 +395,9 @@ class MSEObserver(AffineObserverBase):
                     quantized = quantized.clamp(qmin, qmax)
                     dequantized = (quantized - zps_k) * scales_k
                     accumulated += (rows - dequantized).square().sum(dim=0)
-                error[
-                    channel_start:channel_end, candidate_start:candidate_end
-                ] = accumulated
+                error[channel_start:channel_end, candidate_start:candidate_end] = (
+                    accumulated
+                )
         return error
 
     def _grid_coverage(

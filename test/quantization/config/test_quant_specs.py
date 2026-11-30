@@ -281,6 +281,18 @@ class TestObserverSelection(unittest.TestCase):
         self.assertEqual(spec.kwargs["num_grid"], 40)
         self.assertIs(spec.kwargs["alternating_search"], False)
 
+    def test_override_string_observer_resolves_to_class(self):
+        cfg = PTQConfig(overrides={"act_in": {"observer": "mse", "num_grid": 80}})
+
+        kwargs = cfg.get_kwargs("act_in")
+
+        self.assertIs(kwargs["observer"], MSEObserver)
+        self.assertEqual(kwargs["num_grid"], 80)
+
+    def test_override_unknown_string_observer_raises(self):
+        with self.assertRaisesRegex(ValueError, "Unknown affine observer"):
+            PTQConfig(overrides={"block.proj.act_in": {"observer": "bogus"}})
+
     def test_unknown_observer_raises(self):
         with self.assertRaisesRegex(ValueError, "Unknown affine observer"):
             quant_spec_from_config(
