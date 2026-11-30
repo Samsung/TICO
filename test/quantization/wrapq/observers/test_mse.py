@@ -17,6 +17,7 @@
 import copy
 import unittest
 from typing import Optional
+from unittest import mock
 
 import torch
 
@@ -226,6 +227,45 @@ class MSEObserverTest(unittest.TestCase):
 
         self.assertTrue(torch.equal(large.clip_min_val, small.clip_min_val))
         self.assertTrue(torch.equal(large.clip_max_val, small.clip_max_val))
+
+    def test_candidate_budget_bounds_intermediate_with_many_channels(self) -> None:
+        """Respect ``search_chunk_size`` when channels x candidates exceed it.
+
+        One row across all 64 channels and 80 candidate scales is 5,120
+        elements, so row-only chunking cannot honor a budget of 64. The
+        search must also block the channel/candidate dimensions, and a
+        smaller budget must not change the searched grid.
+        """
+        values = torch.randn(16, 64)
+        shared = dict(
+            dtype=UINT8,
+            qscheme=QScheme.PER_CHANNEL_ASYMM,
+            channel_axis=1,
+            num_grid=80,
+        )
+        small = MSEObserver(name="activation", search_chunk_size=64, **shared)
+        large = MSEObserver(name="activation", search_chunk_size=1 << 20, **shared)
+
+        # The only consumer of the [rows, channels, candidates] intermediate
+        # is the .square() call in _accumulated_error, so spying on it bounds
+        # the peak materialized candidate-error tensor.
+        real_square = torch.Tensor.square
+        peak_elements = 0
+
+        def _spy_square(tensor: torch.Tensor) -> torch.Tensor:
+            nonlocal peak_elements
+            peak_elements = max(peak_elements, tensor.numel())
+            return real_square(tensor)
+
+        with mock.patch.object(torch.Tensor, "square", _spy_square):
+            small.collect(values)
+        self.assertLessEqual(peak_elements, 64)
+
+        large.collect(values)
+        small_scale, small_zp = small.compute_qparams()
+        large_scale, large_zp = large.compute_qparams()
+        torch.testing.assert_close(small_scale, large_scale)
+        torch.testing.assert_close(small_zp, large_zp, rtol=0, atol=1e-6)
 
     def test_constant_zero_batch_yields_valid_degenerate_grid(self) -> None:
         observer = self._uint4()

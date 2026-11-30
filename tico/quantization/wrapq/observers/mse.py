@@ -324,6 +324,12 @@ class MSEObserver(AffineObserverBase):
     ) -> torch.Tensor:
         """Sum squared fake-quantization errors for each candidate column.
 
+        The row, channel and candidate dimensions are blocked so that the
+        intermediate candidate-error tensor never materializes more than
+        ``search_chunk_size`` elements, even when one row across all channel
+        and candidate columns already exceeds the budget. Chunked exact-sum
+        reduction keeps the result unchanged.
+
         Args:
             values: Float32 ``[rows, C]`` batch view.
             scales: Per-channel candidate scales ``[C, K]``.
@@ -333,17 +339,47 @@ class MSEObserver(AffineObserverBase):
             Per-channel summed squared error ``[C, K]``.
         """
         qmin, qmax = self.dtype.qmin, self.dtype.qmax
-        candidates = max(1, scales.shape[0] * scales.shape[1])
-        chunk = max(1, self.search_chunk_size // candidates)
+        channels, candidates = scales.shape
+        budget = self.search_chunk_size
+        # Size the blocks so channel_block * candidate_block <= budget; the
+        # product is <= budget in both regimes: candidates <= budget keeps the
+        # full candidate block and caps channels accordingly, while
+        # candidates > budget keeps a single truncated candidate block.
+        candidate_block = min(candidates, budget)
+        channel_block = min(channels, max(1, budget // candidate_block))
+        row_block = max(1, budget // (channel_block * candidate_block))
         error = torch.zeros_like(scales)
-        for rows in values.split(chunk):
-            rows = rows.unsqueeze(2)  # [n, C, 1]
-            scales_k = scales.unsqueeze(0)  # [1, C, K]
-            zps_k = zps.unsqueeze(0)  # [1, C, K]
-            quantized = torch.round(rows / scales_k) + zps_k
-            quantized = quantized.clamp(qmin, qmax)
-            dequantized = (quantized - zps_k) * scales_k
-            error += (rows - dequantized).square().sum(dim=0)
+        for channel_start in range(0, channels, channel_block):
+            channel_end = min(channel_start + channel_block, channels)
+            values_c = values[:, channel_start:channel_end]
+            for candidate_start in range(0, candidates, candidate_block):
+                candidate_end = min(candidate_start + candidate_block, candidates)
+                scales_k = scales[
+                    channel_start:channel_end, candidate_start:candidate_end
+                ].unsqueeze(
+                    0
+                )  # [1, Cb, Kb]
+                zps_k = zps[
+                    channel_start:channel_end, candidate_start:candidate_end
+                ].unsqueeze(
+                    0
+                )  # [1, Cb, Kb]
+                accumulated = torch.zeros(
+                    channel_end - channel_start,
+                    candidate_end - candidate_start,
+                    dtype=torch.float32,
+                    device=values.device,
+                )
+                for row_start in range(0, values_c.shape[0], row_block):
+                    rows = values_c[row_start : row_start + row_block]
+                    rows = rows.unsqueeze(2)  # [n, Cb, 1]
+                    quantized = torch.round(rows / scales_k) + zps_k
+                    quantized = quantized.clamp(qmin, qmax)
+                    dequantized = (quantized - zps_k) * scales_k
+                    accumulated += (rows - dequantized).square().sum(dim=0)
+                error[
+                    channel_start:channel_end, candidate_start:candidate_end
+                ] = accumulated
         return error
 
     def _grid_coverage(
