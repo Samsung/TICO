@@ -126,8 +126,28 @@ class QuantModuleBase(nn.Module, ABC):
 
         freeze_qparams(self)
 
+    def prepare_stage2(self) -> None:
+        """Run the two-stage calibration boundary over the whole subtree.
+
+        Intended sequence: calibrate, call ``prepare_stage2()``, run a second
+        calibration pass, then call ``freeze_qparams()``. The traversal is
+        model-agnostic and defaults to a no-op.
+        """
+        from tico.quantization.wrapq.lifecycle import prepare_stage2
+
+        prepare_stage2(self)
+
     def _prepare_calibration(self) -> None:
         """Observe local deterministic parameters after the common reset."""
+
+    def _prepare_stage2(self) -> None:
+        """React to the two-stage calibration boundary for this module.
+
+        The lifecycle walker calls this once per module per ``prepare_stage2()``
+        traversal, after every owned observer was notified. Implementations may
+        prepare local second-pass state; they must not derive or install final
+        qparams, which stays the exclusive job of ``freeze_qparams()``.
+        """
 
     def local_observer_groups(self) -> dict[str, tuple[ObserverBase, ...]]:
         """Declare required sites and optional execution capabilities."""
@@ -244,10 +264,14 @@ class QuantModuleBase(nn.Module, ABC):
         ):
             missing_keys.remove(prefix + "_extra_state")
 
-    def _fq(self, x: torch.Tensor, obs: ObserverBase) -> torch.Tensor:
-        """Fake-quant or collect."""
+    def _fq(self, x: torch.Tensor, obs: ObserverBase, **kwargs: Any) -> torch.Tensor:
+        """Fake-quant or collect.
+
+        ``kwargs`` carry optional collection context forwarded to
+        ``obs.collect()`` in CALIB mode; QUANT and NO_QUANT ignore them.
+        """
         if self._mode is Mode.CALIB:
-            obs.collect(x.detach())
+            obs.collect(x.detach(), **kwargs)
             return x
         if self._mode is Mode.QUANT:
             return obs.fake_quant(x)

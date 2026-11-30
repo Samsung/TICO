@@ -86,6 +86,14 @@ reject with migration guidance. Exporters read `require_frozen()` snapshots;
 profile-generated constants use separate local observers. They never recalibrate
 source-model sites.
 
+Two-stage calibration adds one optional boundary between the calibration passes.
+`prepare_stage2()` walks the same inventory as `freeze_qparams()`, notifying each
+observer's `prepare_stage2()` and each wrapper's `_prepare_stage2()` hook. Both
+default to no-ops and only notify, so observers that refine grids from an
+intermediate candidate can use the second pass while every other model is
+unaffected. `freeze_qparams()` alone derives and installs final qparams.
+`PTQQuantizer.prepare_stage2()` exposes the boundary for recipe drivers.
+
 ### Conditional capabilities
 
 Conditional subtree declarations identify owner-relative registration paths, for

@@ -63,3 +63,27 @@ class PTQQuantizer(BaseQuantizer):
 
         freeze_qparams(model)
         return model
+
+    @torch.no_grad()
+    def prepare_stage2(self, model):
+        """Notify every wrapper and observer that stage 2 of calibration starts.
+
+        Use this only for observers that refine their statistics between two
+        calibration passes. The intended sequence is::
+
+            model = quantizer.prepare(model)
+            # stage 1 calibration forward passes
+            ...
+            quantizer.prepare_stage2(model)
+            # second calibration forward passes
+            ...
+            model = quantizer.convert(model)
+
+        The call is explicit and never triggered implicitly; it only propagates
+        the boundary and changes nothing by default. The caller runs its own
+        stage-2 forward passes afterwards.
+        """
+        from tico.quantization.wrapq.lifecycle import prepare_stage2
+
+        prepare_stage2(model)
+        return model

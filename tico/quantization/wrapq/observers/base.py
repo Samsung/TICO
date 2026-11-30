@@ -12,9 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import functools
+import inspect
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, replace
-from typing import Any, Optional, Tuple
+from typing import Any, cast, Optional, Tuple
 
 import torch
 import torch.nn as nn
@@ -25,6 +27,23 @@ from tico.quantization.wrapq.qscheme import QScheme
 
 class ObserverNotReadyError(RuntimeError):
     """A required observation or semantic extent is missing."""
+
+
+@functools.lru_cache(maxsize=None)
+def _update_stats_accepts_context(update_stats) -> bool:
+    """Return whether ``update_stats`` declares a ``**kwargs`` parameter.
+
+    ``ObserverBase.collect()`` forwards context keywords only to
+    implementations that accept them and drops them otherwise.
+    """
+    try:
+        parameters = inspect.signature(update_stats).parameters
+    except (TypeError, ValueError):
+        return False
+    return any(
+        parameter.kind is inspect.Parameter.VAR_KEYWORD
+        for parameter in parameters.values()
+    )
 
 
 @dataclass(frozen=True)
@@ -196,7 +215,7 @@ class ObserverBase(nn.Module, ABC):
         """
         raise NotImplementedError
 
-    def collect(self, x: torch.Tensor) -> None:
+    def collect(self, x: torch.Tensor, **kwargs: Any) -> None:
         """Observe shape and update statistics when collection is enabled.
 
         Frozen observers ignore collection; restored statistics that require
@@ -204,6 +223,12 @@ class ObserverBase(nn.Module, ABC):
         record shape even when numerical collection is disabled by an import.
         Empty inputs never update statistics; only imported per-channel state
         learns semantic extent from them.
+
+        Keyword arguments carry optional collection context for observers that
+        need it. They reach ``_update_stats()`` only while numerical collection
+        is enabled and only when the implementation declares ``**kwargs``;
+        otherwise they are dropped, so existing one-argument observers need no
+        changes. Context keys are defined by the calling wrappers, never here.
 
         Subclasses implement ``_update_stats()`` rather than overriding this gate.
         """
@@ -222,7 +247,12 @@ class ObserverBase(nn.Module, ABC):
         # Imported locks suppress statistics, but still need the site's extent.
         self.observe_shape(x.shape)
         if self.enabled:
-            self._update_stats(x)
+            if kwargs and _update_stats_accepts_context(type(self)._update_stats):
+                # Context-aware overrides widen this hook with **kwargs; the
+                # acceptance probe above guarantees the call below is valid.
+                cast(Any, self._update_stats)(x, **kwargs)
+            else:
+                self._update_stats(x)
 
     @abstractmethod
     def _update_stats(self, x: torch.Tensor) -> None:
@@ -230,8 +260,24 @@ class ObserverBase(nn.Module, ABC):
 
         ``collect()`` supplies a nonempty tensor only when collection is enabled.
         Stateless observers may implement this hook as a no-op.
+
+        Context-aware implementations may widen this hook with ``**kwargs`` to
+        receive the collection context forwarded by ``collect()``;
+        one-argument implementations remain valid and simply do not receive it.
         """
         raise NotImplementedError
+
+    def prepare_stage2(self) -> None:
+        """Notify this observer that a two-stage calibration is about to start.
+
+        The lifecycle walker calls this on every observer between the first
+        calibration pass and the second one. Implementations that refine their
+        statistics or grids from an intermediate candidate may do so here.
+
+        The hook must not derive or install final qparams and must not freeze;
+        that remains the exclusive job of ``freeze_qparams()``. It is safe to
+        call repeatedly and before any calibration has happened.
+        """
 
     @abstractmethod
     def fake_quant(self, x: torch.Tensor) -> torch.Tensor:

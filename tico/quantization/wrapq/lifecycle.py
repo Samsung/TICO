@@ -48,10 +48,11 @@ def _modules(root: nn.Module) -> list[QuantModuleBase]:
         if (
             cls.enable_calibration is not QuantModuleBase.enable_calibration
             or cls.freeze_qparams is not QuantModuleBase.freeze_qparams
+            or cls.prepare_stage2 is not QuantModuleBase.prepare_stage2
         ):
             raise RuntimeError(
                 f"{cls.__name__}: migrate lifecycle overrides to local "
-                "_prepare_calibration/_validate_freeze hooks."
+                "_prepare_calibration/_prepare_stage2/_validate_freeze hooks."
             )
     return modules
 
@@ -334,6 +335,29 @@ def freeze_qparams(root: nn.Module) -> None:
             module._mode, module._ready_capabilities = mode, capabilities
             module._conditional_unavailable = unavailable
         raise
+
+
+def prepare_stage2(root: nn.Module) -> None:
+    """Propagate the two-stage calibration boundary over the wrapper tree.
+
+    Intended sequence: stage-1 calibration passes, ``prepare_stage2()``, a
+    second calibration pass, then ``freeze_qparams()``. This walker uses the
+    same module/observer inventory as ``freeze_qparams()`` and only notifies:
+    every owned observer receives ``prepare_stage2()`` and every wrapper
+    receives ``_prepare_stage2()``. Both hooks default to no-ops, so models
+    that never use the protocol are untouched.
+
+    Nothing is derived, installed or frozen, and no mode or statistics change;
+    deriving and installing final qparams stays the exclusive job of
+    ``freeze_qparams()``. The call is safe to repeat and safe before any
+    calibration.
+    """
+    modules = _modules(root)
+    _, _, observers, _ = _inventory(root, modules)
+    for observer in observers:
+        observer.prepare_stage2()
+    for module in modules:
+        module._prepare_stage2()
 
 
 def validate_frozen_model(root: nn.Module) -> None:
