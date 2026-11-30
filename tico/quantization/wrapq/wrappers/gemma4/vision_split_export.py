@@ -302,6 +302,45 @@ class Gemma4VisionEncoderExportAdapter(nn.Module):
         )
 
 
+class Gemma4VisionEncoderWithPostExportAdapter(nn.Module):
+    """Export the encoder, pooler, and complete post-projection as one graph.
+
+    The prepared split components retain all existing quantization operations,
+    including the frozen observers on either side of their former artifact
+    boundaries. Only the participating components are registered; context stays
+    external and no monolithic model or encoder template is owned by this stage.
+    Capability checks remain at the component entrypoints.
+    """
+
+    def __init__(
+        self,
+        encoder: nn.Module,
+        pooler: nn.Module,
+        post_projection: nn.Module,
+    ) -> None:
+        super().__init__()
+        self.encoder = encoder
+        self.pooler = pooler
+        self.post_projection = post_projection
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        attention_mask: torch.Tensor,
+        position_embeddings_cos: torch.Tensor,
+        position_embeddings_sin: torch.Tensor,
+    ) -> torch.Tensor:
+        """Return final visual embeddings from external encoder inputs."""
+        hidden_states = self.encoder(
+            hidden_states,
+            attention_mask,
+            position_embeddings_cos,
+            position_embeddings_sin,
+        )
+        pooled_hidden_states = self.pooler(hidden_states)
+        return self.post_projection(pooled_hidden_states)
+
+
 class Gemma4VisionPostProjectionExportAdapter(nn.Module):
     """Export static pool-output finalization and text-width projection.
 
@@ -459,6 +498,7 @@ class Gemma4VisionSplitExportBundle:
     patch_embedder: nn.Module
     encoder_layers: tuple[nn.Module, ...]
     encoder: Gemma4VisionEncoderExportAdapter
+    encoder_with_post: Gemma4VisionEncoderWithPostExportAdapter
     pooler: nn.Module
     post_projection: nn.Module
     attention_mask: torch.Tensor
@@ -466,6 +506,7 @@ class Gemma4VisionSplitExportBundle:
     position_embeddings_sin: torch.Tensor
     boundary_contracts: tuple[Gemma4VisionBoundaryContract, ...]
     encoder_boundary_contracts: tuple[Gemma4VisionBoundaryContract, ...]
+    encoder_with_post_boundary_contracts: tuple[Gemma4VisionBoundaryContract, ...]
 
 
 def build_gemma4_vision_split_export_bundle(
@@ -492,7 +533,8 @@ def build_gemma4_vision_split_export_bundle(
 
     Returns:
         A bundle containing the existing monolithic module, the whole encoder
-        stack, one module per encoder layer, and shared external context tensors.
+        stack, the encoder with its pooler and complete post-projection, one
+        module per encoder layer, and shared external context tensors.
     """
     monolithic = build_gemma4_vision_prefill_export_module(
         wrapped_model,
@@ -651,11 +693,26 @@ def build_gemma4_vision_split_export_bundle(
         capability_owner=wrapped_model,
     )
 
+    encoder_with_post = Gemma4VisionEncoderWithPostExportAdapter(
+        encoder_stage,
+        pooler_export,
+        post_projection,
+    )
+    encoder_with_post_boundary_contracts = (
+        Gemma4VisionBoundaryContract(
+            name="patch_embedder_to_encoder_with_post",
+            producer="patch_embedder",
+            consumer="encoder_with_post",
+            observer=encoder.obs_act_in,
+        ),
+    )
+
     return Gemma4VisionSplitExportBundle(
         monolithic=monolithic,
         patch_embedder=patch_stage,
         encoder_layers=tuple(layer_stages),
         encoder=encoder_stage,
+        encoder_with_post=encoder_with_post,
         pooler=pooler_export,
         post_projection=post_projection,
         attention_mask=encoder.attention_mask_template.detach().clone(),
@@ -667,4 +724,5 @@ def build_gemma4_vision_split_export_bundle(
         ),
         boundary_contracts=tuple(boundary_contracts),
         encoder_boundary_contracts=encoder_boundary_contracts,
+        encoder_with_post_boundary_contracts=encoder_with_post_boundary_contracts,
     )
