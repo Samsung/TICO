@@ -46,11 +46,34 @@ class _ExplicitPLEStage(torch.nn.Module):
 
 @unittest.skipUnless(_has_gemma4(), "transformers Gemma4 modules are required")
 class TestStaticGemma4SplitPLE(unittest.TestCase):
-    def assert_caches_close(self, runtime, expected):
+    def assert_caches_close(self, runtime, expected, *, producer_rows=None):
+        """Compare layer caches with an exact producer-prefix row boundary.
+
+        ``producer_rows`` is the number of leading K-axis rows written by the
+        producer's original S-token execution; those stay bit-identical.
+        Later rows are written by the single-token finalize/decode consumers,
+        whose GEMM reduction order may round differently across platforms —
+        the same roundoff the three-path logits tolerance allows. ``None``
+        requires every row to be bit-identical.
+        """
         for cache, (key, value) in zip(runtime.layer_caches, expected):
-            # The producer prefix always has the original S-token execution.
-            torch.testing.assert_close(cache.past_k, key, atol=0, rtol=0)
-            torch.testing.assert_close(cache.past_v, value, atol=0, rtol=0)
+            if producer_rows is None:
+                torch.testing.assert_close(cache.past_k, key, atol=0, rtol=0)
+                torch.testing.assert_close(cache.past_v, value, atol=0, rtol=0)
+                continue
+            for actual, ref in ((cache.past_k, key), (cache.past_v, value)):
+                torch.testing.assert_close(
+                    actual[:, :, :producer_rows, :],
+                    ref[:, :, :producer_rows, :],
+                    atol=0,
+                    rtol=0,
+                )
+                torch.testing.assert_close(
+                    actual[:, :, producer_rows:, :],
+                    ref[:, :, producer_rows:, :],
+                    atol=1e-5,
+                    rtol=1e-5,
+                )
 
     def _compare_three_paths(self, *, length, quantized=False, visual_tokens=0):
         runtime = fixture.make_runtime(quantized=quantized, visual_tokens=visual_tokens)
@@ -65,6 +88,10 @@ class TestStaticGemma4SplitPLE(unittest.TestCase):
             full_hidden = last_hidden[-1]
             expected_cache = fixture.cache_snapshot(runtime)
             self.assertEqual(runtime.past_len, length)
+            # The finalize/decode consumers start at the last prompt token's
+            # physical slot; everything before it is the producer's S-token
+            # execution and must stay bit-identical across the three paths.
+            producer_rows = length - 1
             continuation = []
             for token in (17, 8, 29)[: min(3, 9 - length)]:
                 result = runtime.decode_one(torch.tensor([[token]]))
@@ -86,14 +113,18 @@ class TestStaticGemma4SplitPLE(unittest.TestCase):
                 torch.testing.assert_close(
                     last_hidden[-1], full_hidden, atol=1e-5, rtol=1e-5
                 )
-                self.assert_caches_close(runtime, expected_cache)
+                self.assert_caches_close(
+                    runtime, expected_cache, producer_rows=producer_rows
+                )
                 self.assertEqual(runtime.past_len, length)
                 for token, expected_logits, cache, past_len in continuation:
                     actual = runtime.decode_one(torch.tensor([[token]]))
                     torch.testing.assert_close(
                         actual, expected_logits, atol=1e-5, rtol=1e-5
                     )
-                    self.assert_caches_close(runtime, cache)
+                    self.assert_caches_close(
+                        runtime, cache, producer_rows=producer_rows
+                    )
                     self.assertEqual(runtime.past_len, past_len)
         handle.remove()
         if quantized:
