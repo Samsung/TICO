@@ -65,26 +65,33 @@ def _has_gemma4_vision() -> bool:
 class TinyVisionOwner(QuantModuleBase):
     """Own production vision wrappers without allocating a language model."""
 
-    def __init__(self):
+    def __init__(self, *, vision_config=None, qcfg=None):
         from transformers.models.gemma4.configuration_gemma4 import Gemma4VisionConfig
         from transformers.models.gemma4.modeling_gemma4 import Gemma4VisionModel
 
-        qcfg = PTQConfig(activation=affine(DType.int(16)), weight=affine(DType.int(16)))
+        if qcfg is None:
+            qcfg = PTQConfig(
+                activation=affine(DType.int(16)), weight=affine(DType.int(16))
+            )
         super().__init__(qcfg)
-        config = Gemma4VisionConfig(
-            hidden_size=8,
-            intermediate_size=16,
-            num_hidden_layers=2,
-            num_attention_heads=2,
-            num_key_value_heads=2,
-            head_dim=4,
-            patch_size=1,
-            position_embedding_size=8,
-            pooling_kernel_size=2,
-            attention_dropout=0.0,
-            use_clipped_linears=False,
-            rope_parameters={"rope_type": "default", "rope_theta": 100.0},
-            standardize=True,
+        config = (
+            vision_config
+            if vision_config is not None
+            else Gemma4VisionConfig(
+                hidden_size=8,
+                intermediate_size=16,
+                num_hidden_layers=2,
+                num_attention_heads=2,
+                num_key_value_heads=2,
+                head_dim=4,
+                patch_size=1,
+                position_embedding_size=8,
+                pooling_kernel_size=2,
+                attention_dropout=0.0,
+                use_clipped_linears=False,
+                rope_parameters={"rope_type": "default", "rope_theta": 100.0},
+                standardize=True,
+            )
         )
         config._attn_implementation = "eager"
         fp_vision = Gemma4VisionModel(config).eval()

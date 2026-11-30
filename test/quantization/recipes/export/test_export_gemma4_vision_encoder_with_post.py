@@ -28,14 +28,19 @@ import torch
 
 from circle_schema import circle as circle_schema
 from tico.circle import CircleDocument
-from tico.circle.runtime import ExecutionMode, run_circle
+from tico.circle.runtime import CircleReferenceRuntime, ExecutionMode, run_circle
 from tico.quantization.recipes.export.gemma4 import _export_gemma4_vision_stages
+from tico.quantization.wrapq.dtypes import DType
 from tico.quantization.wrapq.wrappers.gemma4.static_vision_profile import (
+    DEFAULT_GEMMA4_STATIC_VISION_PROFILE,
     Gemma4StaticVisionProfile,
+    get_gemma4_static_vision_profile,
 )
 from tico.quantization.wrapq.wrappers.gemma4.vision_split_export import (
     build_gemma4_vision_split_export_bundle,
 )
+
+from test.quantization.quant_spec_helpers import make_affine_ptq_config
 
 try:
     from quantization.recipes.export import (
@@ -65,7 +70,7 @@ def _profile():
     encoder_test._has_gemma4_vision(), "transformers Gemma4 vision is unavailable"
 )
 class TestGemma4VisionEncoderWithPostExport(unittest.TestCase):
-    """Reuse the real two-layer fixture and its frozen-state comparison helpers."""
+    """Exercise real vision fixtures and their frozen-state comparison helpers."""
 
     _assert_observer_state = (
         encoder_test.TestGemma4VisionEncoderExport._assert_observer_state
@@ -89,6 +94,178 @@ class TestGemma4VisionEncoderWithPostExport(unittest.TestCase):
         self._assert_observer_state(before, model)
         # Include the prepared profile observers when checking execution/export.
         return model, bundle, pixels, encoder_test._observer_state(model)
+
+    def _build_spatial(self, *, quantized):
+        """Keep the supported geometry while shrinking only the real encoder."""
+        from transformers.models.gemma4.configuration_gemma4 import Gemma4VisionConfig
+
+        profile = get_gemma4_static_vision_profile(DEFAULT_GEMMA4_STATIC_VISION_PROFILE)
+        config = Gemma4VisionConfig(
+            hidden_size=4,
+            intermediate_size=8,
+            num_hidden_layers=1,
+            num_attention_heads=1,
+            num_key_value_heads=1,
+            head_dim=4,
+            patch_size=profile.patch_size,
+            position_embedding_size=max(
+                profile.patch_grid_height, profile.patch_grid_width
+            ),
+            pooling_kernel_size=profile.pooling_kernel_size,
+            attention_dropout=0.0,
+            use_clipped_linears=False,
+            rope_parameters={"rope_type": "default", "rope_theta": 100.0},
+            standardize=True,
+        )
+        profile.validate(vision_config=config)
+        torch.manual_seed(17)
+        # The standalone spatial-pooler test uses this scalar INT16 policy;
+        # its generated pooling-weight grid preserves the coefficient exactly.
+        model = encoder_test.TinyVisionOwner(
+            vision_config=config,
+            qcfg=make_affine_ptq_config(dtype=DType.int(16)),
+        ).eval()
+        pixels = torch.rand(1, profile.num_patches, profile.patch_vector_size)
+        pixels[:, profile.num_valid_patches :] = 0
+        positions = profile.build_image_position_ids()
+        if quantized:
+            model.enable_calibration()
+            with torch.no_grad():
+                model(pixels, positions)
+            model.freeze_qparams()
+        before = encoder_test._observer_state(model)
+        bundle = build_gemma4_vision_split_export_bundle(
+            model,
+            pixel_position_ids=positions,
+            output_dtype=pixels.dtype,
+            spatial_pooling=True,
+        )
+        for stage in (
+            bundle.monolithic,
+            bundle.patch_embedder,
+            bundle.encoder_with_post,
+        ):
+            stage.eval()
+        self._assert_observer_state(before, model)
+        return model, bundle, pixels, profile
+
+    def _assert_spatial_circle_matches_pipeline(self, *, quantized):
+        """Execute actual AveragePool through the full tail, including padding/std.
+
+        Frozen INT16 runs in reference FAKE_QUANTIZE mode, not a native integer
+        or NPU backend. Compare serialized graphs on the same reference runtime;
+        eager kernels can accumulate rounding across several quantized stages.
+        """
+        with torch.no_grad():
+            model, bundle, pixels, profile = self._build_spatial(quantized=quantized)
+            pooler = bundle.pooler.wrapped
+            self.assertIsNotNone(pooler.spatial_profile)
+            self.assertEqual(pooler.spatial_profile, profile)
+            self.assertEqual(bundle.encoder.quantized, quantized)
+            if quantized:
+                for observer in (
+                    pooler.obs_act_in,
+                    pooler.obs_pool_in,
+                    pooler.obs_pool_matmul_out,
+                    pooler.obs_pool_out,
+                ):
+                    state = observer.require_frozen()
+                    self.assertEqual(observer.dtype, DType.int(16))
+                    self.assertIsNone(observer.channel_axis)
+                    self.assertEqual(state.kind, "affine")
+                    self.assertTrue(state.fake_quant_enabled)
+                self.assertTrue(
+                    pooler.obs_pool_weight.require_frozen().fake_quant_enabled
+                )
+                torch.testing.assert_close(
+                    pooler.obs_pool_weight.fake_quant(pooler.pool_weights),
+                    pooler.pool_weights,
+                    rtol=0,
+                    atol=0,
+                )
+            before = encoder_test._observer_state(model)
+            hidden = bundle.patch_embedder(pixels)
+            context = encoder_test._context(bundle)
+            encoded = bundle.encoder(hidden, *context)
+            pooled = bundle.pooler(encoded)
+            self.assertEqual(
+                pooled.shape,
+                (1, profile.max_soft_tokens, model.vision_tower.config.hidden_size),
+            )
+            self.assertEqual(
+                torch.count_nonzero(pooled[:, profile.num_visual_tokens :]).item(), 0
+            )
+            expected = bundle.post_projection(pooled)
+            torch.testing.assert_close(
+                expected, bundle.monolithic(pixels), rtol=0, atol=0
+            )
+            args = (hidden, *context)
+            torch.testing.assert_close(
+                bundle.encoder_with_post(*args), expected, rtol=0, atol=0
+            )
+            converted = tico.convert(bundle.encoder_with_post, args, strict=False)
+            document = CircleDocument.from_bytes(converted.circle_binary)
+            document.verify()
+            runtime = CircleReferenceRuntime(document)
+            program = runtime.program
+            self.assertEqual(
+                [op.name for op in program.operators].count("AVERAGE_POOL_2D"), 1
+            )
+            average_pool = next(
+                op for op in program.operators if op.name == "AVERAGE_POOL_2D"
+            )
+            self.assertEqual(
+                (average_pool.options.filterHeight, average_pool.options.filterWidth),
+                (1, profile.pooling_kernel_size**2),
+            )
+            if quantized:
+                for index in (
+                    average_pool.inputs[0],
+                    average_pool.outputs[0],
+                    program.outputs[0],
+                ):
+                    self.assertEqual(program.tensor(index).dtype, np.dtype(np.int16))
+            mode = ExecutionMode.FAKE_QUANTIZE if quantized else ExecutionMode.NATIVE
+            actual = runtime.run(args, mode=mode).outputs[0]
+            self.assertEqual(actual.shape, (profile.num_visual_tokens, 4))
+            self.assertEqual(actual.dtype, np.dtype(np.float32))
+            # The patch stage is shared. Convert only the three existing stages
+            # after it, keeping the reference comparison checkpoint-free.
+            split_result = hidden.numpy()
+            for index, (stage, example_inputs) in enumerate(
+                (
+                    (bundle.encoder, args),
+                    (bundle.pooler, (encoded,)),
+                    (bundle.post_projection, (pooled,)),
+                )
+            ):
+                split_circle = tico.convert(stage, example_inputs, strict=False)
+                split_document = CircleDocument.from_bytes(split_circle.circle_binary)
+                split_document.verify()
+                split_runtime = CircleReferenceRuntime(split_document)
+                if index == 1:
+                    self.assertIn(
+                        "AVERAGE_POOL_2D",
+                        [op.name for op in split_runtime.program.operators],
+                    )
+                split_inputs = (
+                    (split_result, *context) if index == 0 else (split_result,)
+                )
+                split_result = split_runtime.run(split_inputs, mode=mode).outputs[0]
+            np.testing.assert_allclose(actual, split_result, rtol=1e-5, atol=1e-5)
+            if not quantized:
+                np.testing.assert_allclose(
+                    actual, expected.numpy(), rtol=1e-5, atol=1e-5
+                )
+            self._assert_observer_state(before, model)
+
+    def test_float_circle_uses_spatial_average_pool(self):
+        """Default geometry must export and execute AveragePool in the composite."""
+        self._assert_spatial_circle_matches_pipeline(quantized=False)
+
+    def test_int16_circle_uses_spatial_average_pool(self):
+        """Scalar frozen INT16 must activate AveragePool and run FAKE_QUANTIZE."""
+        self._assert_spatial_circle_matches_pipeline(quantized=True)
 
     def test_eager_matches_four_stages_and_monolithic_with_padding_and_standardization(
         self,
