@@ -55,10 +55,10 @@ class TestQuantSiLU(unittest.TestCase):
     def test_uses_quantized_input_for_mul(self):
         x = torch.tensor([-2.0, -0.5, 0.5, 3.0])
 
-        def fake_fq(tensor, obs):
+        def fake_fq(x, obs, **kwargs):
             if obs is self.qsilu.obs_act_in:
-                return torch.zeros_like(tensor)
-            return tensor
+                return torch.zeros_like(x)
+            return x
 
         self.qsilu._fq = fake_fq  # type: ignore[method-assign]
 
