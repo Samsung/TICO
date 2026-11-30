@@ -49,9 +49,11 @@ class MSEObserver(AffineObserverBase):
 
     The scale search evaluates ``num_grid`` candidates ``alpha * base_scale``
     with ``alpha`` in ``(0, 1]``, where ``base_scale`` comes from the batch
-    min/max. The zero-point of each scale candidate is derived from the batch
-    minimum, so the ``alpha = 1`` candidate is exactly the MinMax grid and the
-    searched grid is never worse than MinMax on the batch being searched.
+    min/max anchored at zero, matching the zero-including range policy of
+    ``AffineObserverBase._derive_grid()``. The zero-point of each scale
+    candidate is derived from the anchored batch minimum, so the ``alpha = 1``
+    candidate is exactly the MinMax grid and the searched grid is never worse
+    than MinMax on the batch being searched.
 
     For asymmetric schemes with ``alternating_search=True``, the batch
     candidate is refined by alternating an integer zero-point search (a
@@ -177,8 +179,13 @@ class MSEObserver(AffineObserverBase):
             per-tensor schemes).
         """
         values = self._channelwise_flat(x)
-        batch_min = values.amin(dim=0)
-        batch_max = values.amax(dim=0)
+        # Anchor batch stats at zero so the asymmetric candidate range matches
+        # the zero-including policy of AffineObserverBase._derive_grid(); this
+        # keeps the alpha = 1 candidate equal to the MinMax grid. The clamp is
+        # a no-op for symmetric schemes, whose max-abs base scale and zp = 0
+        # are unchanged.
+        batch_min = values.amin(dim=0).clamp(max=0)
+        batch_max = values.amax(dim=0).clamp(min=0)
 
         scale, zp = self._search_scale(values, batch_min, batch_max, fixed_zp=None)
 

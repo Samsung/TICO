@@ -16,7 +16,7 @@
 
 import copy
 import unittest
-from typing import Optional
+from typing import Any, Optional
 from unittest import mock
 
 import torch
@@ -292,6 +292,48 @@ class MSEObserverTest(unittest.TestCase):
         alternating_mse = _mean_squared_fake_quant_error(alternating, values)
         self.assertLessEqual(alternating_mse, plain_mse)
         self.assertLess(alternating_mse, 1e-3)
+
+    def test_zero_outside_range_does_not_break_minmax_floor(self) -> None:
+        """Zero-excluded data must follow the affine base zero-inclusion policy.
+
+        Regression: the unanchored asymmetric base scale searched only up to
+        (max - min) / (qmax - qmin), so the alpha = 1 candidate was NOT the
+        MinMax grid; positive-only data was clipped or collapsed to zero.
+        """
+        positive = torch.rand(4096) + 1.0
+        cases: tuple[tuple[str, torch.Tensor, dict[str, Any]], ...] = (
+            ("rand in [1, 2]", positive, {}),
+            ("positive constant", torch.full((32,), 0.25), {}),
+            ("negative constant", torch.full((32,), -0.25), {}),
+            (
+                "positive per-channel",
+                (torch.rand(512, 8) + 1.0)
+                * torch.tensor([1.0, 2.0, 3.0, 0.5, 0.2, 1.0, 4.0, 0.1]),
+                {
+                    "qscheme": QScheme.PER_CHANNEL_ASYMM,
+                    "channel_axis": 1,
+                },
+            ),
+        )
+        for label, values, scheme in cases:
+            with self.subTest(case=label):
+                minmax = self._minmax(dtype=UINT8, **scheme)
+                minmax.collect(values)
+                minmax.compute_qparams()
+
+                observer = MSEObserver(name="activation", dtype=UINT8, **scheme)
+                observer.collect(values)
+                observer.compute_qparams()
+
+                minmax_mse = _mean_squared_fake_quant_error(minmax, values)
+                mse = _mean_squared_fake_quant_error(observer, values)
+                self.assertLessEqual(mse, minmax_mse)
+
+        quantized = torch.full((32,), 0.25)
+        observer = MSEObserver(name="activation", dtype=UINT8)
+        observer.collect(quantized)
+        observer.compute_qparams()
+        self.assertFalse(bool(torch.all(observer.fake_quant(quantized.clone()) == 0)))
 
     def test_constant_zero_batch_yields_valid_degenerate_grid(self) -> None:
         observer = self._uint4()
