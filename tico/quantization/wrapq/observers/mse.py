@@ -26,8 +26,9 @@ from tico.quantization.wrapq.observers.affine_base import AffineObserverBase
 from tico.quantization.wrapq.qscheme import QScheme
 from tico.quantization.wrapq.utils.reduce_utils import channelwise_minmax
 
-# Guards the base-scale division for constant calibration batches. The final
-# scale floor is applied later by ``AffineObserverBase._derive_grid``.
+# Guards the base-scale division for constant calibration batches. Candidate
+# grids are scored through ``AffineObserverBase._derive_grid``, which applies
+# the final scale floor during both the search and freezing.
 _BASE_SCALE_EPS = 1e-12
 
 
@@ -158,46 +159,115 @@ class MSEObserver(AffineObserverBase):
         self.min_val = torch.minimum(self.min_val, curr_min)
         self.max_val = torch.maximum(self.max_val, curr_max)
 
-        scale, zp = self._search_batch_grid(x)
-        lower, upper = self._grid_coverage(scale, zp)
-        lower = lower.to(device=self.clip_min_val.device, dtype=self.clip_min_val.dtype)
-        upper = upper.to(device=self.clip_max_val.device, dtype=self.clip_max_val.dtype)
+        lower, upper = self._search_batch_bounds(x)
         # Element-wise interval union; broadcasting grows scalar buffers to
-        # the per-channel vector shape on the first batch.
+        # the per-channel vector shape on the first batch. The bounds already
+        # carry the clipping-buffer dtype and device from the selection.
         self.clip_min_val = torch.minimum(self.clip_min_val, lower)
         self.clip_max_val = torch.maximum(self.clip_max_val, upper)
 
     @torch.no_grad()
-    def _search_batch_grid(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
-        """Search the MSE-optimal (scale, zp) candidate grid for one batch.
+    def _search_batch_bounds(
+        self, x: torch.Tensor
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Select the clipping bounds of the best effective grid for one batch.
 
         Args:
             x: Nonempty calibration tensor.
 
         Returns:
-            ``(scale, zp)`` as float32 per-channel vectors (length 1 for
-            per-tensor schemes).
+            Winning ``(lower, upper)`` clipping bounds as per-channel vectors
+            (length 1 for per-tensor schemes) in the clipping-buffer dtype;
+            freezing re-applies the grid policy to these exact bounds.
         """
         values = self._channelwise_flat(x)
-        # Anchor batch stats at zero so the asymmetric candidate range matches
-        # the zero-including policy of AffineObserverBase._derive_grid(); this
-        # keeps the alpha = 1 candidate equal to the MinMax grid. The clamp is
-        # a no-op for symmetric schemes, whose max-abs base scale and zp = 0
-        # are unchanged.
-        batch_min = values.amin(dim=0).clamp(max=0)
-        batch_max = values.amax(dim=0).clamp(min=0)
 
-        scale, zp = self._search_scale(values, batch_min, batch_max, fixed_zp=None)
+        # Preserve the raw statistics for the exact MinMax candidate; the
+        # shared policy applies its own zero-anchoring to these bounds.
+        raw_min = values.amin(dim=0)
+        raw_max = values.amax(dim=0)
 
-        if self.qscheme.is_symmetric():
-            return scale, torch.zeros_like(scale)
-        if not self.alternating_search:
-            return scale, zp
+        # Zero anchoring is used only to generate additional proposals.
+        batch_min = raw_min.clamp(max=0)
+        batch_max = raw_max.clamp(min=0)
+
+        bounds = self._search_scale_bounds(
+            values, batch_min, batch_max, fixed_zp=None, incumbent=(raw_min, raw_max)
+        )
+
+        if self.qscheme.is_symmetric() or not self.alternating_search:
+            return bounds
 
         for _ in range(self.max_alternating_iters):
-            zp = self._search_zero_point(values, batch_min, scale, current_zp=zp)
-            scale, _ = self._search_scale(values, batch_min, batch_max, fixed_zp=zp)
-        return scale, self._search_zero_point(values, batch_min, scale, current_zp=zp)
+            bounds = self._search_zero_point_bounds(values, batch_min, bounds)
+            _, zp = self._derive_grid(*bounds)
+            bounds = self._search_scale_bounds(
+                values, batch_min, batch_max, fixed_zp=zp, incumbent=bounds
+            )
+        return self._search_zero_point_bounds(values, batch_min, bounds)
+
+    def _select_bounds(
+        self,
+        values: torch.Tensor,
+        lower: torch.Tensor,
+        upper: torch.Tensor,
+        incumbent: Tuple[torch.Tensor, torch.Tensor],
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Score candidate bounds through the frozen-grid derivation policy.
+
+        Each candidate clipping interval is mapped through ``_derive_grid()``,
+        the exact policy applied at freezing, and the resulting effective
+        grid is scored by the fake-quantization error. Candidates are derived
+        one interval at a time because the per-tensor policy uses
+        ``torch.all()`` and must not couple the near-degenerate range handling
+        of different candidates.
+
+        The incumbent bounds are retained as the first candidate: the shared
+        policy can reject a proposal (scale floor or near-degenerate range),
+        so the previously selected grid is not necessarily contained in the
+        proposal grid. Retaining it makes every step non-increasing, and
+        ``argmin`` keeps the incumbent whenever a proposal only ties.
+
+        Args:
+            values: Float32 ``[rows, C]`` batch view.
+            lower: Proposed interval lower bounds ``[C, K]``.
+            upper: Proposed interval upper bounds ``[C, K]``.
+            incumbent: Current ``(lower, upper)`` bounds ``[C]`` to retain.
+
+        Returns:
+            Winning ``(lower, upper)`` bounds ``[C]`` in the clipping-buffer
+            dtype and device, exactly as they were derived and scored.
+        """
+        # Convert before scoring so that storing the bounds does not change them.
+        lower = lower.to(self.clip_min_val)
+        upper = upper.to(self.clip_max_val)
+        previous_lower = incumbent[0].to(self.clip_min_val)
+        previous_upper = incumbent[1].to(self.clip_max_val)
+
+        # Retain the incumbent as the first candidate.
+        lower = torch.cat((previous_lower.unsqueeze(1), lower), dim=1)
+        upper = torch.cat((previous_upper.unsqueeze(1), upper), dim=1)
+
+        # Apply the same grid derivation policy used during freezing.
+        grids = [
+            self._derive_grid(lower[:, index], upper[:, index])
+            for index in range(lower.shape[1])
+        ]
+        scales = torch.stack([grid[0] for grid in grids], dim=1).to(
+            device=values.device, dtype=torch.float32
+        )
+        zps = torch.stack([grid[1] for grid in grids], dim=1).to(
+            device=values.device, dtype=torch.float32
+        )
+
+        errors = self._accumulated_error(values, scales, zps)
+        best = errors.argmin(dim=1, keepdim=True).to(device=lower.device)
+
+        # Return the exact bounds used to derive and evaluate the winning grid.
+        return (
+            lower.gather(1, best).squeeze(1),
+            upper.gather(1, best).squeeze(1),
+        )
 
     def _channelwise_flat(self, x: torch.Tensor) -> torch.Tensor:
         """Reshape an input to float32 ``[rows, channels]`` for search.
@@ -255,25 +325,28 @@ class MSEObserver(AffineObserverBase):
             batch_min = batch_min.unsqueeze(-1)
         return torch.round(qmin - batch_min / scale).clamp(qmin, qmax)
 
-    def _search_scale(
+    def _search_scale_bounds(
         self,
         values: torch.Tensor,
         batch_min: torch.Tensor,
         batch_max: torch.Tensor,
         fixed_zp: Optional[torch.Tensor],
+        incumbent: Tuple[torch.Tensor, torch.Tensor],
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        """Grid-search the best scale per channel over the alpha candidates.
+        """Propose scale grids and select their effective clipping bounds.
 
         Args:
             values: Float32 ``[rows, C]`` batch view.
-            batch_min: Per-channel batch minimum ``[C]``.
-            batch_max: Per-channel batch maximum ``[C]``.
+            batch_min: Zero-anchored per-channel batch minimum ``[C]``.
+            batch_max: Zero-anchored per-channel batch maximum ``[C]``.
             fixed_zp: Per-channel float zero-point held constant during the
-                search, or ``None`` to derive it from the batch minimum for
-                each candidate scale.
+                proposal, or ``None`` to derive it from the batch minimum for
+                each proposed scale.
+            incumbent: Current ``(lower, upper)`` bounds retained by the
+                selection.
 
         Returns:
-            ``(scale, zp)`` of the best candidate as ``[C]`` float32 vectors.
+            Winning clipping bounds ``(lower, upper)`` as ``[C]`` vectors.
         """
         base = self._base_scale(batch_min, batch_max)
         alphas = torch.linspace(
@@ -290,49 +363,45 @@ class MSEObserver(AffineObserverBase):
         else:
             zps = self._derived_zero_point(batch_min, scales)  # [C, G]
 
-        best_idx = self._accumulated_error(values, scales, zps).argmin(dim=1)
-        best = best_idx.unsqueeze(1)  # [C, 1]
-        return scales.gather(1, best).squeeze(1), zps.gather(1, best).squeeze(1)
+        lower, upper = self._grid_coverage(scales, zps)
+        return self._select_bounds(values, lower, upper, incumbent)
 
-    def _search_zero_point(
+    def _search_zero_point_bounds(
         self,
         values: torch.Tensor,
         batch_min: torch.Tensor,
-        scale: torch.Tensor,
-        current_zp: Optional[torch.Tensor] = None,
-    ) -> torch.Tensor:
-        """Grid-search the best integer zero-point per channel at fixed scale.
+        incumbent: Tuple[torch.Tensor, torch.Tensor],
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Propose integer zero-points and select their effective bounds.
 
-        The candidate grid is the ``num_zp_grid``-wide neighborhood of the
-        derived zero-point plus, when given, the previously selected
-        zero-point. Retaining that incumbent point makes the step
-        non-increasing even when a scale update moved the derived center
-        outside the incumbent's window.
+        The proposal scale is the effective scale of the incumbent bounds, so
+        the zero-point neighborhood is centered consistently with the grid
+        freezing would derive from the incumbent. The incumbent bounds are
+        retained by the selection because the shared policy can map every
+        proposed zero-point to a different effective grid.
 
         Args:
             values: Float32 ``[rows, C]`` batch view.
-            batch_min: Per-channel batch minimum ``[C]``.
-            scale: Per-channel fixed scale ``[C]``.
-            current_zp: Per-channel zero-point of the incumbent candidate to
-                keep in the grid, or ``None`` to search the plain window.
+            batch_min: Zero-anchored per-channel batch minimum ``[C]``.
+            incumbent: Current ``(lower, upper)`` bounds retained by the
+                selection.
 
         Returns:
-            Per-channel float zero-point (integer-valued) ``[C]``.
+            Winning clipping bounds ``(lower, upper)`` as ``[C]`` vectors.
         """
         qmin, qmax = self.dtype.qmin, self.dtype.qmax
         half = self.num_zp_grid // 2
-        init = self._derived_zero_point(batch_min, scale)  # [C]
+        scale, _ = self._derive_grid(*incumbent)
+        scale = scale.to(device=values.device, dtype=torch.float32)
+        center = self._derived_zero_point(batch_min, scale)  # [C]
         offsets = torch.arange(
             -half, half + 1, device=values.device, dtype=torch.float32
         )
-        zps = (init.unsqueeze(1) + offsets.unsqueeze(0)).clamp(qmin, qmax)  # [C, Z]
-        if current_zp is not None:
-            retained = current_zp.to(values.device, torch.float32).clamp(qmin, qmax)
-            zps = torch.cat([zps, retained.unsqueeze(1)], dim=1)  # [C, Z + 1]
+        zps = (center.unsqueeze(1) + offsets.unsqueeze(0)).clamp(qmin, qmax)  # [C, Z]
         scales = scale.unsqueeze(1).expand_as(zps)
 
-        best_idx = self._accumulated_error(values, scales, zps).argmin(dim=1)
-        return zps.gather(1, best_idx.unsqueeze(1)).squeeze(1)
+        lower, upper = self._grid_coverage(scales, zps)
+        return self._select_bounds(values, lower, upper, incumbent)
 
     def _accumulated_error(
         self,

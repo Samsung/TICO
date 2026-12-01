@@ -335,6 +335,112 @@ class MSEObserverTest(unittest.TestCase):
         observer.compute_qparams()
         self.assertFalse(bool(torch.all(observer.fake_quant(quantized.clone()) == 0)))
 
+    def test_narrow_range_final_mse_not_worse_than_minmax(self) -> None:
+        """Final grids must follow the shared policy, not the raw search.
+
+        Regression: the search previously ranked pre-policy grids, so a
+        winner below the 1e-8 scale floor or with sub-1e-8 coverage width
+        was replaced during freezing by a different (scale, zp), making the
+        final fake-quantization MSE worse than MinMax. Candidates are now
+        scored through ``_derive_grid()`` itself and the winning bounds are
+        stored unchanged.
+        """
+        cases: tuple[tuple[str, torch.Tensor], ...] = (
+            (
+                "near-degenerate width collapses to floor",
+                torch.tensor([0.0, 1e-8] + [9e-9] * 1000),
+            ),
+            (
+                "sub-floor scale re-derives the zero-point",
+                torch.tensor([-64, 75] + [10] * 300).float() * 1e-8,
+            ),
+        )
+        for label, values in cases:
+            for alternating in (True, False):
+                with self.subTest(case=label, alternating=alternating):
+                    minmax = self._minmax(dtype=UINT8)
+                    minmax.collect(values)
+                    minmax.compute_qparams()
+
+                    observer = MSEObserver(
+                        name="activation", dtype=UINT8, alternating_search=alternating
+                    )
+                    observer.collect(values)
+                    observer.compute_qparams()
+
+                    self.assertLessEqual(
+                        _mean_squared_fake_quant_error(observer, values),
+                        _mean_squared_fake_quant_error(minmax, values),
+                    )
+
+    def test_single_batch_final_mse_never_worse_than_minmax(self) -> None:
+        """The raw MinMax bounds are an explicit incumbent candidate.
+
+        Because the batch MinMax grid is always scored, the frozen grid of a
+        single-batch calibration can never be worse than MinMax on that
+        batch, for any dtype, scheme or search policy.
+        """
+        torch.manual_seed(0)
+        schemes: tuple[tuple[str, dict[str, Any]], ...] = (
+            ("per-tensor asym", {}),
+            ("per-tensor sym", {"qscheme": QScheme.PER_TENSOR_SYMM}),
+            (
+                "per-channel asym",
+                {"qscheme": QScheme.PER_CHANNEL_ASYMM, "channel_axis": 1},
+            ),
+        )
+        for dtype in (UINT8, DType.int(4)):
+            for scheme_label, scheme in schemes:
+                for alternating in (True, False):
+                    for label, values in (
+                        ("tiny range", (torch.rand(2048, 8) - 0.5) * 1e-9),
+                        ("wide range", (torch.rand(2048, 8) - 0.5) * 1e3),
+                        ("positive only", torch.rand(2048, 8) + 1.0),
+                        ("positive constant", torch.full((64, 8), 0.25)),
+                        ("zero constant", torch.zeros(64, 8)),
+                        (
+                            "near-degenerate column",
+                            torch.tensor([0.0, 1e-8] + [9e-9] * 1000)
+                            .unsqueeze(1)
+                            .expand(-1, 8)
+                            .contiguous(),
+                        ),
+                    ):
+                        with self.subTest(
+                            dtype=str(dtype),
+                            scheme=scheme_label,
+                            alternating=alternating,
+                            data=label,
+                        ):
+                            minmax = self._minmax(dtype=dtype, **scheme)
+                            minmax.collect(values)
+                            minmax.compute_qparams()
+
+                            observer = MSEObserver(
+                                name="activation",
+                                dtype=dtype,
+                                alternating_search=alternating,
+                                **scheme,
+                            )
+                            observer.collect(values)
+                            observer.compute_qparams()
+
+                            observer_mse = (
+                                (values.float() - observer.fake_quant(values.clone()))
+                                .square()
+                                .mean()
+                            )
+                            minmax_mse = (
+                                (values.float() - minmax.fake_quant(values.clone()))
+                                .square()
+                                .mean()
+                            )
+                            self.assertTrue(
+                                bool((observer_mse <= minmax_mse + 1e-9).all()),
+                                msg=f"observer MSE {observer_mse} > MinMax "
+                                f"MSE {minmax_mse}",
+                            )
+
     def test_constant_zero_batch_yields_valid_degenerate_grid(self) -> None:
         observer = self._uint4()
         observer.collect(torch.zeros(5))
