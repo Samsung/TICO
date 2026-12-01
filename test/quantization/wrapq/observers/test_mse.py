@@ -90,8 +90,9 @@ class MSEObserverTest(unittest.TestCase):
         minmax_error = _mean_squared_fake_quant_error(minmax, values)
         mse_error = _mean_squared_fake_quant_error(observer, values)
         self.assertLess(mse_error, minmax_error)
-        # The alpha = 1 candidate equals the MinMax grid, so the searched
-        # scale can never exceed the MinMax scale on a single batch.
+        # Check the scale ordering for this fixture and candidate configuration.
+        # Including the MinMax incumbent establishes an error baseline, not a
+        # universal ordering of the selected scale versus the MinMax scale.
         self.assertLessEqual(
             float(observer._cached_scale), float(minmax._cached_scale) + 1e-12
         )
