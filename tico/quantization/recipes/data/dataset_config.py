@@ -99,7 +99,8 @@ def _normalize_filter_config(filter_cfg: Any, *, context: str) -> dict[str, Any]
       - ``max_classes`` (int | None)
       - ``distinct_images`` (bool, default True)
       - ``verbose`` (bool, default True)
-      - ``question_ids`` (list[int | str] | None; pins exact rows)
+      - ``question_ids`` (list[int | str] | None; pins exact rows; bool and
+        float elements are rejected)
     """
     if not isinstance(filter_cfg, Mapping):
         raise TypeError(
@@ -151,11 +152,28 @@ def _normalize_filter_config(filter_cfg: Any, *, context: str) -> dict[str, Any]
                 f"{context}.filter.question_ids must be a non-empty list or "
                 f"null, got an empty list."
             )
-        normalized["question_ids"] = [
-            q if isinstance(q, str) else int(q) for q in question_ids
-        ]
+        normalized_pin_ids = []
+        for q in question_ids:
+            # bool is an int subclass and float would be silently truncated
+            # by int(): both are configuration mistakes, reject them.
+            if isinstance(q, (bool, float)):
+                raise ValueError(
+                    f"{context}.filter.question_ids must contain ints or "
+                    f"strings, got {type(q).__name__}: {q!r}."
+                )
+            normalized_pin_ids.append(q if isinstance(q, str) else int(q))
+        normalized["question_ids"] = normalized_pin_ids
     else:
         normalized["question_ids"] = None
+
+    if normalized["question_ids"] is not None and normalized["classes"] is not None:
+        # The pin selects exactly the listed rows, so a class restriction
+        # would be a silent no-op; reject the combination instead.
+        raise ValueError(
+            f"{context}.filter: 'classes' cannot be combined with "
+            f"'question_ids'. The pin selects exactly the listed rows, so a "
+            f"class restriction would be silently ignored; remove one of them."
+        )
 
     return normalized
 
