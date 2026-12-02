@@ -33,34 +33,46 @@ _BASE_SCALE_EPS = 1e-12
 
 
 class MSEObserver(AffineObserverBase):
-    """Affine observer that grid-searches the MSE-optimal quantization grid.
+    """Affine observer that selects clipping bounds by finite MSE grid search.
 
     For every calibration batch the observer searches affine quantization
-    candidates and keeps the one that minimizes the fake-quantization error
+    candidates and keeps the one with the lowest scored fake-quantization error
 
         ``(x - Q(x; scale, zp))**2``
 
-    summed over the batch (per-tensor) or independently per channel. Each
-    batch-optimal candidate is converted to the value interval it represents,
-    ``[scale * (qmin - zp), scale * (qmax - zp)]``, and merged into running
-    clipping bounds by an element-wise union. Freezing derives the final grid
-    from these bounds through ``AffineObserverBase``, so the final grid covers
-    every batch-optimal grid and remains fully covered by the shared
-    frozen-state validation.
+    summed over the batch (per-tensor) or independently per channel, among
+    the candidates evaluated. This finite search does not guarantee a global
+    optimum over all affine grids.
 
-    The scale search evaluates ``num_grid`` candidates ``alpha * base_scale``
-    with ``alpha`` in ``(0, 1]``, where ``base_scale`` comes from the batch
-    min/max anchored at zero, matching the zero-including range policy of
-    ``AffineObserverBase._derive_grid()``. The zero-point of each scale
-    candidate is derived from the anchored batch minimum, so the ``alpha = 1``
-    candidate is exactly the MinMax grid and the searched grid is never worse
-    than MinMax on the batch being searched.
+    The raw batch min/max bounds are the initial incumbent, explicitly
+    including the MinMax baseline. The scale search generates ``num_grid``
+    proposals ``alpha * base_scale`` with ``alpha`` in ``(0, 1]`` from
+    zero-anchored statistics; the incumbent is retained separately. Candidate
+    bounds are converted to the clipping-buffer dtype and device before
+    scoring their effective grids (scale and zero-point) derived through
+    ``AffineObserverBase._derive_grid()``, including its minimum-scale and
+    near-degenerate-range policies. The MinMax comparison uses the raw-bound
+    incumbent, without assuming that the ``alpha = 1`` proposal reproduces it.
 
     For asymmetric schemes with ``alternating_search=True``, the batch
-    candidate is refined by alternating an integer zero-point search (a
-    ``num_zp_grid``-wide grid around the derived zero-point) with a scale
-    search at the fixed zero-point, repeated ``max_alternating_iters`` times.
+    candidate is refined by alternating an integer zero-point neighborhood
+    controlled by ``num_zp_grid`` with a scale search at the fixed zero-point,
+    for ``max_alternating_iters`` rounds followed by a final zero-point search.
     Symmetric schemes always keep ``zp = 0`` and skip the zero-point search.
+
+    Every selection step retains the incumbent as the first candidate and
+    preserves it on equal accumulated error, so refinement does not increase
+    the scored effective-grid error. Selected clipping bounds are returned
+    and stored unchanged, without reconstruction from scale and zero-point.
+    For a single calibration batch, evaluation and freezing apply the same
+    grid derivation policy to the same stored bounds.
+
+    Across batches, selected clipping bounds are merged by element-wise
+    interval union. This approximates calibration over the complete dataset;
+    it is not a joint MSE optimization. The merged bounds guarantee neither
+    global MSE optimality, aggregate error no worse than a separately
+    calibrated MinMax observer, nor preservation of the full representable
+    coverage of every previously selected effective grid.
 
     Error accumulation is chunked: at most ``search_chunk_size`` candidate-
     error elements are materialized at once, which bounds peak memory for
@@ -74,8 +86,9 @@ class MSEObserver(AffineObserverBase):
             asymmetric or symmetric).
         channel_axis: Channel axis for ``PER_CHANNEL_*`` schemes; ignored for
             per-tensor schemes.
-        num_grid: Number of scale candidates in ``(0, base_scale]``.
-        num_zp_grid: Number of integer zero-point candidates searched around
+        num_grid: Number of generated scale proposals in ``(0, base_scale]``;
+            the incumbent is retained separately.
+        num_zp_grid: Controls the integer zero-point neighborhood width around
             the derived zero-point for asymmetric schemes.
         alternating_search: Refine asymmetric batch candidates by alternating
             scale/zero-point searches. Ignored for symmetric schemes.
@@ -126,8 +139,8 @@ class MSEObserver(AffineObserverBase):
             name=name, dtype=dtype, qscheme=qscheme, channel_axis=channel_axis
         )
 
-        # Merged coverage of the batch-optimal grids. These tiny buffers are
-        # persistent so an interrupted calibration can be saved and resumed.
+        # Interval union of selected clipping bounds across batches, persisted
+        # so an interrupted calibration can be saved and resumed.
         self.register_buffer("clip_min_val", torch.tensor(math.inf))
         self.register_buffer("clip_max_val", torch.tensor(-math.inf))
         self.reset()
@@ -136,7 +149,7 @@ class MSEObserver(AffineObserverBase):
         """Clear observed ranges, merged clipping bounds and cached qparams.
 
         Keeps the clipping buffers registered; resetting begins a fresh
-        calibration cycle and deliberately clears any merged grid coverage.
+        calibration cycle and clears the merged selected clipping bounds.
         """
         super().reset()
         # The affine base calls reset() before this subclass registers its
@@ -147,7 +160,7 @@ class MSEObserver(AffineObserverBase):
 
     @torch.no_grad()
     def _update_stats(self, x: torch.Tensor) -> None:
-        """Update ranges and merge the MSE-optimal grid of one batch.
+        """Update raw ranges and union one batch's selected clipping bounds.
 
         Args:
             x: Nonempty calibration tensor supplied by ``collect()``.
@@ -170,15 +183,16 @@ class MSEObserver(AffineObserverBase):
     def _search_batch_bounds(
         self, x: torch.Tensor
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        """Select the clipping bounds of the best effective grid for one batch.
+        """Return the selected clipping bounds from one batch's candidate search.
 
         Args:
             x: Nonempty calibration tensor.
 
         Returns:
             Winning ``(lower, upper)`` clipping bounds as per-channel vectors
-            (length 1 for per-tensor schemes) in the clipping-buffer dtype;
-            freezing re-applies the grid policy to these exact bounds.
+            (length 1 for per-tensor schemes) in the clipping-buffer dtype
+            and device. Single-batch freezing re-applies the grid policy to
+            these exact bounds.
         """
         values = self._channelwise_flat(x)
 
@@ -215,18 +229,17 @@ class MSEObserver(AffineObserverBase):
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Score candidate bounds through the frozen-grid derivation policy.
 
-        Each candidate clipping interval is mapped through ``_derive_grid()``,
-        the exact policy applied at freezing, and the resulting effective
-        grid is scored by the fake-quantization error. Candidates are derived
-        one interval at a time because the per-tensor policy uses
-        ``torch.all()`` and must not couple the near-degenerate range handling
-        of different candidates.
+        Each candidate clipping interval is converted to the clipping-buffer
+        dtype and device, then mapped through ``_derive_grid()``, the exact
+        policy applied at freezing. The resulting effective grid is scored
+        by the fake-quantization error. Candidates are derived one interval at
+        a time because the per-tensor policy uses ``torch.all()`` and must not
+        couple the near-degenerate range handling of different candidates.
 
         The incumbent bounds are retained as the first candidate: the shared
-        policy can reject a proposal (scale floor or near-degenerate range),
-        so the previously selected grid is not necessarily contained in the
-        proposal grid. Retaining it makes every step non-increasing, and
-        ``argmin`` keeps the incumbent whenever a proposal only ties.
+        policy's scale floor or near-degenerate handling can change a
+        proposal's grid. Retaining the incumbent makes the scored error
+        non-increasing at every step, and ``argmin`` keeps it on ties.
 
         Args:
             values: Float32 ``[rows, C]`` batch view.
@@ -291,14 +304,14 @@ class MSEObserver(AffineObserverBase):
         batch_min: torch.Tensor,
         batch_max: torch.Tensor,
     ) -> torch.Tensor:
-        """Return the full-range scale ``[C]`` anchoring the alpha search.
+        """Return the base proposal scale ``[C]`` for the alpha search.
 
         Args:
-            batch_min: Per-channel batch minimum ``[C]``.
-            batch_max: Per-channel batch maximum ``[C]``.
+            batch_min: Zero-anchored per-channel batch minimum ``[C]``.
+            batch_max: Zero-anchored per-channel batch maximum ``[C]``.
 
         Returns:
-            Per-channel scale covering the full batch range.
+            Per-channel base scale before the effective-grid policy is applied.
         """
         qmin, qmax = self.dtype.qmin, self.dtype.qmax
         if self.qscheme.is_symmetric():
@@ -313,7 +326,7 @@ class MSEObserver(AffineObserverBase):
         """Return the float zero-point implied by a scale and the batch min.
 
         Args:
-            batch_min: Per-channel batch minimum ``[C]``.
+            batch_min: Zero-anchored per-channel batch minimum ``[C]``.
             scale: Per-channel scale ``[C]`` or candidate scales ``[C, K]``.
 
         Returns:
@@ -333,7 +346,7 @@ class MSEObserver(AffineObserverBase):
         fixed_zp: Optional[torch.Tensor],
         incumbent: Tuple[torch.Tensor, torch.Tensor],
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        """Propose scale grids and select their effective clipping bounds.
+        """Select clipping bounds from scale proposals and the incumbent.
 
         Args:
             values: Float32 ``[rows, C]`` batch view.
@@ -372,13 +385,13 @@ class MSEObserver(AffineObserverBase):
         batch_min: torch.Tensor,
         incumbent: Tuple[torch.Tensor, torch.Tensor],
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        """Propose integer zero-points and select their effective bounds.
+        """Select clipping bounds from zero-point proposals and the incumbent.
 
         The proposal scale is the effective scale of the incumbent bounds, so
-        the zero-point neighborhood is centered consistently with the grid
-        freezing would derive from the incumbent. The incumbent bounds are
-        retained by the selection because the shared policy can map every
-        proposed zero-point to a different effective grid.
+        the zero-point neighborhood is centered using that scale and the
+        zero-anchored batch minimum. The incumbent bounds are retained by the
+        selection because the shared policy can map every proposed zero-point
+        to a different effective grid.
 
         Args:
             values: Float32 ``[rows, C]`` batch view.
@@ -472,16 +485,20 @@ class MSEObserver(AffineObserverBase):
     def _grid_coverage(
         self, scale: torch.Tensor, zp: torch.Tensor
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        """Return the value interval represented by a candidate grid.
+        """Generate candidate clipping bounds from proposed scales and zero-points.
+
+        These bounds pass through ``_derive_grid()`` before scoring; selected
+        bounds are preserved directly rather than reconstructed here.
 
         Args:
-            scale: Per-channel scale ``[C]``.
-            zp: Per-channel float zero-point ``[C]``.
+            scale: Proposed per-channel scales ``[C]`` or ``[C, K]``.
+            zp: Proposed float zero-points with the same shape as ``scale``.
 
         Returns:
-            ``(lower, upper)`` per-channel interval bounds covered by the
-            grid. For symmetric schemes the interval is centered at zero so
-            that re-deriving the grid reproduces the searched scale exactly.
+            ``(lower, upper)`` candidate bounds with the input shape.
+            Asymmetric bounds are the proposal's representable grid coverage.
+            Symmetric bounds are centered at zero using ``qmax * scale``;
+            they need not equal the full representable grid coverage.
         """
         qmin, qmax = self.dtype.qmin, self.dtype.qmax
         if self.qscheme.is_symmetric():
@@ -492,7 +509,7 @@ class MSEObserver(AffineObserverBase):
         return lower, upper
 
     def _statistics_bounds(self) -> Tuple[torch.Tensor, torch.Tensor]:
-        """Return the merged coverage of the searched grids for freezing.
+        """Return the interval union of selected clipping bounds for freezing.
 
         Returns:
             ``(clip_min_val, clip_max_val)``; the affine base treats the
