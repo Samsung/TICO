@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import unittest
+from unittest.mock import patch
 
 import torch
 
@@ -24,6 +25,7 @@ from tico.quantization.wrapq.observers.base import (
 )
 from tico.quantization.wrapq.observers.minmax import MinMaxObserver
 from tico.quantization.wrapq.qscheme import QScheme
+from tico.quantization.wrapq.wrappers.nn.quant_layernorm import QuantLayerNorm
 from tico.quantization.wrapq.wrappers.nn.quant_linear import QuantLinear
 from tico.quantization.wrapq.wrappers.quant_module_base import (
     QuantModuleBase,
@@ -245,6 +247,48 @@ class TestObservationSources(unittest.TestCase):
         )
         self.assertIs(wrapper.module.weight, linear.weight)
         self.assertFalse(wrapper.obs_weight.has_qparams)
+        sources = tuple(wrapper.observation_sources())
+        self.assertEqual(len(sources), 3)
+        self.assertIsInstance(sources[0], StaticObservationSource)
+        self.assertIs(sources[0].resolve().tensor, linear.weight)
+        self.assertTrue(
+            all(isinstance(source, RuntimeObservationSource) for source in sources[1:])
+        )
+
+    def test_layernorm_bias_is_static_but_epsilon_follows_runtime_dtype(self):
+        wrapper = QuantLayerNorm(torch.nn.LayerNorm(2).double())
+        wrapper.enable_calibration()
+        sources = tuple(wrapper.observation_sources())
+        static = {
+            source.site: source
+            for source in sources
+            if isinstance(source, StaticObservationSource)
+        }
+        runtime = {
+            source.observer
+            for source in sources
+            if isinstance(source, RuntimeObservationSource)
+        }
+        self.assertEqual(set(static), {"weight", "bias"})
+        self.assertIs(static["weight"].resolve().tensor, wrapper.module.weight)
+        self.assertIs(static["bias"].resolve().tensor, wrapper.module.bias)
+        self.assertIn(wrapper.obs_eps, runtime)
+        replacement = torch.nn.Parameter(torch.tensor([3.0, 4.0], dtype=torch.float64))
+        wrapper.module.bias = replacement
+        self.assertIs(static["bias"].resolve().tensor, replacement)
+        seen = []
+        original = wrapper.obs_eps._observe
+
+        def record(observation):
+            seen.append((observation.tensor.dtype, observation.tensor.device))
+            original(observation)
+
+        with patch.object(wrapper.obs_eps, "_observe", record):
+            wrapper(torch.tensor([[1.0, 2.0]], dtype=torch.float64))
+        self.assertEqual(seen, [(torch.float64, torch.device("cpu"))])
+
+    def test_unmigrated_extension_default_has_no_inferred_coverage(self):
+        wrapper = ChannelWrapper()
         self.assertEqual(tuple(wrapper.observation_sources()), ())
 
     def test_legacy_wrapper_path_and_context_adapter_each_collect_once(self):

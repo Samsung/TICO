@@ -13,7 +13,7 @@
 # limitations under the License.
 
 import copy
-from typing import Any, Dict, Optional
+from typing import Any, Callable, Dict, Iterable, Optional
 
 import torch
 
@@ -21,6 +21,9 @@ from tico.quantization.algorithm.gptq.quantizer import GPTQQuantizer
 from tico.quantization.config.base import BaseConfig
 from tico.quantization.quantizer import BaseQuantizer
 from tico.quantization.quantizer_registry import get_quantizer
+
+from tico.quantization.wrapq.calibration import CalibrationReport
+from tico.quantization.wrapq.quantizer import PTQQuantizer
 
 QUANTIZER_ATTRIBUTE_NAME = "tico_quantizer"
 
@@ -59,6 +62,33 @@ def prepare(
     setattr(model, QUANTIZER_ATTRIBUTE_NAME, quantizer)
 
     return model
+
+
+def calibrate(
+    prepared: torch.nn.Module,
+    *,
+    data_factory: Callable[[], Iterable[Any]],
+    forward_fn: Callable[[torch.nn.Module, Any], Any],
+) -> CalibrationReport:
+    """Run a fresh WrapQ/PTQ collection cycle on the supplied prepared model.
+
+    ``data_factory()`` supplies one full pass. ``forward_fn(prepared, sample)``
+    owns input handling and sample-local state reset; its return value is ignored.
+    Replays must reproduce equivalent inputs, ordering and execution state.
+    Collection does not freeze qparams; use ``convert`` afterwards.
+    """
+    if not hasattr(prepared, QUANTIZER_ATTRIBUTE_NAME):
+        raise RuntimeError(
+            "calibrate(): call prepare() first; converted models are unsupported."
+        )
+    quantizer = getattr(prepared, QUANTIZER_ATTRIBUTE_NAME)
+    if not isinstance(quantizer, PTQQuantizer):
+        raise TypeError(
+            "calibrate() supports only the WrapQ/PTQ prepared-model backend, not GPTQQuantizer or other quantizers."
+        )
+    return quantizer.calibrate(
+        prepared, data_factory=data_factory, forward_fn=forward_fn
+    )
 
 
 def convert(model, inplace: Optional[bool] = True):

@@ -475,6 +475,10 @@ class QuantFairseqDecoderLayer(QuantModuleBase):
             "external_past": (self.obs_prev_self_k_in, self.obs_prev_self_v_in),
         }
 
+    def observation_sources(self):
+        """Declare local observations delivered by this wrapper during forward."""
+        return self._runtime_observation_sources()
+
     def _all_observers(self) -> Iterable:
         """Return observers owned directly by this decoder layer."""
         yield from (

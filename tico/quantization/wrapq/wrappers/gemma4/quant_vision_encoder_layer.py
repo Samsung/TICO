@@ -161,6 +161,10 @@ class QuantGemma4VisionEncoderLayer(QuantModuleBase):
             f"Unsupported Gemma4 vision encoder-layer export mode: {mode!r}"
         )
 
+    def observation_sources(self):
+        """Declare local observations delivered by this wrapper during forward."""
+        return self._runtime_observation_sources()
+
     def _all_observers(self) -> Iterable:
         """Return observers owned directly by this wrapper."""
         return (

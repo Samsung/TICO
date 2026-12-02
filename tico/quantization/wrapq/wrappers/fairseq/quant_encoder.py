@@ -326,6 +326,10 @@ class QuantFairseqEncoder(QuantModuleBase):
             state_dict[version_key] = torch.Tensor([1])
         return state_dict
 
+    def observation_sources(self):
+        """Declare local observations delivered by this wrapper during forward."""
+        return self._runtime_observation_sources()
+
     def _all_observers(self):
         # This wrapper owns no observers directly.
         return ()

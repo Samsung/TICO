@@ -24,7 +24,10 @@ from tico.quantization.wrapq.wrappers.llama.export_adapters import (
     register_fake_quant_meta_kernels_for_dynamic_export,
 )
 from tico.quantization.wrapq.wrappers.ptq_wrapper import PTQWrapper
-from tico.quantization.wrapq.wrappers.quant_module_base import QuantModuleBase
+from tico.quantization.wrapq.wrappers.quant_module_base import (
+    QuantModuleBase,
+    StaticObservationSource,
+)
 from tico.quantization.wrapq.wrappers.registry import try_register
 
 if TYPE_CHECKING:
@@ -114,6 +117,26 @@ class QuantGemma4VisionModel(QuantModuleBase):
             self._make_obs("std_scale") if self.config.standardize else None
         )
 
+    def observation_sources(self):
+        static: tuple[StaticObservationSource, ...] = ()
+        if self.config.standardize:
+            assert self.obs_std_bias is not None
+            assert self.obs_std_scale is not None
+            static = (
+                self._static_observation_source(
+                    "std_bias", self.obs_std_bias, lambda: self.std_bias
+                ),
+                self._static_observation_source(
+                    "std_scale", self.obs_std_scale, lambda: self.std_scale
+                ),
+            )
+        static_observers = {source.observer for source in static}
+        return static + self._runtime_observation_sources(
+            observer
+            for observer in self._all_observers()
+            if observer not in static_observers
+        )
+
     def _prepare_calibration(self) -> None:
         """Capture standardization constants after the common observer reset."""
         # Collect std_bias and std_scale statistics if standardize is enabled
@@ -122,8 +145,8 @@ class QuantGemma4VisionModel(QuantModuleBase):
             and self.obs_std_bias is not None
             and self.obs_std_scale is not None
         ):
-            self.obs_std_bias.collect(self.std_bias)
-            self.obs_std_scale.collect(self.std_scale)
+            self._collect_static(self.obs_std_bias, self.std_bias)
+            self._collect_static(self.obs_std_scale, self.std_scale)
 
     def forward(
         self,

@@ -96,9 +96,22 @@ class QuantGemma4VisionPatchEmbedder(QuantModuleBase):
         self.obs_position_embeddings = self._make_obs("position_embeddings")
         self.obs_output = self._make_obs("output")
 
+    def observation_sources(self):
+        static = (
+            self._static_observation_source(
+                "emb_table", self.obs_emb_table, lambda: self.position_embedding_table
+            ),
+        )
+        static_observers = {self.obs_emb_table}
+        return static + self._runtime_observation_sources(
+            observer
+            for observer in self._all_observers()
+            if observer not in static_observers
+        )
+
     def _prepare_calibration(self) -> None:
         """Capture the static embedding-table range after the common reset."""
-        self.obs_emb_table.collect(self.position_embedding_table)
+        self._collect_static(self.obs_emb_table, self.position_embedding_table)
 
     def _project_pixel_values(self, pixel_values: torch.Tensor) -> torch.Tensor:
         """Project raw flattened pixel patches with the folded linear layer."""

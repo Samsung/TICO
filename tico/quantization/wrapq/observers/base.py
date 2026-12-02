@@ -102,6 +102,8 @@ class ObserverBase(nn.Module, ABC):
     any observer through the lifecycle coordinator.
     """
 
+    _collection_plan_snapshot: Optional[tuple[CollectionStep, ...]]
+
     STATE_VERSION = 1
 
     def __init__(
@@ -135,11 +137,63 @@ class ObserverBase(nn.Module, ABC):
         """
         return (CollectionStep("statistics"),)
 
+    @property
+    def uses_explicit_collection(self) -> bool:
+        """Whether delivery requires explicit local step boundaries."""
+        return self._explicit_collection()
+
+    def collection_plan(self) -> tuple[CollectionStep, ...]:
+        """Return the validated local plan without advancing collection."""
+        return self._collection_plan()
+
+    @property
+    def collection_required(self) -> bool:
+        """Whether this policy needs numerical samples (independent of enabled)."""
+        return True
+
+    @property
+    def authoritative_collection(self) -> bool:
+        """Whether frozen or locked imported state must survive fresh collection."""
+        return self._frozen or (
+            self._provenance == "imported" and getattr(self, "_qparams_locked", False)
+        )
+
+    def validate_statistics_ready(self, *, require_extent: bool = True) -> None:
+        """Validate usable statistics without deriving or installing final qparams.
+
+        Extensions with additional statistical invariants may extend this check.
+        Authoritative imports may defer semantic extent validation until delivery.
+        """
+        if self._frozen:
+            self.validate_candidate(self.require_frozen())
+        elif self.collection_required and self._observed_shape is None:
+            raise ObserverNotReadyError(
+                f"Observer {self.name!r}: no usable observations."
+            )
+
+    def start_collection_cycle(self) -> None:
+        """Reset numerical state and arm a fresh explicit cycle, preserving flags."""
+        plan = self.collection_plan()
+        enabled, fake_quant = self.enabled, self.fake_quant_enabled
+        self.reset()
+        self.enabled, self.fake_quant_enabled = enabled, fake_quant
+        self._collection_plan_snapshot = plan
+
+    def invalidate_collection(self) -> None:
+        """Block conversion after a failed runner cycle until a fresh reset."""
+        self._requires_recalibration = True
+
+    @property
+    def step_observations(self) -> int:
+        """Successful nonempty numerical deliveries in the current local step."""
+        return self._step_observations
+
     def _reset_collection_progress(self) -> None:
         self._active_collection_step: Optional[CollectionStep] = None
         self._completed_collection_steps = 0
-        self._collection_plan_snapshot: Optional[tuple[CollectionStep, ...]] = None
+        self._collection_plan_snapshot = None
         self._collection_hook_running = False
+        self._step_observations = 0
 
     @property
     def active_collection_step(self) -> Optional[CollectionStep]:
@@ -243,6 +297,7 @@ class ObserverBase(nn.Module, ABC):
         finally:
             self._collection_hook_running = False
         self._active_collection_step = declared
+        self._step_observations = 0
 
     def end_step(self, step: str | CollectionStep) -> None:
         """Finalize statistics for the active step, without deriving final qparams.
@@ -459,6 +514,7 @@ class ObserverBase(nn.Module, ABC):
         self._collection_hook_running = True
         try:
             self._observe(observation)
+            self._step_observations += 1
         finally:
             self._collection_hook_running = False
 

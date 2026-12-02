@@ -59,10 +59,26 @@ class QuantGemma4TextScaledWordEmbedding(QuantModuleBase):
         self.obs_act_out = self._make_obs("act_out")
         self.obs_embed_scale = self._make_obs("embed_scale")
 
+    def observation_sources(self):
+        static = (
+            self._static_observation_source(
+                "weight", self.obs_weight, lambda: self.module.weight
+            ),
+            self._static_observation_source(
+                "embed_scale", self.obs_embed_scale, lambda: self.module.embed_scale
+            ),
+        )
+        static_observers = {self.obs_weight, self.obs_embed_scale}
+        return static + self._runtime_observation_sources(
+            observer
+            for observer in self._all_observers()
+            if observer not in static_observers
+        )
+
     def _prepare_calibration(self) -> None:
         """Capture static weight and scale ranges after the common reset."""
-        self.obs_weight.collect(self.module.weight)
-        self.obs_embed_scale.collect(self.module.embed_scale)
+        self._collect_static(self.obs_weight, self.module.weight)
+        self._collect_static(self.obs_embed_scale, self.module.embed_scale)
 
     def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
         """Return scaled token embeddings."""

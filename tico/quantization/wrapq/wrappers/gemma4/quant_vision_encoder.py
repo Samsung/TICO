@@ -354,6 +354,10 @@ class QuantGemma4VisionEncoder(QuantModuleBase):
 
         return Gemma4VisionEncoderPrefillExportAdapter(self)
 
+    def observation_sources(self):
+        """Declare local observations delivered by this wrapper during forward."""
+        return self._runtime_observation_sources()
+
     def _all_observers(self) -> tuple[ObserverBase, ...]:
         """Return observers owned directly by this wrapper."""
         return (

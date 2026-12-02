@@ -12,6 +12,7 @@ registration rules live in the [quantization overview](../README.md).
 - [Design philosophy](#1-design-philosophy)
 - [Quantization flow](#2-quantization-flow)
 - [Observer collection steps](#observer-collection-steps)
+- [Calibration runner](#calibration-runner)
 - [Observation sources](#observation-sources)
 - [Wrapper design](#3-wrapper-design)
 - [LLaMA attention and cache](#llama-attention-and-cache)
@@ -85,8 +86,8 @@ through `_fq(x, observer, context=...)` during calibration.
 Private `_begin_step(step)` and `_end_step(step)` hooks may initialize or finalize
 intermediate statistics. Collection hooks must not install final qparams, freeze
 an observer, or switch a wrapper to `Mode.QUANT`. `requires_grad` is metadata for
-future execution support: PR1 rejects gradient-dependent collection clearly and
-does not provide backward orchestration or gradient capture.
+future execution support. The runner rejects gradient-dependent collectible
+steps during preflight and provides no backward orchestration or gradient capture.
 
 This toy observer demonstrates two ordered collection steps using the existing
 MinMax statistics algorithm in both:
@@ -145,9 +146,68 @@ unchanged. Implicit legacy restoration, valid frozen checkpoints, and compatible
 locked imports retain their existing rules. In-memory copies used by
 `convert(..., inplace=False)` retain the live collection progress.
 
-Automatic execution, replay, scheduling, and a public `calibrate()` API belong to
-PR2 and are not available in this protocol foundation. Observers do not iterate
-datasets, execute models, or schedule other observers.
+### Calibration runner
+
+The public `calibrate(prepared, *, data_factory, forward_fn)` delegates scheduling
+to [`calibration.py`](./calibration.py). Observers own local step transitions and
+statistics; they do not iterate datasets, execute models, or schedule each other.
+The [public guide](../README.md#calibration-runner) specifies callback signatures,
+replay responsibilities, report fields, and the runnable synthetic example.
+
+The runner reuses the lifecycle ownership/capability inventory through plain
+containers, transparent wrappers and shared registrations. Lifecycle boundaries
+run once per observer, while all declared observation sites retain their delivery
+multiplicity. Required work, optional groups, conditional subtrees and borrowed
+frozen dependencies keep their existing ownership semantics. Unvisited required
+work fails; unvisited optional work remains unavailable. Optional status never
+suppresses an invalid declaration or a raised collection error.
+
+Every call preflights plans, execution requirements and reproducible source
+coverage before resetting participating unlocked statistics and step progress.
+It preserves collection/fake-quantization flags and authoritative frozen/locked
+imports. It does not call `enable_calibration()`, rerun all preparation hooks, or
+append to prior manual/runner statistics. Unfrozen, explicitly unlocked imports
+with collection enabled are freshly estimated; disabled collection is never
+reactivated implicitly. A failed attempt leaves required work incomplete; retry restarts the
+whole fresh cycle. An explicit successful `enable_calibration()` reset can also
+restart the legacy manual workflow after failure. No transactional rollback of
+observer or callback side effects is promised, and checkpoint restoration still
+follows the rules above.
+
+Each round advances compatible next runtime steps together without grouping by
+step name. A model with independent one-, two-, and three-step observers needs
+three runtime passes. Resolvable static work runs directly once per declared
+source per local step. Static-only collection calls neither `data_factory` nor
+`forward_fn`. All passes retain `Mode.CALIB` floating computation under no-grad;
+completed observers receive shape-only checks while other observers continue.
+No intermediate step freezes observers, installs qparams, or enables fake quant.
+Collection completion and usable statistics are validated separately; merely
+beginning and ending an unobserved required step cannot make it ready.
+
+The observer protocol exposes `collection_plan()`, `start_collection_cycle()` and
+`step_observations` so scheduling never rewrites private progress counters.
+`collection_required` identifies policies that need numerical data independently
+of the collection-enable flag. Stateless policies opt out explicitly; affine
+bypass policies retain no-data readiness. `validate_statistics_ready()` is a pure
+readiness check, separate from final grid derivation; extensions may strengthen
+it for their statistical invariants. Disabled collectible sites keep their flags
+and must already have validated usable statistics, or required work fails.
+Frozen/locked imported channel grids also validate delivered runtime/static
+shapes during the runner without replacing their frozen shape metadata.
+
+Factories must provide a fresh iterator per pass and callbacks must reset any
+sample-local state, including KV caches, so replay reproduces equivalent data
+and execution. The runner checks empty/exhausted replay and yielded-item counts;
+it does not compare tensor contents or retain data to replay it. Reports retain
+metadata only and count callback invocations, which can each contain multiple
+model calls. Failure raises rather than returning a successful report.
+
+The initial runner supports the WrapQ/PTQ prepared path, not `GPTQQuantizer`.
+PTQ's compatible GPTQ-imported grids remain supported. Gradient-dependent steps,
+new runtime context production and changing observer inventories are unsupported.
+The decomposed Conv3D wrapper uses lazy sites and rejects runner use; its legacy
+manual path remains available. Recipe/stage/adapter integration belongs to PR3;
+Dataset MSE, OCTAV, matmul-aware objectives and gradient execution are later work.
 
 ### Observation sources
 
@@ -157,16 +217,37 @@ runtime delivery from replayable static tensors explicitly:
 
 | Descriptor | Contract |
 |---|---|
-| `RuntimeObservationSource(site, observer)` | Identifies observations supplied during model execution. |
+| `RuntimeObservationSource(site, observer, available_context=frozenset())` | Identifies observations supplied during model execution and the context keys that path actually delivers. |
 | `StaticObservationSource(site, observer, resolve)` | Identifies a static target and a callable returning its current `Observation`, including available context. |
 
 A resolver obtains the live weight, bias, or constant when called; it must not
 capture a stale tensor snapshot or copy/register parameters again. Declaring a
-source performs no collection and starts or completes no step. A static target
-may still require runtime activation context, so its descriptor does not promise
-that collection can execute independently of the model. Automatic source traversal,
-direct static collection, and replay are deferred. Existing wrappers continue
-their preparation-time parameter collection through `_prepare_calibration()`.
+source performs no collection and starts or completes no step. Source kind is
+explicit and is never inferred from names such as `weight`, `bias`, or `act`.
+Every participating observer must have reproducible declared coverage before its
+statistics can be reset. Missing coverage rejects instead of erasing
+preparation-only statistics. Conflicting declarations also reject.
+
+Static resolvers return an `Observation` with the context actually available at
+that delivery path. A static target may require runtime activation context, so a
+static descriptor alone does not establish that a step can run independently.
+A runtime source declares its `available_context` keys and supplies those values
+through `_fq(..., context=...)`; merely listing a key does not create its value.
+Missing requirements reject with the site and step; an extra dataset pass cannot
+supply undeclared context. Independently resolvable sources are replayed once per
+applicable local step, preserving the multiplicity of multiple sources sharing
+an observer. Resolvers read current parameters, including replacements made after
+preparation, without caching observations.
+
+Built-in preparation hooks retain validation and dynamic-profile setup. Legacy
+implicit observers still eagerly observe static parameters during preparation;
+explicit static plans defer numerical collection until the runner begins their
+steps. A runner's fresh cycle resets unlocked preparation-time statistics and
+replays their declared sources, so eager preparation is not counted twice.
+Runtime-derived constants retain their actual construction semantics: LayerNorm
+epsilon, for example, uses the input's accumulator dtype/device and is a runtime
+source, not an arbitrary CPU/FP32 constant. Wrappers declaring no sources keep
+their manual workflow, but cannot run fresh collection without complete coverage.
 
 ### Freezing and checkpoints
 
@@ -396,19 +477,22 @@ enabled. Obsolete past statistics are never reused as storage or compute qparams
 Use the public API with `PTQConfig` to quantize supported modules:
 
 ```python
-from tico.quantization import prepare, convert
+from tico.quantization import prepare, calibrate, convert
 from tico.quantization.config import PTQConfig
 
-# Step 1: Prepare the model
-model = prepare(model, PTQConfig())
-
-# Step 2: Calibrate
-for batch in calibration_dataloader:
-    model(batch)
-
-# Step 3: Convert to quantized form
-quantized_model = convert(model)
+prepared = prepare(model.eval(), PTQConfig())
+report = calibrate(
+    prepared,
+    data_factory=make_calibration_data,
+    forward_fn=run_calibration_sample,
+)
+quantized_model = convert(prepared)
 ```
+
+Here `make_calibration_data()` provides one replayable pass and
+`run_calibration_sample(prepared, sample)` performs the model invocation. The
+[public guide](../README.md#calibration-runner) also retains the legacy manual
+loop. Collection alone leaves qparams unfrozen.
 
 The [public API guide](../README.md#overview) defines dispatch, `inplace` behavior,
 and conversion-handle ownership. Its

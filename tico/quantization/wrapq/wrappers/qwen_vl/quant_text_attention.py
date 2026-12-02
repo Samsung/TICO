@@ -1004,6 +1004,10 @@ class QuantQwen3VLTextAttention(QuantModuleBase):
             return (*outputs, cache_out)
         return outputs
 
+    def observation_sources(self):
+        """Declare local observations delivered by this wrapper during forward."""
+        return self._runtime_observation_sources()
+
     def _all_observers(self) -> Iterable:
         yield from (
             self.obs_hidden,

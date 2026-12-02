@@ -47,10 +47,21 @@ class QuantGemma4RMSNorm(QuantModuleBase):
         self.obs_act_in = self._make_obs("act_in")
         self.obs_act_out = self._make_obs("act_out")
 
+    def observation_sources(self):
+        if not self.with_scale:
+            # The implicit unit scale is obtained from runtime input shape,
+            # dtype and device, so it is a runtime source.
+            return self._runtime_observation_sources()
+        return (
+            self._static_observation_source(
+                "weight", self.obs_weight, lambda: self.module.weight
+            ),
+        ) + self._runtime_observation_sources((self.obs_act_in, self.obs_act_out))
+
     def _prepare_calibration(self) -> None:
         """Capture the static scale weight when it exists."""
         if self.with_scale:
-            self.obs_weight.collect(self.module.weight)
+            self._collect_static(self.obs_weight, self.module.weight)
 
     def _raw_weight_for_rms_norm(self, x: torch.Tensor) -> torch.Tensor:
         if self.with_scale:
@@ -62,7 +73,7 @@ class QuantGemma4RMSNorm(QuantModuleBase):
         """Return a calibrated or fake-quantized RMSNorm scale tensor."""
         weight = self._raw_weight_for_rms_norm(x)
         if self._mode is Mode.CALIB and not self.with_scale:
-            self.obs_weight.collect(weight.detach())
+            self._fq(weight, self.obs_weight)
         elif self._mode is Mode.QUANT:
             weight = self.obs_weight.fake_quant(weight)
         return weight

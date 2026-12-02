@@ -1114,6 +1114,10 @@ class QuantLlamaAttention(QuantModuleBase):
 
         raise RuntimeError(f"Invalid attention layout: {self.attn_options.layout!r}")
 
+    def observation_sources(self):
+        """Declare local observations delivered by this wrapper during forward."""
+        return self._runtime_observation_sources()
+
     def _all_observers(self):
         """Yield active observers while retaining dormant module attributes."""
         yield from (

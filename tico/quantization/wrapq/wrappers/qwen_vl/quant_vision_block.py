@@ -153,6 +153,10 @@ class QuantQwen3VLVisionBlock(QuantModuleBase):
 
         return hidden_states
 
+    def observation_sources(self):
+        """Declare local observations delivered by this wrapper during forward."""
+        return self._runtime_observation_sources()
+
     def _all_observers(self) -> Iterable:
         """Yield all observers from this module and wrapped submodules."""
         # Local observers for residual connections

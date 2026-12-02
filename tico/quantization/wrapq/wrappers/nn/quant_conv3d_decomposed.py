@@ -81,11 +81,29 @@ class QuantConv3dDecomposed(QuantModuleBase):
         self._dynamic_obs_calibrated = False
         self._dynamic_profile = None
 
+    def validate_calibration_runner(self) -> None:
+        raise RuntimeError(
+            "QuantConv3dDecomposed creates observation sites during forward; "
+            "calibrate() does not support this dynamic observer inventory. "
+            "Use the legacy manual calibration workflow."
+        )
+
+    def observation_sources(self):
+        return (
+            self._static_observation_source(
+                "weight", self.obs_weight, lambda: self.module.weight
+            ),
+        ) + self._runtime_observation_sources(
+            observer
+            for observer in self._all_observers()
+            if observer is not self.obs_weight
+        )
+
     def _prepare_calibration(self) -> None:
         """Collect fixed weights and discard the previous dynamic profile."""
 
         # Collect weight statistics immediately (weights are static)
-        self.obs_weight.collect(self.module.weight)
+        self._collect_static(self.obs_weight, self.module.weight)
 
         # Dynamic sites belong to the next observed temporal profile.
         self._clear_dynamic_observers()

@@ -93,6 +93,10 @@ class QuantLlamaMLP(QuantModuleBase):
         # 5) final projection
         return self.down_proj(h)
 
+    def observation_sources(self):
+        """Declare local observations delivered by this wrapper during forward."""
+        return self._runtime_observation_sources()
+
     def _all_observers(self):
         yield self.obs_act_in
         yield self.obs_mul

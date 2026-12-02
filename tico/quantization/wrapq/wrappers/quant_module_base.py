@@ -33,10 +33,13 @@ class RuntimeObservationSource:
 
     Declarations describe the source of observations; they do not collect or
     schedule work. Site names are relative to the declaring wrapper.
+    ``available_context`` names the keys that this delivery path supplies;
+    requirements are checked against them before starting a collection cycle.
     """
 
     site: str
     observer: ObserverBase
+    available_context: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -163,10 +166,41 @@ class QuantModuleBase(nn.Module, ABC):
     ) -> Iterable[RuntimeObservationSource | StaticObservationSource]:
         """Declare local sources without collecting or traversing children.
 
-        Existing wrappers retain preparation-time parameter collection. Source
-        discovery and replay are the responsibility of a future runner.
+        Built-in wrappers explicitly declare runtime delivery and live static
+        resolvers. Extensions with collection sites must do the same to use the
+        runner; an empty declaration never implies runtime coverage.
         """
         return ()
+
+    def _runtime_observation_sources(
+        self, observers: Optional[Iterable[ObserverBase]] = None
+    ) -> tuple[RuntimeObservationSource, ...]:
+        """Declare known runtime sites; never infer source kinds from names."""
+        selected = set(self._all_observers() if observers is None else observers)
+        return tuple(
+            RuntimeObservationSource(name, observer)
+            for name, observer in self.named_observers(recurse=False)
+            if observer in selected
+        )
+
+    def _static_observation_source(
+        self,
+        site: str,
+        observer: ObserverBase,
+        resolve_tensor: Callable[[], torch.Tensor],
+    ) -> StaticObservationSource:
+        """Borrow a current owner tensor each time a static step is executed."""
+        return StaticObservationSource(
+            site, observer, lambda: Observation(resolve_tensor(), {})
+        )
+
+    def _collect_static(self, observer: ObserverBase, tensor: torch.Tensor) -> None:
+        """Keep legacy eager collection while deferring explicit step plans."""
+        if not observer.uses_explicit_collection:
+            observer.collect(tensor)
+
+    def validate_calibration_runner(self) -> None:
+        """Reject wrapper-specific execution limitations before collection resets."""
 
     def local_observer_groups(self) -> dict[str, tuple[ObserverBase, ...]]:
         """Declare required sites and optional execution capabilities."""

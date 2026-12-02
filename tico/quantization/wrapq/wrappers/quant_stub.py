@@ -47,6 +47,10 @@ class QuantStubWrapper(QuantModuleBase):
         """Return the input through the current WrapQ activation mode."""
         return self._fq(self.module(input_), self.obs_act_out)
 
+    def observation_sources(self):
+        """Declare local observations delivered by this wrapper during forward."""
+        return self._runtime_observation_sources()
+
     def _all_observers(self):
         """Return the activation observer owned by this wrapper."""
         return (self.obs_act_out,)

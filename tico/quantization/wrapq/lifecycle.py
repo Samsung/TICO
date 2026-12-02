@@ -247,6 +247,9 @@ def enable_calibration(root: nn.Module) -> None:
         module._conditional_unavailable = False
     for module in modules:
         module._prepare_calibration()
+    # An explicit manual reset also abandons any failed runner cycle.
+    if hasattr(root, "_tico_calibration_failed"):
+        setattr(root, "_tico_calibration_failed", False)
 
 
 def _available(
@@ -272,6 +275,10 @@ def _entry_available(
 
 def freeze_qparams(root: nn.Module) -> None:
     """Derive and validate without mutation, then install small owned snapshots."""
+    if getattr(root, "_tico_calibration_failed", False):
+        raise ObserverNotReadyError(
+            "incomplete failed collection cycle; call calibrate() again before conversion."
+        )
     modules = _modules(root)
     groups, required, observers, conditional = _inventory(root, modules)
     plan: FreezePlan = {}

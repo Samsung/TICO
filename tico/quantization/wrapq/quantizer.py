@@ -57,6 +57,12 @@ class PTQQuantizer(BaseQuantizer):
         enable_calibration(model)
         return model
 
+    def calibrate(self, model, *, data_factory, forward_fn):
+        """Collect through the WrapQ runner without freezing or replacing model."""
+        from tico.quantization.wrapq.calibration import run_calibration
+
+        return run_calibration(model, data_factory=data_factory, forward_fn=forward_fn)
+
     @torch.no_grad()
     def convert(self, model):
         from tico.quantization.wrapq.lifecycle import freeze_qparams

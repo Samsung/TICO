@@ -263,6 +263,10 @@ class QuantGemma4ForConditionalGeneration(QuantModuleBase, GenerationMixin):
     def set_experts_implementation(self, experts_implementation):
         return self.module.set_experts_implementation(experts_implementation)
 
+    def observation_sources(self):
+        """Declare local observations delivered by this wrapper during forward."""
+        return self._runtime_observation_sources()
+
     def _all_observers(self) -> Iterable:
         """Return observers owned directly by this wrapper."""
         if self.config.get_text_config().final_logit_softcapping is None:

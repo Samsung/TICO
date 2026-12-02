@@ -301,6 +301,38 @@ class AffineObserverBase(ObserverBase):
             raise RuntimeError(f"Observer {self.name!r}: expected affine frozen state.")
         self._validate_grid(state)
 
+    @property
+    def collection_required(self) -> bool:
+        return self.fake_quant_enabled
+
+    def validate_statistics_ready(self, *, require_extent: bool = True) -> None:
+        self._check_frozen_policy()
+        if self._frozen:
+            self.validate_candidate(self.require_frozen())
+            return
+        if self.authoritative_collection:
+            self._validate_grid(self._grid_state(), require_extent=require_extent)
+            return
+        if not self.collection_required:
+            return
+        minimum, maximum = self._statistics_bounds()
+        if not (
+            minimum.numel()
+            and minimum.shape == maximum.shape
+            and bool(torch.isfinite(minimum).all())
+            and bool(torch.isfinite(maximum).all())
+            and bool((minimum <= maximum).all())
+        ):
+            error = (
+                ObserverNotReadyError
+                if bool(torch.isposinf(minimum).all())
+                and bool(torch.isneginf(maximum).all())
+                else RuntimeError
+            )
+            raise error(
+                f"Observer {self.name!r}: missing or invalid calibration statistics."
+            )
+
     def derive_candidate(self) -> FrozenObserverState:
         self.validate_collection_ready()
         if self._requires_recalibration:
