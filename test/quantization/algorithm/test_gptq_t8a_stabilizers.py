@@ -101,6 +101,17 @@ class TestGPTQStabilizerConfig(unittest.TestCase):
         self.assertEqual(conf.mse_tolerance, 1e-5)
         self.assertEqual(conf.actorder_precision, 1e-3)
 
+    def test_universal_config_rejects_knobs(self):
+        # The universal executor drops both knobs (GPTQProtocol has no
+        # parameters for them, even when its default factory builds the
+        # classic GPTQ class), so UniversalGPTQConfig must reject non-default
+        # values instead of silently ignoring them.
+        UniversalGPTQConfig().validate()
+        with self.assertRaises(ValueError):
+            UniversalGPTQConfig(mse_tolerance=1e-5).validate()
+        with self.assertRaises(ValueError):
+            UniversalGPTQConfig(actorder_precision=1e-3).validate()
+
     def test_mse_tolerance_range(self):
         GPTQConfig(mse_tolerance=0.0).validate()
         GPTQConfig(mse_tolerance=1e-5).validate()

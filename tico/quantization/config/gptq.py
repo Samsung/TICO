@@ -241,6 +241,25 @@ class UniversalGPTQConfig(GPTQConfig):
         # First validate parent class
         super().validate()
 
+        # The universal executor drops both stabilizer knobs before they can
+        # reach the GPTQ implementation (GPTQProtocol has no parameters for
+        # them), so a non-default value would be silently ignored even though
+        # the default factory instantiates the classic GPTQ class that does
+        # support them. Reject instead of silently ignoring; remove this guard
+        # once GPTQProtocol carries the parameters through.
+        if self.mse_tolerance != 0.0:
+            raise ValueError(
+                f"mse_tolerance is not supported by the universal GPTQ "
+                f"quantizer. got {self.mse_tolerance}. "
+                f"Use GPTQConfig for the classic quantizer."
+            )
+        if self.actorder_precision is not None:
+            raise ValueError(
+                f"actorder_precision is not supported by the universal GPTQ "
+                f"quantizer. got {self.actorder_precision}. "
+                f"Use GPTQConfig for the classic quantizer."
+            )
+
         if not isinstance(self.gptq_v2_alpha, (int, float)):
             raise TypeError(
                 f"gptq_v2_alpha must be a number (int or float). "
