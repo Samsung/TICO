@@ -45,11 +45,14 @@ def build_vlm_calibration_inputs(
 
     Per-dataset filtering
     ---------------------
-    When a dataset entry in ``datasets`` contains a ``filter`` block with
-    ``n_per_class > 0``, that dataset is loaded in non-streaming mode and
-    filtered to select up to ``n_per_class`` samples per class (as determined
-    by ``filter.field``, default ``image_classes``), instead of taking the
-    first ``n_samples``.  Only selected rows are materialized (decoded).
+    When a dataset entry in ``datasets`` contains an active ``filter`` block
+    (``n_per_class > 0``, or a ``question_ids`` pin), that dataset is loaded
+    in non-streaming mode and filtered instead of taking the first
+    ``n_samples``.  With ``n_per_class``, up to that many samples per class
+    are selected (as determined by ``filter.field``, default
+    ``image_classes``).  With ``question_ids``, exactly the listed rows are
+    selected (class quotas and image deduplication are bypassed for pinned
+    rows).  Only selected rows are materialized (decoded).
 
     Example YAML::
 
@@ -60,6 +63,7 @@ def build_vlm_calibration_inputs(
               filter:
                 field: image_classes
                 n_per_class: 5
+                question_ids: null   # or a list pinning exact rows
             wikitext2:
               n_samples: 128
 

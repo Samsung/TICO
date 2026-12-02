@@ -25,9 +25,10 @@ except ModuleNotFoundError:
 
 install_optional_dependency_stubs()
 
+import contextlib
+import io
 import unittest
-from typing import Any, Dict
-
+from typing import Any, Dict, List
 from unittest.mock import MagicMock, patch
 
 import tico.quantization.recipes.data.vlm as vlm_data
@@ -279,6 +280,44 @@ class TestFilterConfigNormalization(unittest.TestCase):
             )
             self.assertEqual(config["textvqa"]["filter"]["n_per_class"], 0)
 
+    def _normalize_qids(self, question_ids):
+        config = vlm_data.normalize_mixed_dataset_config(
+            {
+                "textvqa": {
+                    "n_samples": 8,
+                    "filter": {"n_per_class": 0, "question_ids": question_ids},
+                }
+            },
+            default_n_samples=8,
+        )
+        return config["textvqa"]["filter"]["question_ids"]
+
+    def test_question_ids_preserved(self):
+        """Every supported filter key must survive normalization verbatim."""
+        self.assertEqual(self._normalize_qids([1, "2", 3]), [1, "2", 3])
+        self.assertEqual(self._normalize_qids([7]), [7])
+
+    def test_question_ids_null_allowed(self):
+        self.assertIsNone(self._normalize_qids(None))
+
+    def test_question_ids_empty_list_raises(self):
+        with self.assertRaises(ValueError):
+            self._normalize_qids([])
+
+    def test_question_ids_non_list_raises(self):
+        with self.assertRaises(TypeError):
+            self._normalize_qids("12")
+
+    def test_question_ids_bool_raises(self):
+        # bool is an int subclass: True would silently coerce to 1.
+        with self.assertRaises(ValueError):
+            self._normalize_qids([1, True])
+
+    def test_question_ids_float_raises(self):
+        # 1.5 would silently truncate to 1 under int() coercion.
+        with self.assertRaises(ValueError):
+            self._normalize_qids([1.5])
+
 
 class TestMixedModeClassFiltering(unittest.TestCase):
     """Tests that get_mixed_calib_inputs routes textvqa through class filtering
@@ -318,6 +357,43 @@ class TestMixedModeClassFiltering(unittest.TestCase):
         fc = mock_calib.call_args.kwargs["filter_config"]
         self.assertIsInstance(fc, CalibFilterConfig)
         self.assertIs(fc.verbose, False)
+
+    def test_question_ids_flow_to_calib_config(self):
+        """A normalized ``question_ids`` pin must reach the CalibFilterConfig.
+
+        Regression test for the same pass-through class of bug as the
+        ``verbose`` one: the pin must survive normalize -> mixed-config ->
+        CalibFilterConfig unchanged, and a pin-only filter (without
+        ``n_per_class``) must still activate the filtered branch.
+        """
+        dataset_config = vlm_data.normalize_mixed_dataset_config(
+            {
+                "textvqa": {
+                    "n_samples": 50,
+                    "filter": {"n_per_class": 0, "question_ids": [7, "8"]},
+                }
+            },
+            default_n_samples=8,
+        )
+
+        processor = MagicMock()
+
+        with patch(
+            "tico.quantization.evaluation.vlm_eval_utils.get_calib_inputs"
+        ) as mock_calib:
+            mock_calib.return_value = [{"input_ids": "textvqa_pinned"}]
+
+            get_mixed_calib_inputs(
+                processor=processor,
+                dataset_config=dataset_config,
+                max_seq_len=2048,
+            )
+
+        mock_calib.assert_called_once()
+        fc = mock_calib.call_args.kwargs["filter_config"]
+        self.assertIsInstance(fc, CalibFilterConfig)
+        self.assertEqual(fc.question_ids, [7, "8"])
+        self.assertTrue(fc.is_active)
 
     def test_filtered_branch_forwards_dataset_policy_flags(self):
         """The filtered branch must forward dataset-usage policy flags.
@@ -512,7 +588,7 @@ class TestMixedModeClassFiltering(unittest.TestCase):
 class TestDatasetFilterIndices(unittest.TestCase):
     """dataset_filter_indices must match dataset_filter's selection exactly."""
 
-    def _examples(self):
+    def _examples(self) -> List[Dict[str, Any]]:
         return [
             {
                 "image_classes": ["cat"],
@@ -594,6 +670,319 @@ class TestDatasetFilterIndices(unittest.TestCase):
             [[], []], filter_config=CalibFilterConfig(n_per_class=1, verbose=False)
         )
         self.assertEqual(indices, [0, 1])
+
+
+class TestQuestionIdPinning(unittest.TestCase):
+    """filter.question_ids must pin exact rows and restrict the candidate pool."""
+
+    def _indices_with_pin(self, filter_config) -> List[int]:
+        examples: List[Dict[str, Any]] = [
+            {
+                "image_classes": ["cat"],
+                "image_id": 1,
+                "question_id": 11,
+                "question": "q1",
+            },
+            {
+                "image_classes": ["dog"],
+                "image_id": 2,
+                "question_id": 12,
+                "question": "q2",
+            },
+            {
+                "image_classes": ["cat"],
+                "image_id": 3,
+                "question_id": 13,
+                "question": "q3",
+            },
+            {
+                "image_classes": ["cat", "dog"],
+                "image_id": 4,
+                "question_id": 14,
+                "question": "q4",
+            },
+            {
+                "image_classes": [],
+                "image_id": 5,
+                "question_id": 15,
+                "question": "q5",
+            },
+        ]
+        selected = dataset_filter(examples, filter_config, dataset_name="toy")
+        indices = dataset_filter_indices(
+            class_values=[ex["image_classes"] for ex in examples],
+            image_ids=[ex["image_id"] for ex in examples],
+            filter_config=filter_config,
+            dataset_name="toy",
+            question_ids=[ex["question_id"] for ex in examples],
+            questions=[ex["question"] for ex in examples],
+        )
+        self.assertEqual(indices, [examples.index(ex) for ex in selected])
+        return indices
+
+    def test_pin_with_quota_selects_exact_rows(self):
+        indices = self._indices_with_pin(
+            CalibFilterConfig(
+                n_per_class=2,
+                max_classes=50,
+                distinct_images=True,
+                question_ids=[11, 12, 14],
+                verbose=False,
+            )
+        )
+        # Under pinning, quotas and image-dedup are bypassed: the pin
+        # selects exactly the listed rows and can never drop one.
+        self.assertEqual(indices, [0, 1, 3])
+
+    def test_pin_bypasses_class_quota(self):
+        # 3 pinned rows carry the class "cat" while n_per_class=2: no pinned
+        # row may be silently dropped by the quota.
+        indices = self._indices_with_pin(
+            CalibFilterConfig(
+                n_per_class=2,
+                max_classes=50,
+                distinct_images=False,
+                question_ids=[11, 12, 13, 14],
+                verbose=False,
+            )
+        )
+        self.assertEqual(indices, [0, 1, 2, 3])
+
+    def test_pin_bypasses_image_dedup(self):
+        # Two pinned rows share an image_id: both must be kept even with
+        # distinct_images=True, regardless of whether the rows carry class
+        # labels or not (the dedup contract is uniform for pinned rows).
+        examples = [
+            {
+                "image_classes": ["cat"],
+                "image_id": 1,
+                "question_id": 21,
+                "question": "q1",
+            },
+            {
+                "image_classes": ["cat"],
+                "image_id": 1,
+                "question_id": 22,
+                "question": "q2",
+            },
+            # Pinned class-less rows sharing an image (reviewer scenario).
+            {
+                "image_classes": [],
+                "image_id": 99,
+                "question_id": 23,
+                "question": "q3",
+            },
+            {
+                "image_classes": [],
+                "image_id": 99,
+                "question_id": 24,
+                "question": "q4",
+            },
+        ]
+        selected = dataset_filter(
+            examples,
+            CalibFilterConfig(
+                n_per_class=2,
+                distinct_images=True,
+                question_ids=[21, 22, 23, 24],
+                verbose=False,
+            ),
+            dataset_name="toy",
+        )
+        self.assertEqual([ex["question_id"] for ex in selected], [21, 22, 23, 24])
+
+    def test_pin_without_quota_selects_all_pinned_rows(self):
+        indices = self._indices_with_pin(
+            CalibFilterConfig(
+                n_per_class=0,
+                distinct_images=True,
+                question_ids=[12, 14, 15],
+                verbose=False,
+            )
+        )
+        self.assertEqual(indices, [1, 3, 4])
+
+    def test_pin_ignores_rows_outside_pin(self):
+        indices = self._indices_with_pin(
+            CalibFilterConfig(
+                n_per_class=1,
+                distinct_images=True,
+                question_ids=[13],
+                verbose=False,
+            )
+        )
+        self.assertEqual(indices, [2])
+
+    def test_pin_missing_ids_are_skipped(self):
+        indices = self._indices_with_pin(
+            CalibFilterConfig(
+                n_per_class=2,
+                distinct_images=True,
+                question_ids=[11, 999],
+                verbose=False,
+            )
+        )
+        self.assertEqual(indices, [0])
+
+    def test_pin_activates_filter_without_quota(self):
+        self.assertTrue(CalibFilterConfig(n_per_class=0, question_ids=[1]).is_active)
+        self.assertFalse(CalibFilterConfig(n_per_class=0).is_active)
+
+    def test_pin_matching_no_rows_raises(self):
+        # A pin is an explicit assertion about exact rows: a pin set that
+        # matches no rows (typo, wrong split/dataset) is a configuration
+        # error and must fail fast instead of silently yielding an empty
+        # calibration contribution.
+        with self.assertRaises(ValueError):
+            self._indices_with_pin(
+                CalibFilterConfig(
+                    n_per_class=2,
+                    distinct_images=True,
+                    question_ids=[997, 998, 999],
+                    verbose=False,
+                )
+            )
+
+    def test_pin_partial_miss_warns_without_verbose(self):
+        # Partial misses are reported even when verbose=False.
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            self._indices_with_pin(
+                CalibFilterConfig(
+                    n_per_class=2,
+                    distinct_images=True,
+                    question_ids=[11, 999],
+                    verbose=False,
+                )
+            )
+        self.assertIn("[warn]", buf.getvalue())
+        self.assertIn("999", buf.getvalue())
+
+    def test_pin_with_classes_raises(self):
+        # 'classes' plus a pin would silently degrade the class restriction
+        # to a no-op: the combination is a configuration error.
+        with self.assertRaises(ValueError):
+            self._indices_with_pin(
+                CalibFilterConfig(
+                    n_per_class=2,
+                    classes=["dog"],
+                    distinct_images=True,
+                    question_ids=[11],
+                    verbose=False,
+                )
+            )
+
+    def test_normalize_rejects_classes_with_question_ids(self):
+        from tico.quantization.recipes.data.dataset_config import (
+            _normalize_filter_config,
+        )
+
+        with self.assertRaises(ValueError):
+            _normalize_filter_config(
+                {
+                    "field": "image_classes",
+                    "classes": ["dog"],
+                    "question_ids": [1, 2],
+                },
+                context="calibration.datasets.0",
+            )
+        # Without the pin the same filter normalizes fine.
+        normalized = _normalize_filter_config(
+            {"field": "image_classes", "classes": ["dog"], "n_per_class": 2},
+            context="calibration.datasets.0",
+        )
+        self.assertEqual(normalized["classes"], ["dog"])
+
+    def test_dataset_filter_missing_question_id_column_raises(self):
+        # The examples path must surface the missing-column configuration
+        # error instead of silently passing placeholder ids and selecting
+        # nothing.
+        examples = [
+            {"image_classes": ["cat"], "image_id": 1, "question": "q1"},
+        ]
+        with self.assertRaises(ValueError):
+            dataset_filter(
+                examples,
+                CalibFilterConfig(
+                    n_per_class=2,
+                    distinct_images=True,
+                    question_ids=[11],
+                    verbose=False,
+                ),
+                dataset_name="toy",
+            )
+
+    def test_normalize_rejects_bool_question_ids(self):
+        # bool is an int subclass: True would silently coerce to 1.
+        from tico.quantization.recipes.data.dataset_config import (
+            _normalize_filter_config,
+        )
+
+        with self.assertRaises(ValueError):
+            _normalize_filter_config(
+                {"field": "image_classes", "n_per_class": 2, "question_ids": [1, True]},
+                context="calibration.datasets.0",
+            )
+
+    def test_normalize_rejects_float_question_ids(self):
+        # 1.5 would silently truncate to 1 under int() coercion.
+        from tico.quantization.recipes.data.dataset_config import (
+            _normalize_filter_config,
+        )
+
+        with self.assertRaises(ValueError):
+            _normalize_filter_config(
+                {"field": "image_classes", "n_per_class": 2, "question_ids": [1.5]},
+                context="calibration.datasets.0",
+            )
+
+    def test_pin_matches_int_and_zero_padded_str_forms(self):
+        # Id matching tolerates int/str formatting: pinned 7 matches a stored
+        # "007" and pinned "007" matches a stored 7.
+        cfg_int_pin = CalibFilterConfig(
+            n_per_class=0,
+            distinct_images=True,
+            question_ids=[7],
+            verbose=False,
+        )
+        self.assertEqual(
+            dataset_filter_indices(
+                class_values=[["cat"], ["dog"]],
+                image_ids=[1, 2],
+                filter_config=cfg_int_pin,
+                dataset_name="toy",
+                question_ids=["007", 12],
+            ),
+            [0],
+        )
+        cfg_str_pin = CalibFilterConfig(
+            n_per_class=0,
+            distinct_images=True,
+            question_ids=["007"],
+            verbose=False,
+        )
+        self.assertEqual(
+            dataset_filter_indices(
+                class_values=[["cat"], ["dog"]],
+                image_ids=[1, 2],
+                filter_config=cfg_str_pin,
+                dataset_name="toy",
+                question_ids=[7, 12],
+            ),
+            [0],
+        )
+
+    def test_pin_without_question_id_column_raises(self):
+        with self.assertRaises(ValueError):
+            dataset_filter_indices(
+                class_values=[["cat"]],
+                image_ids=[1],
+                filter_config=CalibFilterConfig(
+                    n_per_class=1, question_ids=[11], verbose=False
+                ),
+                dataset_name="toy",
+                question_ids=None,
+            )
 
 
 class TestGetCalibInputsLazyFilter(unittest.TestCase):

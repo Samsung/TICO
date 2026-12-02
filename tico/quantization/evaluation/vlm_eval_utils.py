@@ -20,8 +20,7 @@ import re
 import string
 import tempfile
 from dataclasses import dataclass, field
-
-from typing import Any, Dict, Iterable, List, Optional, Tuple, TypedDict
+from typing import Any, Dict, Iterable, List, Optional, Set, Tuple, TypedDict
 
 import torch
 from datasets import Dataset, IterableDataset, load_dataset
@@ -58,6 +57,17 @@ class CalibFilterConfig:
             appears at most once in the calibration set.
         filter_field: Name of the dataset field that holds the list of
             classes for each example.  Defaults to ``"image_classes"``.
+        question_ids: Optional explicit list of ``question_id`` values.  When
+            provided, exactly the rows whose ``question_id`` is in this list
+            are selected (ids missing from the dataset are skipped with a
+            warning; if none of the pinned ids match any row, a ``ValueError``
+            is raised).  The pin fully defines the selection, so class quotas
+            (``n_per_class``, ``max_classes``) and image deduplication
+            (``distinct_images``) are bypassed for the pinned rows and can
+            never silently drop one; combining ``classes`` with the pin
+            raises a configuration error.  Id matching tolerates int/str
+            formatting (pinned ``7`` also matches a stored ``"007"``).  Activates the filter path
+            even when ``n_per_class`` is ``0``.
         verbose: When ``True``, print progress information about discovered
                     classes, selected samples, and per-class counts.  Defaults to
                     ``False`` (silent).
@@ -68,12 +78,13 @@ class CalibFilterConfig:
     max_classes: Optional[int] = None
     distinct_images: bool = True
     filter_field: str = "image_classes"
+    question_ids: Optional[List[Any]] = None
     verbose: bool = False
 
     @property
     def is_active(self) -> bool:
         """Return ``True`` when class filtering should be applied."""
-        return self.n_per_class > 0
+        return self.n_per_class > 0 or bool(self.question_ids)
 
 
 def normalize_answer(s: str) -> str:
@@ -1750,6 +1761,7 @@ def get_mixed_calib_inputs(
           classes: null           # optional list of class names
           max_classes: null        # optional cap
           distinct_images: true    # dedup by image_id
+          question_ids: null       # optional list of question_id values pinning exact rows
           verbose: true
 
     Args:
@@ -1790,20 +1802,30 @@ def get_mixed_calib_inputs(
 
         # --- Per-dataset filter block (e.g. TextVQA class filtering) ---
         filter_dict: Optional[Dict[str, Any]] = config.get("filter")
-        if filter_dict and filter_dict.get("n_per_class", 0) > 0:
+        if filter_dict and (
+            (filter_dict.get("n_per_class") or 0) > 0 or filter_dict.get("question_ids")
+        ):
             fc = CalibFilterConfig(
-                n_per_class=int(filter_dict["n_per_class"]),
+                n_per_class=int(filter_dict.get("n_per_class", 0) or 0),
                 classes=filter_dict.get("classes"),
                 max_classes=filter_dict.get("max_classes"),
                 distinct_images=filter_dict.get("distinct_images", True),
                 filter_field=filter_dict.get("field", "image_classes"),
+                question_ids=filter_dict.get("question_ids"),
                 verbose=filter_dict.get("verbose", True),
             )
 
-            print(
-                f"[info] Filtering '{dataset}' by {fc.filter_field} "
-                f"(n_per_class={fc.n_per_class}) in mixed mode"
-            )
+            if fc.question_ids is not None:
+                print(
+                    f"[info] Filtering '{dataset}' by {fc.filter_field} "
+                    f"(n_per_class={fc.n_per_class}, "
+                    f"{len(fc.question_ids)} pinned question_ids) in mixed mode"
+                )
+            else:
+                print(
+                    f"[info] Filtering '{dataset}' by {fc.filter_field} "
+                    f"(n_per_class={fc.n_per_class}) in mixed mode"
+                )
             class_inputs = get_calib_inputs(
                 dataset=dataset,
                 processor=processor,
@@ -1905,6 +1927,26 @@ def get_mixed_calib_inputs(
 # ============================================================
 
 
+def _pin_id_keys(qid: Any) -> Set[str]:
+    """String keys under which a question_id can match a pinned id.
+
+    Matching tolerates int/str formatting differences: the pinned id ``7``
+    also matches a stored ``"007"`` (and vice versa) because both the raw
+    and the canonical integer string form are accepted.
+    """
+    keys = {str(qid)}
+    try:
+        keys.add(str(int(str(qid).strip())))
+    except (TypeError, ValueError):
+        pass
+    return keys
+
+
+def _pin_id_matches(row_qid: Any, allowed_keys: Set[str]) -> bool:
+    """Return True when a row id matches any key of the pinned ids."""
+    return bool(_pin_id_keys(row_qid) & allowed_keys)
+
+
 def dataset_filter_indices(
     class_values: List[Any],
     image_ids: Optional[List[Any]] = None,
@@ -1929,9 +1971,14 @@ def dataset_filter_indices(
             deduplication when ``filter_config.distinct_images`` is True.
             Pass None when the dataset has no ``image_id`` column.
         filter_config: Filtering configuration.  When None or inactive
-            (``n_per_class <= 0``), all indices are returned.
+            (``n_per_class <= 0`` and no ``question_ids``), all indices are
+            returned.
         dataset_name: Dataset name for log/error messages.
-        question_ids: Optional per-row question ids (verbose logging only).
+        question_ids: Optional per-row ``question_id`` values.  When
+            ``filter_config.question_ids`` is set, exactly the rows with a
+            matching id are selected and quotas/image-dedup do not apply to
+            them; if none of the pinned ids match any row, a ``ValueError``
+            is raised. Otherwise they are used for verbose logging only.
         questions: Optional per-row question texts (verbose logging only).
 
     Returns:
@@ -1941,9 +1988,63 @@ def dataset_filter_indices(
     if filter_config is None or not filter_config.is_active:
         return list(range(n_rows))
 
+    # --- Question-id pinning: restrict the candidate pool to exact rows ---
+    if filter_config.question_ids is not None and question_ids is None:
+        raise ValueError(
+            f"filter.question_ids was set for dataset '{dataset_name}' but "
+            f"the dataset has no 'question_id' column. Please remove "
+            f"'question_ids' from the filter configuration."
+        )
+    allowed_question_ids: Optional[Set[str]] = None
+    row_question_ids: List[Any] = question_ids if question_ids is not None else []
+    if filter_config.question_ids is not None:
+        allowed_question_ids = set()
+        for q in filter_config.question_ids:
+            allowed_question_ids |= _pin_id_keys(q)
+        present: Set[str] = set()
+        for rq in row_question_ids:
+            present |= _pin_id_keys(rq)
+        missing_pinned = [
+            q for q in filter_config.question_ids if not (_pin_id_keys(q) & present)
+        ]
+        if len(missing_pinned) == len(filter_config.question_ids):
+            # A pin is an explicit user assertion about exact rows: zero
+            # matches mean a configuration error (typo, wrong split or wrong
+            # dataset), not something to degrade silently into an empty
+            # calibration contribution.
+            raise ValueError(
+                f"filter.question_ids for dataset '{dataset_name}' matched no "
+                f"rows (pinned: {sorted(allowed_question_ids)[:20]}). Check "
+                f"the ids and the dataset/split."
+            )
+        if filter_config.classes is not None:
+            # Same contract as _normalize_filter_config: 'classes' plus a pin
+            # would silently degrade the class restriction to a no-op.
+            raise ValueError(
+                f"filter.classes cannot be combined with filter.question_ids "
+                f"for dataset '{dataset_name}': the pin selects exactly the "
+                f"listed rows, so a class restriction would be silently "
+                f"ignored. Remove one of them."
+            )
+        if missing_pinned:
+            # Partial misses are always reported, verbose or not: the user
+            # asserted exact rows, so every unresolved id matters.
+            print(
+                f"[warn] {len(missing_pinned)} pinned question_ids were not "
+                f"found in dataset '{dataset_name}': "
+                f"{sorted(str(q) for q in missing_pinned)[:20]}"
+            )
+
     # --- Phase 1: discover classes and their frequencies ---
+    # When question_ids are pinned, class discovery is restricted to the pinned
+    # rows so that the pin fully defines the candidate pool (classes that only
+    # occur outside the pinned rows must not affect selection).
     class_freq: Dict[str, int] = {}
-    for filter_classes in class_values:
+    for idx, filter_classes in enumerate(class_values):
+        if allowed_question_ids is not None and (
+            not _pin_id_matches(row_question_ids[idx], allowed_question_ids)
+        ):
+            continue
         if not filter_classes:
             continue
         for cls in filter_classes:
@@ -1951,8 +2052,22 @@ def dataset_filter_indices(
             class_freq[cls_str] = class_freq.get(cls_str, 0) + 1
 
     if not class_freq:
-        # The field exists but no sample carries any class value (or the input
-        # is empty): there is nothing to filter by, so keep the data as-is.
+        # The field exists but no (pinned) sample carries any class value.
+        if allowed_question_ids is not None:
+            # Pinning alone still selects the pinned rows.
+            pinned = [
+                idx
+                for idx in range(n_rows)
+                if _pin_id_matches(row_question_ids[idx], allowed_question_ids)
+            ]
+            if filter_config.verbose:
+                print(
+                    f"[warn] Filter field '{filter_config.filter_field}' contains no "
+                    f"class values among pinned samples of dataset '{dataset_name}'; "
+                    f"returning all {len(pinned)} pinned samples."
+                )
+            return pinned
+        # There is nothing to filter by, so keep the data as-is.
         if filter_config.verbose:
             print(
                 f"[warn] Filter field '{filter_config.filter_field}' contains no "
@@ -1981,10 +2096,17 @@ def dataset_filter_indices(
             f"[info] {len(class_freq)} unique filter classes discovered, "
             f"using {len(target_classes)} classes"
         )
-        print(
-            f"[info] Selecting up to {filter_config.n_per_class} samples per class "
-            f"→ up to {len(target_classes) * filter_config.n_per_class} total samples"
-        )
+        if allowed_question_ids is not None:
+            print(
+                f"[info] Pinning active: selecting exactly the "
+                f"{len(filter_config.question_ids or [])} pinned question_ids "
+                f"(class quotas and image dedup are bypassed)"
+            )
+        else:
+            print(
+                f"[info] Selecting up to {filter_config.n_per_class} samples per class "
+                f"→ up to {len(target_classes) * filter_config.n_per_class} total samples"
+            )
 
     # --- Phase 2: select samples ---
     class_counts: Dict[str, int] = {c: 0 for c in target_classes}
@@ -1992,9 +2114,42 @@ def dataset_filter_indices(
     selected_indices: List[int] = []
     seen_image_ids: set = set()
     skipped_dup_images = 0
+    # Strict per-class quotas apply only to quota-driven selection.  When
+    # question_ids pinning is active, the pin promises the exact set of rows,
+    # so quotas and image dedup must never silently drop a pinned row.
+    pin_active = allowed_question_ids is not None
+    per_class_quota: Optional[int] = (
+        filter_config.n_per_class
+        if filter_config.n_per_class > 0 and not pin_active
+        else None
+    )
+
+    if pin_active and (
+        filter_config.n_per_class > 0
+        or filter_config.max_classes is not None
+        or filter_config.distinct_images
+    ):
+        print(
+            "[warn] filter.question_ids is set: class quotas (n_per_class, "
+            "max_classes) and image deduplication are bypassed for pinned "
+            "samples (the pin selects exactly the listed rows)."
+        )
 
     for idx, filter_classes in enumerate(class_values):
+        if allowed_question_ids is not None and (
+            not _pin_id_matches(row_question_ids[idx], allowed_question_ids)
+        ):
+            continue
+
         if not filter_classes:
+            if allowed_question_ids is None:
+                continue
+            # A pinned row without class values is kept as-is: the pin fully
+            # defines the candidate pool and quotas cannot apply to it.
+            if filter_config.verbose:
+                qid = row_question_ids[idx]
+                print(f"  [selected] question_id={qid}  classes=[]  Q: (pinned row)")
+            selected_indices.append(idx)
             continue
 
         # Deduplicated target classes carried by this sample (order preserved).
@@ -2002,20 +2157,28 @@ def dataset_filter_indices(
             dict.fromkeys(str(c) for c in filter_classes if str(c) in target_set)
         )
         if not sample_classes:
+            if allowed_question_ids is None:
+                continue
+            # A pinned row without any target class is kept as-is: the pin
+            # fully defines the candidate pool and quotas cannot apply to it.
+            if filter_config.verbose:
+                qid = row_question_ids[idx]
+                print(f"  [selected] question_id={qid}  classes=[]  Q: (pinned row)")
+            selected_indices.append(idx)
             continue
 
         # Strict per-class cap: a multi-label sample is selected only when ALL
         # of its target classes are still under quota.  This keeps class_counts
         # equal to the actual selected-set distribution.
-        if any(
-            class_counts[cls] >= filter_config.n_per_class for cls in sample_classes
+        if per_class_quota is not None and any(
+            class_counts[cls] >= per_class_quota for cls in sample_classes
         ):
             continue
 
         # When distinct_images is enabled, skip samples whose image has
         # already been selected. Deduplicating by image_id ensures each calibration
         # sample comes from a distinct image.
-        if filter_config.distinct_images and image_ids is not None:
+        if filter_config.distinct_images and image_ids is not None and not pin_active:
             image_id = image_ids[idx]
             if image_id is not None:
                 if image_id in seen_image_ids:
@@ -2055,12 +2218,21 @@ def dataset_filter(
     dataset_name: str = "",
 ) -> List[Dict[str, Any]]:
     """
-    Filter dataset examples by per-class quota.
+    Filter dataset examples by per-class quota or exact question-id pinning.
 
     All filtering parameters (``n_per_class``, ``classes``, ``max_classes``,
-    ``distinct_images``, ``filter_field``) are read from *filter_config*.
+    ``distinct_images``, ``filter_field``, ``question_ids``) are read from
+    *filter_config*.
 
     **Selection algorithm**
+
+    0.  **Question-id pinning** — when ``filter_config.question_ids`` is
+        provided, selection is restricted to exactly the rows whose
+        ``question_id`` matches a pinned id (matching tolerates int/str
+        formatting, e.g. ``7`` vs ``"007"``).  The pin fully defines the
+        selection: class quotas and image deduplication can never drop a
+        pinned row, ids missing from the data are reported, and if none of
+        the pinned ids match any row, a :class:`ValueError` is raised.
 
     1.  **Discover classes** — scan every example and collect the set of
         classes found in ``filter_config.filter_field`` (default
@@ -2079,7 +2251,8 @@ def dataset_filter(
         every target class of the sample is then incremented, so no class
         appears in more than ``n_per_class`` selected samples (even for
         multi-label examples) and the reported per-class counts match the
-        actual selected-set distribution.
+        actual selected-set distribution.  Rows pinned via ``question_ids``
+        are always kept (see step 0).
 
     4.  **Image deduplication** — when ``filter_config.distinct_images`` is
         ``True`` (the default), each unique ``image_id`` appears at most once
@@ -2095,10 +2268,13 @@ def dataset_filter(
         examples: List of raw dataset examples.  Each example is expected to
             contain a ``filter_config.filter_field`` entry (a list of class
             names).  When ``filter_config.distinct_images`` is ``True``, the
-            ``image_id`` field is used for deduplication.
+            ``image_id`` field is used for deduplication.  When a
+            ``question_ids`` pin is configured, every example must carry a
+            ``question_id`` field.
         filter_config: A :class:`CalibFilterConfig` that controls the
             filtering behaviour.  When ``None`` or inactive
-            (``n_per_class <= 0``), *examples* is returned unchanged.
+            (``n_per_class <= 0`` and no ``question_ids``), *examples* is
+            returned unchanged.
         dataset_name: Name of the dataset being filtered, used in error
             messages for easier debugging.  Defaults to an empty string.
 
@@ -2109,6 +2285,8 @@ def dataset_filter(
         ValueError: If the configured ``filter_field`` is not found in any
             example.  This prevents a silent fallback that would return the
             entire dataset, which can be very expensive in time and memory.
+            Also raised when ``question_ids`` is set but the examples have no
+            ``question_id`` field, or none of the pinned ids match any row.
     """
 
     if filter_config is None or not filter_config.is_active:
@@ -2133,7 +2311,11 @@ def dataset_filter(
         image_ids=[ex.get("image_id") for ex in examples],
         filter_config=filter_config,
         dataset_name=dataset_name,
-        question_ids=[ex.get("question_id", "?") for ex in examples],
+        question_ids=(
+            [ex["question_id"] for ex in examples]
+            if examples and all("question_id" in ex for ex in examples)
+            else None
+        ),
         questions=[ex.get("question", "") for ex in examples],
     )
     return [examples[i] for i in indices]
