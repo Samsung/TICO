@@ -21,7 +21,7 @@ from unittest.mock import Mock
 
 import torch
 
-from tico.quantization import calibrate, convert
+from tico.quantization import calibrate, convert, prepare
 from tico.quantization.config.ptq import PTQConfig
 from tico.quantization.wrapq.mode import Mode
 from tico.quantization.wrapq.observers.base import (
@@ -103,6 +103,19 @@ def prepared_import_sites(*observers):
     return model
 
 
+def prepared_linear():
+    module = torch.nn.Linear(2, 2).eval()
+    with torch.no_grad():
+        module.weight.copy_(torch.tensor([[1.0, 2.0], [-1.0, 0.5]]))
+        module.bias.zero_()
+    return prepare(module, PTQConfig())
+
+
+def fail_after_forward(model, sample):
+    model(sample)
+    raise ValueError("injected failure after forward")
+
+
 class TestCalibrationImports(unittest.TestCase):
     def assert_state_equal(self, left, right):
         self.assertEqual(left.keys(), right.keys())
@@ -114,6 +127,109 @@ class TestCalibrationImports(unittest.TestCase):
                 self.assert_state_equal(value, right[key])
             else:
                 self.assertEqual(value, right[key], key)
+
+    def assert_observation_methods_restored(self, observers):
+        for observer in observers:
+            self.assertNotIn("observe", observer.__dict__)
+            self.assertNotIn("observe_shape_only", observer.__dict__)
+
+    def test_failed_linear_retry_with_bypassed_output(self):
+        model = prepared_linear()
+        x = torch.ones(1, 2)
+        observers = tuple(model.wrapped._all_observers())
+        handle = model.tico_quantizer
+        with self.assertRaisesRegex(RuntimeError, "injected failure after forward"):
+            calibrate(model, data_factory=lambda: [x], forward_fn=fail_after_forward)
+        self.assert_observation_methods_restored(observers)
+        self.assertTrue(model._tico_calibration_failed)
+
+        output = model.wrapped.obs_act_out
+        output.disable_fake_quant()
+        flags = output.enabled, output.fake_quant_enabled
+        self.assertEqual(flags, (True, False))
+        report = calibrate(
+            model, data_factory=lambda: [x], forward_fn=lambda m, item: m(item)
+        )
+
+        self.assertEqual(report.runtime_passes, 1)
+        self.assertEqual((output.enabled, output.fake_quant_enabled), flags)
+        self.assert_observation_methods_restored(observers)
+        self.assertFalse(model._tico_calibration_failed)
+        self.assertIs(model.tico_quantizer, handle)
+        converted = convert(model)
+        self.assertFalse(
+            converted.wrapped.obs_act_out.require_frozen().fake_quant_enabled
+        )
+        self.assertIs(converted.wrapped.obs_act_out.fake_quant(x), x)
+
+    def test_failed_linear_retry_with_all_observers_bypassed_needs_no_data(self):
+        model = prepared_linear()
+        x = torch.ones(1, 2)
+        observers = tuple(model.wrapped._all_observers())
+        self.assertEqual(len(observers), 3)
+        with self.assertRaisesRegex(RuntimeError, "injected failure after forward"):
+            calibrate(model, data_factory=lambda: [x], forward_fn=fail_after_forward)
+        self.assert_observation_methods_restored(observers)
+        for observer in observers:
+            observer.disable_fake_quant()
+        # The retry must preserve a disabled collection flag as well as enabled ones.
+        model.wrapped.obs_act_out.enabled = False
+        flags = [
+            (observer.enabled, observer.fake_quant_enabled) for observer in observers
+        ]
+        data_factory = Mock(side_effect=AssertionError("no data is necessary"))
+        forward_fn = Mock(side_effect=AssertionError("no forward is necessary"))
+
+        report = calibrate(model, data_factory=data_factory, forward_fn=forward_fn)
+
+        self.assertEqual(report.runtime_passes, 0)
+        data_factory.assert_not_called()
+        forward_fn.assert_not_called()
+        self.assertEqual([(o.enabled, o.fake_quant_enabled) for o in observers], flags)
+        self.assert_observation_methods_restored(observers)
+        self.assertFalse(model._tico_calibration_failed)
+        converted = convert(model)
+        for observer in converted.wrapped._all_observers():
+            self.assertFalse(observer.require_frozen().fake_quant_enabled)
+
+    def test_failed_linear_bypass_retry_preserves_authoritative_import(self):
+        model = prepared_linear()
+        x = torch.ones(1, 2)
+        observers = tuple(model.wrapped._all_observers())
+        imported = model.wrapped.obs_weight
+        imported.disable_fake_quant()
+        imported.load_qparams(
+            torch.tensor([0.125, 0.25], dtype=torch.bfloat16),
+            torch.tensor([3, 7], dtype=torch.int32),
+            lock=True,
+        )
+        state = imported.require_frozen()
+        self.assertTrue(state.locked)
+        self.assertEqual(state.provenance, "imported")
+        assert state.scale is not None
+        self.assertEqual(state.scale.dtype, torch.bfloat16)
+        self.assertFalse(imported.enabled)
+        self.assertFalse(imported.fake_quant_enabled)
+        before = copy.deepcopy(imported.state_dict())
+        with self.assertRaisesRegex(RuntimeError, "injected failure after forward"):
+            calibrate(model, data_factory=lambda: [x], forward_fn=fail_after_forward)
+        self.assert_observation_methods_restored(observers)
+        self.assert_state_equal(before, imported.state_dict())
+        model.wrapped.obs_act_out.disable_fake_quant()
+
+        report = calibrate(
+            model, data_factory=lambda: [x], forward_fn=lambda m, item: m(item)
+        )
+
+        self.assertEqual(report.runtime_passes, 1)
+        self.assert_state_equal(before, imported.state_dict())
+        self.assert_observation_methods_restored(observers)
+        self.assertFalse(model._tico_calibration_failed)
+        converted = convert(model)
+        self.assert_state_equal(before, converted.wrapped.obs_weight.state_dict())
+        self.assertFalse(
+            converted.wrapped.obs_act_out.require_frozen().fake_quant_enabled
+        )
 
     def test_locked_per_tensor_preserves_exact_state_and_skips_unused_grad_plan(self):
         observer = UnusedGradientObserver(name="imported")

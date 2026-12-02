@@ -179,6 +179,41 @@ class ObserverBase(nn.Module, ABC):
         self.enabled, self.fake_quant_enabled = enabled, fake_quant
         self._collection_plan_snapshot = plan
 
+    @property
+    def needs_no_data_collection_reset(self) -> bool:
+        """Whether a skipped default policy retains an obsolete collection cycle.
+
+        An overridden plan remains explicit even when numerical data is no longer
+        required. Authoritative state and already-ready skipped cycles are kept.
+        """
+        return (
+            not self.authoritative_collection
+            and not self.collection_required
+            and type(self).collection_steps is ObserverBase.collection_steps
+            and (
+                self._requires_recalibration
+                or (
+                    self._collection_plan_snapshot is not None
+                    and not self.collection_complete
+                )
+            )
+        )
+
+    def reset_no_data_collection(self) -> None:
+        """Discard an obsolete default cycle without arming a numerical plan.
+
+        The runner calls this only after complete preflight validation. Reset
+        clears partial statistics and lifecycle state while retaining policy flags.
+        """
+        self._check_collection_hook()
+        if not self.needs_no_data_collection_reset:
+            raise RuntimeError(
+                f"Observer {self.name!r}: no obsolete default no-data cycle to reset."
+            )
+        enabled, fake_quant = self.enabled, self.fake_quant_enabled
+        self.reset()
+        self.enabled, self.fake_quant_enabled = enabled, fake_quant
+
     def invalidate_collection(self) -> None:
         """Block conversion after a failed runner cycle until a fresh reset."""
         self._requires_recalibration = True

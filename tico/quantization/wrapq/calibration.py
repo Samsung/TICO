@@ -220,6 +220,8 @@ def _preflight(root):
                 )
             elif not observer.collection_required:
                 observer.validate_statistics_ready()
+                if not observer.needs_no_data_collection_reset:
+                    observer.validate_collection_ready()
                 item.status, item.reason = (
                     "skipped",
                     "policy requires no numerical collection",
@@ -348,6 +350,11 @@ def run_calibration(
     work = _preflight(prepared)
     signature = _signature(prepared)
     participating = [w for w in work if w.status == "pending"]
+    no_data_resets = [
+        w
+        for w in work
+        if w.status == "skipped" and w.observer.needs_no_data_collection_reset
+    ]
     passes: list[PassReport] = []
     previous_count = None
     iterator = sample = iterable = None
@@ -357,6 +364,8 @@ def run_calibration(
     pass_index = None
     setattr(prepared, "_tico_calibration_failed", True)
     try:
+        for item in no_data_resets:
+            item.observer.reset_no_data_collection()
         for item in participating:
             item.observer.start_collection_cycle()
         for item in work:

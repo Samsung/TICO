@@ -169,8 +169,13 @@ imports. It does not call `enable_calibration()`, rerun all preparation hooks, o
 append to prior manual/runner statistics. Unfrozen, explicitly unlocked imports
 with collection enabled are freshly estimated; disabled collection is never
 reactivated implicitly. A failed attempt leaves required work incomplete; retry restarts the
-whole fresh cycle. An explicit successful `enable_calibration()` reset can also
-restart the legacy manual workflow after failure. No transactional rollback of
+whole fresh cycle. If a failed default-plan observer is changed to a no-data
+bypass policy before retry, the runner discards its obsolete statistics and
+collection lifecycle after preflight, without scheduling collection or changing
+its enable flags. Already-ready skips, authoritative imports and explicitly
+overridden collection plans retain their existing rules. An explicit successful
+`enable_calibration()` reset can also restart the legacy manual workflow after
+failure. No transactional rollback of
 observer or callback side effects is promised, and checkpoint restoration still
 follows the rules above.
 
