@@ -64,6 +64,12 @@ GPTQ quantizer.
 | `verbose` | `False` | Print per-module timing/error logs. |
 | `show_progress` | `True` | Show tqdm progress bars. |
 
+> Note: `GPTQConfig` currently has no artifact-cache manifest; knobs are
+> tracked only as dataclass fields. If a GPTQ artifact cache is introduced,
+> every quantization-relevant `GPTQConfig` field — including `mse_tolerance`
+> and `actorder_precision` — must be part of its invalidation manifest so
+> that a knob change cannot silently reuse cached artifacts.
+
 ### How to use GPTQQuantizer
 
 ```python
