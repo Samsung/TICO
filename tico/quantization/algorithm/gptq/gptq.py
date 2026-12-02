@@ -162,6 +162,26 @@ def get_matmul_input_for_convtranspose2d(layer, inp):
     return inp
 
 
+def _bucket_actorder_diag(
+    diag_H: torch.Tensor, actorder_precision: float
+) -> torch.Tensor:
+    """Round a Hessian diagonal onto a relative bucketing grid for actorder.
+
+    Values closer than ``max(diag_H).abs() * actorder_precision`` collapse onto
+    a common grid so that a subsequent stable sort resolves near-tied columns
+    by natural index instead of by float noise. If the grid is not strictly
+    positive (degenerate all-zero or non-finite diagonal), bucketing is
+    undefined and the diagonal is returned unchanged, which keeps the stable
+    sort deterministic. ``GPTQ.fasterquant`` patches dead columns to
+    ``diag == 1`` before sorting, so the grid is normally positive; this guard
+    removes the bucketing's dependence on that ordering invariant.
+    """
+    precision = diag_H.max().abs() * actorder_precision
+    if not precision > 0:
+        return diag_H
+    return torch.round(diag_H / precision) * precision
+
+
 class GPTQ:
     def __init__(self, layer):
         self.layer = layer
@@ -355,6 +375,7 @@ class GPTQ:
         perm = None
         invperm = None
         if actorder:
+            diag_H = torch.diag(H)
             if actorder_precision is not None:
                 # Bucket the Hessian diagonal to a relative precision grid
                 # before sorting so that differences smaller than
@@ -362,12 +383,10 @@ class GPTQ:
                 # sort stably so near-tied columns keep their natural index
                 # order. This makes the actorder permutation deterministic
                 # across batch sizes/devices.
-                diag_H = torch.diag(H)
-                precision = diag_H.max().abs() * actorder_precision
-                diag_H = torch.round(diag_H / precision) * precision
+                diag_H = _bucket_actorder_diag(diag_H, actorder_precision)
                 perm = torch.argsort(diag_H, descending=True, stable=True)
             else:
-                perm = torch.argsort(torch.diag(H), descending=True)
+                perm = torch.argsort(diag_H, descending=True)
             W = W[:, perm]
             H = H[perm][:, perm]
             invperm = torch.argsort(perm)

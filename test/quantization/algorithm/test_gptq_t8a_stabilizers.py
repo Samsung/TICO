@@ -32,7 +32,7 @@ from unittest import mock
 import torch
 
 from tico.quantization import convert, prepare
-from tico.quantization.algorithm.gptq.gptq import GPTQ
+from tico.quantization.algorithm.gptq.gptq import _bucket_actorder_diag, GPTQ
 from tico.quantization.algorithm.gptq.quant import Quantizer, quantize
 from tico.quantization.config.gptq import GPTQConfig, UniversalGPTQConfig
 from tico.quantization.recipes.utils import filter_dataclass_kwargs
@@ -343,6 +343,26 @@ class TestActorderPrecision(unittest.TestCase):
         precision = diag.max().abs() * 1e-3
         expected = torch.round(diag / precision) * precision
         self.assertTrue(torch.equal(args[0], expected))
+
+    def test_bucket_helper_matches_relative_formula(self):
+        diag = torch.tensor([1.5, 1.0002, 0.9998, 0.5])
+        precision = diag.max().abs() * 1e-3
+        expected = torch.round(diag / precision) * precision
+        self.assertTrue(
+            torch.equal(_bucket_actorder_diag(diag, 1e-3), expected)
+        )
+
+    def test_bucket_helper_degenerate_diagonal(self):
+        # All-zero (or otherwise non-positive grid) diagonal: bucketing is
+        # undefined, so the diagonal must be returned unchanged (no NaN) and
+        # the stable sort must stay deterministic.
+        zero = torch.zeros(4)
+        bucketed = _bucket_actorder_diag(zero, 1e-3)
+        self.assertTrue(torch.equal(bucketed, zero))
+        self.assertEqual(
+            torch.argsort(bucketed, descending=True, stable=True).tolist(),
+            [0, 1, 2, 3],
+        )
 
 
 class TestManifestAndPlumbing(unittest.TestCase):
