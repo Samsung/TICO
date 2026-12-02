@@ -32,6 +32,7 @@ from unittest import mock
 import torch
 
 from tico.quantization import convert, prepare
+from tico.quantization.algorithm.gptq import quant as quant_module
 from tico.quantization.algorithm.gptq.gptq import _bucket_actorder_diag, GPTQ
 from tico.quantization.algorithm.gptq.quant import Quantizer, quantize
 from tico.quantization.config.gptq import GPTQConfig, UniversalGPTQConfig
@@ -246,6 +247,71 @@ class TestMseTolerance(unittest.TestCase):
 
         # A gap larger than the tolerance still updates the winner.
         scale, zero = self._run_grid_search(0.5, [1.0, 0.4])
+        expected = winner_scale_zero(1)
+        self.assertAlmostEqual(scale, expected[0], places=6)
+        self.assertAlmostEqual(zero, expected[1], places=6)
+
+    def _run_gptq_adjusted_search(self, mse_tolerance, errors):
+        """Drive `_optimize_gptq_adjusted` (mse_for_gptq path) with scripted errors.
+
+        `iterate_GPTQ` is patched so the per-grid-point error equals
+        ``errors[i]`` (falling back to 5.0), which pins the winner to a known
+        grid index. The path shares `_grid_search`/`_update_best_params` with
+        the plain MSE search, so the tolerance must apply identically.
+        """
+        q = Quantizer()
+        q.configure(
+            bits=4,
+            perchannel=True,
+            sym=False,
+            mse="mse_for_gptq",
+            grid=10,
+            maxshrink=0.8,
+            mse_tolerance=mse_tolerance,
+        )
+        x = torch.tensor([[-0.7, 0.3, 0.5]])
+        xmin = torch.tensor([-0.7])
+        xmax = torch.tensor([0.5])
+        Hinv = torch.eye(3)
+
+        calls = {"i": 0}
+
+        def fake_iterate(scale1, zero1, maxq, x_, Hinv_, max_num_of_iters=15):
+            i = calls["i"]
+            calls["i"] += 1
+            err_val = errors[i] if i < len(errors) else 5.0
+            qv = torch.full(x_.shape, (err_val / x_.shape[1]) ** 0.5)
+            return qv, torch.zeros_like(x_)
+
+        q.scale = torch.zeros(1)
+        q.zero = torch.zeros(1)
+        with mock.patch.object(quant_module, "iterate_GPTQ", fake_iterate):
+            q._optimize_gptq_adjusted(x, Hinv, None, xmin, xmax)
+        self.assertEqual(calls["i"], int(q.maxshrink * q.grid))
+        return q.scale.item(), q.zero.item()
+
+    def test_gptq_adjusted_search_respects_tolerance(self):
+        # Errors: i=0 -> 1.0, i=1 -> 0.6, i>=2 -> 0.95 (same script as the
+        # plain-MSE test above).
+        errors = [1.0, 0.6, 0.95]
+
+        def winner_scale_zero(winner_idx):
+            q = Quantizer()
+            q.configure(bits=4, perchannel=True, sym=False, mse="mse", grid=10)
+            p = 1 - winner_idx / 10
+            scale1, zero1 = q._compute_shrink_params(
+                p, torch.tensor([-0.7]), torch.tensor([0.5])
+            )
+            return scale1.item(), zero1.item()
+
+        # Tolerance 0.5: 0.6 is not < 1.0 * (1 - 0.5) -> incumbent (i=0) wins.
+        scale, zero = self._run_gptq_adjusted_search(0.5, errors)
+        expected = winner_scale_zero(0)
+        self.assertAlmostEqual(scale, expected[0], places=6)
+        self.assertAlmostEqual(zero, expected[1], places=6)
+
+        # Tolerance 0.0: the better candidate (i=1) wins.
+        scale, zero = self._run_gptq_adjusted_search(0.0, errors)
         expected = winner_scale_zero(1)
         self.assertAlmostEqual(scale, expected[0], places=6)
         self.assertAlmostEqual(zero, expected[1], places=6)
