@@ -188,6 +188,63 @@ Rules:
   matter.
 - Dataset-specific logic belongs in `recipes/data/`, not in config parsing.
 
+### VLM per-dataset sample selection
+
+Mixed VLM calibration entries accept a `filter` block with two independent
+selection modes. To pin samples by their stored `question_id` values:
+
+```yaml
+calibration:
+  datasets:
+    vqav2:
+      split: train
+      filter:
+        question_ids: [120, "007"]
+```
+
+IDs are dataset values, not row indices; replace these example IDs with values
+from the chosen dataset and split. All matching rows are selected in dataset
+order, including multiple rows with the same ID or image. Repeated requested
+IDs do not duplicate rows. Integer and string forms match, including `7` and
+`"007"`. ID selection only needs the `question_id` column: neither `field` nor
+class metadata is required. `n_per_class`, `max_classes`, and `distinct_images`
+do not limit this selection. Missing IDs produce a warning even with
+`verbose: false`; no matches or a missing `question_id` column raises an error.
+
+Without `question_ids`, a positive `n_per_class` activates class selection:
+
+```yaml
+calibration:
+  datasets:
+    textvqa:
+      split: train
+      filter:
+        field: image_classes
+        n_per_class: 5
+        max_classes: 10
+        distinct_images: true
+```
+
+Class selection requires `field` (default `image_classes`) to exist. It uses
+explicit `classes` when provided, otherwise the most frequent classes up to
+`max_classes` (all classes by default). A multi-label row is kept only when all
+its target classes remain below quota. Rows are considered in dataset order,
+and `distinct_images: true` (the default) deduplicates by `image_id` when present.
+
+`question_ids` accepts a non-empty list of integers or strings (Python callers
+may also pass a tuple, normalized to a list). String IDs retain leading zeroes;
+boolean and float IDs are rejected. `question_ids: null` leaves class selection
+available. Combining non-null `classes` with `question_ids` is an error, including
+`classes: []`. All filter options retain their normal configuration validation
+even when ID selection ignores them.
+
+Either active filter loads the dataset in non-streaming mode and uses lightweight
+metadata to select indices before decoding selected rows. The entry's `n_samples`
+does not cap the selection; the mixed loader still skips disabled entries with
+missing or nonpositive `n_samples`. Adapters can skip selected rows without a valid image,
+so the resulting calibration input count may be smaller than the selected row
+count. An absent or inactive filter uses the usual `n_samples` loading path.
+
 ### Gemma4 cached PTQ calibration
 
 Gemma4 PTQ can collect observer statistics through prefill and cached decode:
