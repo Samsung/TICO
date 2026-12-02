@@ -1,0 +1,457 @@
+# Copyright (c) 2026 Samsung Electronics Co., Ltd. All Rights Reserved
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#    http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Deterministic regressions for ordered and legacy observer collection."""
+
+import unittest
+from unittest.mock import patch
+
+import torch
+
+from tico.quantization.wrapq.observers.base import (
+    CollectionStep,
+    FrozenObserverState,
+    Observation,
+    ObserverNotReadyError,
+)
+from tico.quantization.wrapq.observers.ema import EMAObserver
+from tico.quantization.wrapq.observers.identity import IdentityObserver
+from tico.quantization.wrapq.observers.minmax import MinMaxObserver
+from tico.quantization.wrapq.observers.mse import MSEObserver
+from tico.quantization.wrapq.observers.mx import MXObserver
+from tico.quantization.wrapq.observers.percentile import PercentileObserver
+
+
+class PlannedObserver(MinMaxObserver):
+    def __init__(self, steps):
+        self.steps = steps
+        super().__init__(name="planned")
+
+    def collection_steps(self):
+        return self.steps
+
+    def reset(self):
+        super().reset()
+        self.events = []
+        self.fail_begin = False
+        self.fail_observe = False
+        self.fail_end = False
+
+    def _begin_step(self, step):
+        if self.fail_begin:
+            raise RuntimeError("begin hook failed")
+        self.events.append(("begin", step.name))
+
+    def _observe(self, observation):
+        if self.fail_observe:
+            raise RuntimeError("observe hook failed")
+        active = self.active_collection_step
+        assert active is not None
+        self.events.append(("observe", active.name))
+        super()._observe(observation)
+
+    def _end_step(self, step):
+        if self.fail_end:
+            raise RuntimeError("end hook failed")
+        self.events.append(("end", step.name))
+
+
+class ContextObserver(PlannedObserver):
+    def _observe(self, observation):
+        self.seen_tensor = observation.tensor
+        self.seen_context = observation.context
+        self._update_stats(observation.tensor * observation.context["gain"])
+
+
+class InstallingHookObserver(PlannedObserver):
+    def _end_step(self, step):
+        self.install_candidate(
+            FrozenObserverState(
+                "bypass", self.policy_signature(), "bypassed", fake_quant_enabled=False
+            )
+        )
+
+
+class ImportingHookObserver(PlannedObserver):
+    def _begin_step(self, step):
+        self.load_qparams(torch.tensor(0.25), torch.tensor(0))
+
+
+def finish_step(observer, step, values):
+    observer.begin_step(step)
+    observer.observe(Observation(values, {}))
+    observer.end_step(step)
+
+
+class TestCollectionProtocol(unittest.TestCase):
+    def test_one_two_and_three_steps_collect_in_declared_order(self):
+        for names in (
+            ("range",),
+            ("range", "refine"),
+            ("range", "histogram", "refine"),
+        ):
+            with self.subTest(names=names):
+                observer = PlannedObserver(
+                    tuple(CollectionStep(name) for name in names)
+                )
+                expected_events: list[tuple[str, str]] = []
+                for index, step in enumerate(observer.collection_steps()):
+                    with self.assertRaisesRegex(ObserverNotReadyError, step.name):
+                        observer.validate_collection_ready()
+                    # Both named and descriptor boundary forms are supported.
+                    observer.begin_step(step if index % 2 else step.name)
+                    observer.collect(
+                        torch.tensor([-float(index + 1), float(index + 2)])
+                    )
+                    observer.end_step(step)
+                    expected_events.extend(
+                        (kind, step.name) for kind in ("begin", "observe", "end")
+                    )
+                observer.validate_collection_ready()
+                self.assertEqual(observer.events, expected_events)
+                self.assertEqual(observer.min_val.item(), -float(len(names)))
+                self.assertEqual(observer.max_val.item(), float(len(names) + 1))
+                self.assertFalse(observer.has_qparams)
+                self.assertIsNone(observer.frozen_state)
+                observer.compute_qparams()
+                self.assertIsNotNone(observer.frozen_state)
+
+    def test_invalid_transitions_and_observations_report_local_step(self):
+        observer = PlannedObserver((CollectionStep("range"), CollectionStep("refine")))
+        values = torch.tensor([-1.0, 2.0])
+        with self.assertRaisesRegex(RuntimeError, "planned.*active.*begin_step"):
+            observer.observe(Observation(values, {}))
+        with self.assertRaisesRegex(RuntimeError, "unknown.*absent"):
+            observer.begin_step("absent")
+        with self.assertRaisesRegex(RuntimeError, "expected step 'range'.*refine"):
+            observer.begin_step("refine")
+        with self.assertRaisesRegex(RuntimeError, "cannot end step 'range'"):
+            observer.end_step("range")
+        observer.begin_step("range")
+        with self.assertRaisesRegex(RuntimeError, "range.*already active"):
+            observer.begin_step("range")
+        with self.assertRaisesRegex(RuntimeError, "cannot end step 'refine'.*range"):
+            observer.end_step("refine")
+        observer.collect(values)
+        observer.end_step("range")
+        with self.assertRaisesRegex(RuntimeError, "expected step 'refine'.*range"):
+            observer.begin_step("range")
+        with self.assertRaisesRegex(RuntimeError, "cannot end step 'range'"):
+            observer.end_step("range")
+        finish_step(observer, "refine", values)
+        with self.assertRaisesRegex(RuntimeError, "complete.*reset"):
+            observer.begin_step("range")
+        with self.assertRaisesRegex(RuntimeError, "active collection step"):
+            observer.collect(values)
+
+    def test_reset_clears_progress_and_statistics_without_changing_flags(self):
+        observer = PlannedObserver((CollectionStep("range"), CollectionStep("refine")))
+        finish_step(observer, "range", torch.tensor([-4.0, 8.0]))
+        observer.disable_fake_quant()
+        observer.enabled = False
+        observer.reset()
+        self.assertFalse(observer.enabled)
+        self.assertFalse(observer.fake_quant_enabled)
+        self.assertIsNone(observer.active_collection_step)
+        with self.assertRaisesRegex(ObserverNotReadyError, "range.*refine"):
+            observer.validate_collection_ready()
+        observer.enabled = True
+        for step in observer.collection_steps():
+            finish_step(observer, step, torch.tensor([-1.0, 2.0]))
+        observer.validate_collection_ready()
+        self.assertEqual(observer.min_val.item(), -1.0)
+        self.assertEqual(observer.max_val.item(), 2.0)
+
+    def test_failed_default_step_hook_cannot_fall_back_to_legacy_readiness(self):
+        observer = MinMaxObserver(name="legacy")
+        observer.collect(torch.tensor([-1.0, 2.0]))
+        with patch.object(observer, "_begin_step", side_effect=RuntimeError("failed")):
+            with self.assertRaisesRegex(RuntimeError, "failed"):
+                observer.begin_step("statistics")
+        self.assertIsNone(observer.active_collection_step)
+        self.assertFalse(observer.collection_complete)
+        with self.assertRaisesRegex(ObserverNotReadyError, "legacy.*statistics"):
+            observer.derive_candidate()
+        observer.begin_step("statistics")
+        observer.collect(torch.tensor([-3.0, 4.0]))
+        observer.end_step("statistics")
+        observer.validate_collection_ready()
+        self.assertEqual(observer.max_val.item(), 4.0)
+
+    def test_failed_hooks_leave_step_incomplete_and_retryable(self):
+        observer = PlannedObserver((CollectionStep("range"),))
+        observer.fail_begin = True
+        with self.assertRaisesRegex(RuntimeError, "begin hook failed"):
+            observer.begin_step("range")
+        self.assertIsNone(observer.active_collection_step)
+        with self.assertRaisesRegex(ObserverNotReadyError, "range"):
+            observer.validate_collection_ready()
+        observer.fail_begin = False
+        observer.begin_step("range")
+        observer.fail_observe = True
+        with self.assertRaisesRegex(RuntimeError, "observe hook failed"):
+            observer.collect(torch.tensor([-1.0, 2.0]))
+        self.assertTrue(torch.isposinf(observer.min_val))
+        observer.fail_observe = False
+        observer.collect(torch.tensor([-1.0, 2.0]))
+        observer.fail_end = True
+        with self.assertRaisesRegex(RuntimeError, "end hook failed"):
+            observer.end_step("range")
+        active = observer.active_collection_step
+        assert active is not None
+        self.assertEqual(active.name, "range")
+        with self.assertRaisesRegex(ObserverNotReadyError, "range.*active"):
+            observer.derive_candidate()
+        observer.fail_end = False
+        observer.end_step("range")
+        observer.validate_collection_ready()
+        self.assertIsNone(observer.frozen_state)
+
+    def test_failed_end_without_observations_cannot_manufacture_statistics(self):
+        observer = PlannedObserver((CollectionStep("range"),))
+        observer.begin_step("range")
+        observer.fail_end = True
+        with self.assertRaisesRegex(RuntimeError, "end hook failed"):
+            observer.end_step("range")
+        self.assertFalse(observer.collection_complete)
+        with self.assertRaisesRegex(ObserverNotReadyError, "range.*active"):
+            observer.derive_candidate()
+        observer.fail_end = False
+        observer.end_step("range")
+        self.assertTrue(observer.collection_complete)
+        observer.validate_collection_ready()
+        with self.assertRaisesRegex(
+            ObserverNotReadyError, "missing or invalid calibration"
+        ):
+            observer.derive_candidate()
+        self.assertTrue(torch.isposinf(observer.min_val))
+        self.assertTrue(torch.isneginf(observer.max_val))
+        self.assertFalse(observer.has_qparams)
+        self.assertIsNone(observer.frozen_state)
+
+    def test_collection_hooks_cannot_install_or_import_final_qparams(self):
+        observer = InstallingHookObserver((CollectionStep("range"),))
+        observer.begin_step("range")
+        observer.collect(torch.tensor([-1.0, 2.0]))
+        with self.assertRaisesRegex(
+            RuntimeError, "collection hooks cannot freeze/install"
+        ):
+            observer.end_step("range")
+        self.assertIsNone(observer.frozen_state)
+        self.assertFalse(observer.has_qparams)
+        active = observer.active_collection_step
+        assert active is not None
+        self.assertEqual(active.name, "range")
+        imported = ImportingHookObserver((CollectionStep("range"),))
+        with self.assertRaisesRegex(
+            RuntimeError, "collection hooks cannot freeze/install"
+        ):
+            imported.begin_step("range")
+        self.assertIsNone(imported.active_collection_step)
+        self.assertFalse(imported.has_qparams)
+        self.assertTrue(imported.enabled)
+
+    def test_required_context_reaches_hook_by_identity_and_missing_keys_diagnose(self):
+        observer = ContextObserver(
+            (CollectionStep("weighted", required_context=frozenset({"gain", "tag"})),)
+        )
+        observer.begin_step("weighted")
+        values = torch.tensor([-1.0, 3.0], requires_grad=True)
+        with self.assertRaisesRegex(
+            RuntimeError, "planned.*weighted.*missing required context keys: gain, tag"
+        ):
+            observer.observe(Observation(values, {}))
+        self.assertTrue(torch.isposinf(observer.min_val))
+        context = {"gain": torch.tensor(2.0), "tag": object(), "extra": object()}
+        observer.observe(Observation(values, context))
+        self.assertIs(observer.seen_tensor, values)
+        self.assertIs(observer.seen_context, context)
+        self.assertEqual(observer.min_val.item(), -2.0)
+        self.assertEqual(observer.max_val.item(), 6.0)
+        observer.end_step("weighted")
+        observer.validate_collection_ready()
+
+    def test_tensor_adapter_rejects_required_context_it_cannot_consume(self):
+        observer = PlannedObserver(
+            (CollectionStep("weighted", required_context=frozenset({"gain"})),)
+        )
+        observer.begin_step("weighted")
+        with self.assertRaisesRegex(
+            RuntimeError, "planned.*weighted.*context-aware _observe"
+        ):
+            observer.observe(Observation(torch.ones(2), {"gain": torch.tensor(2.0)}))
+        self.assertTrue(torch.isposinf(observer.min_val))
+        self.assertIsNone(observer.frozen_state)
+
+    def test_gradient_requirement_cannot_be_satisfied_by_tensor_only_collection(self):
+        observer = PlannedObserver((CollectionStep("gradient", requires_grad=True),))
+        with self.assertRaisesRegex(
+            RuntimeError, "planned.*gradient.*requires_grad.*unsupported"
+        ):
+            observer.begin_step("gradient")
+        self.assertIsNone(observer.active_collection_step)
+        with self.assertRaisesRegex(RuntimeError, "active collection step"):
+            observer.collect(torch.ones(2))
+        with self.assertRaisesRegex(ObserverNotReadyError, "gradient"):
+            observer.validate_collection_ready()
+        self.assertTrue(torch.isposinf(observer.min_val))
+
+    def test_declared_names_remain_unique_and_stable(self):
+        duplicate = PlannedObserver((CollectionStep("range"), CollectionStep("range")))
+        with self.assertRaisesRegex(RuntimeError, "planned.*unique"):
+            duplicate.begin_step("range")
+        observer = PlannedObserver((CollectionStep("range"), CollectionStep("refine")))
+        finish_step(observer, "range", torch.ones(2))
+        observer.steps = (CollectionStep("range"), CollectionStep("changed"))
+        with self.assertRaisesRegex(RuntimeError, "planned.*changed.*reset"):
+            observer.validate_collection_ready()
+
+
+class TestLegacyCollectionAdapter(unittest.TestCase):
+    def test_collect_and_observe_each_update_statistics_once(self):
+        observer = EMAObserver(name="activation", momentum=0.5)
+        with patch.object(
+            observer, "_update_stats", wraps=observer._update_stats
+        ) as update:
+            observer.collect(torch.tensor([-2.0, 4.0]))
+            self.assertEqual(update.call_count, 1)
+            observer.observe(
+                Observation(torch.tensor([-6.0, 8.0]), {"extra": object()})
+            )
+            self.assertEqual(update.call_count, 2)
+        # A duplicate update on either path changes this exact EMA value.
+        self.assertEqual(observer.min_val.item(), -4.0)
+        self.assertEqual(observer.max_val.item(), 6.0)
+        observer.validate_collection_ready()
+        self.assertIsNone(observer.frozen_state)
+
+    def test_legacy_and_observation_paths_match_multiple_batches_and_qparams(self):
+        batches = (
+            torch.tensor([-1.0, 2.0]),
+            torch.tensor([-4.0, 8.0]),
+            torch.tensor([-2.0, 3.0]),
+        )
+        for observer_type in (
+            MinMaxObserver,
+            EMAObserver,
+            MSEObserver,
+            PercentileObserver,
+        ):
+            with self.subTest(observer=observer_type.__name__):
+                legacy = observer_type(name="activation")
+                adapted = observer_type(name="activation")
+                for values in batches:
+                    legacy.collect(values)
+                    adapted.observe(Observation(values, {"unused": object()}))
+                    self.assertTrue(torch.equal(legacy.min_val, adapted.min_val))
+                    self.assertTrue(torch.equal(legacy.max_val, adapted.max_val))
+                expected_scale, expected_zp = legacy.compute_qparams()
+                actual_scale, actual_zp = adapted.compute_qparams()
+                self.assertTrue(torch.equal(expected_scale, actual_scale))
+                self.assertTrue(torch.equal(expected_zp, actual_zp))
+                self.assertTrue(
+                    torch.equal(
+                        legacy.fake_quant(batches[-1]), adapted.fake_quant(batches[-1])
+                    )
+                )
+        self.assertEqual(legacy.min_val.item(), -4.0)
+        self.assertEqual(legacy.max_val.item(), 8.0)
+
+    def test_explicit_default_step_requires_end_but_never_freezes_on_observation(self):
+        observer = MinMaxObserver(name="activation")
+        observer.begin_step("statistics")
+        observer.collect(torch.tensor([-1.0, 2.0]))
+        observer.collect(torch.tensor([-4.0, 8.0]))
+        with self.assertRaisesRegex(ObserverNotReadyError, "statistics.*active"):
+            observer.compute_qparams()
+        self.assertFalse(observer.has_qparams)
+        observer.end_step("statistics")
+        observer.validate_collection_ready()
+        self.assertIsNone(observer.frozen_state)
+        candidate = observer.derive_candidate()
+        self.assertEqual(candidate.provenance, "calibrated")
+        self.assertEqual(observer.min_val.item(), -4.0)
+        self.assertEqual(observer.max_val.item(), 8.0)
+        with self.assertRaisesRegex(RuntimeError, "active collection step"):
+            observer.collect(torch.tensor([-100.0, 100.0]))
+        observer.reset()
+        self.assertFalse(observer.collection_complete)
+        observer.collect(torch.tensor([-2.0, 3.0]))
+        observer.collect(torch.tensor([-3.0, 4.0]))
+        self.assertEqual(observer.min_val.item(), -3.0)
+        self.assertEqual(observer.max_val.item(), 4.0)
+        observer.compute_qparams()
+        self.assertIsNotNone(observer.frozen_state)
+
+    def test_empty_disabled_and_frozen_collection_keep_existing_gates(self):
+        observer = MinMaxObserver(name="activation")
+        observer.collect(torch.empty(0))
+        with self.assertRaisesRegex(
+            ObserverNotReadyError, "missing or invalid calibration"
+        ):
+            observer.derive_candidate()
+        observer.enabled = False
+        observer.observe(
+            Observation(torch.tensor([-100.0, 100.0]), {"extra": object()})
+        )
+        self.assertTrue(torch.isposinf(observer.min_val))
+        observer.enabled = True
+        observer.collect(torch.tensor([-1.0, 2.0]))
+        observer.compute_qparams()
+        snapshot = observer.require_frozen()
+        observer.observe(Observation(torch.tensor([-100.0, 100.0]), {}))
+        self.assertEqual(observer.min_val.item(), -1.0)
+        self.assertEqual(observer.max_val.item(), 2.0)
+        current = observer.require_frozen()
+        assert current.scale is not None and snapshot.scale is not None
+        self.assertTrue(torch.equal(current.scale, snapshot.scale))
+
+    def test_legacy_stateless_restoration_keeps_candidate_and_collection_rules(self):
+        for observer_type in (IdentityObserver, MXObserver):
+            with self.subTest(observer=observer_type.__name__):
+                original = observer_type(name="stateless")
+                state = original.state_dict()
+                state.pop("_extra_state")
+                restored = observer_type(name="stateless")
+                restored.load_state_dict(state)
+                candidate = restored.derive_candidate()
+                self.assertEqual(candidate.provenance, "stateless")
+                self.assertEqual(
+                    candidate.kind,
+                    "identity" if observer_type is IdentityObserver else "mx",
+                )
+                self.assertIsNone(restored.frozen_state)
+                with self.assertRaisesRegex(
+                    ObserverNotReadyError, "reset and recalibrate"
+                ):
+                    restored.collect(torch.ones(2))
+                restored.reset()
+                restored.collect(torch.ones(2))
+                self.assertIsNone(restored.compute_qparams())
+                self.assertEqual(restored.require_frozen().provenance, "stateless")
+
+    def test_stateless_and_bypass_policies_do_not_require_samples(self):
+        for observer in (IdentityObserver(name="float"), MXObserver(name="mx")):
+            with self.subTest(observer=type(observer).__name__):
+                observer.validate_collection_ready()
+                self.assertIsNone(observer.compute_qparams())
+                self.assertIsNotNone(observer.frozen_state)
+        bypass = MinMaxObserver(name="bypass")
+        bypass.disable_fake_quant()
+        bypass.validate_collection_ready()
+        state = bypass.derive_candidate()
+        self.assertEqual(state.kind, "bypass")
+        bypass.install_candidate(state)
+        values = torch.tensor([1.0, 2.0])
+        self.assertIs(bypass.fake_quant(values), values)

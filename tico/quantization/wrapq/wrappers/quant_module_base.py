@@ -13,7 +13,8 @@
 # limitations under the License.
 
 from abc import ABC, abstractmethod
-from typing import Any, cast, Iterable, Iterator, Optional, Tuple
+from dataclasses import dataclass
+from typing import Any, Callable, cast, Iterable, Iterator, Mapping, Optional, Tuple
 
 import torch
 import torch.nn as nn
@@ -22,8 +23,36 @@ from tico.quantization.config.ptq import PTQConfig
 from tico.quantization.config.utils import auto_qscheme_for, dtype_is_unsigned
 from tico.quantization.wrapq.dtypes import DType
 from tico.quantization.wrapq.mode import Mode
-from tico.quantization.wrapq.observers.base import ObserverBase
+from tico.quantization.wrapq.observers.base import Observation, ObserverBase
 from tico.quantization.wrapq.qscheme import QScheme
+
+
+@dataclass(frozen=True)
+class RuntimeObservationSource:
+    """A local observation site delivered during model execution.
+
+    Declarations describe the source of observations; they do not collect or
+    schedule work. Site names are relative to the declaring wrapper.
+    """
+
+    site: str
+    observer: ObserverBase
+
+
+@dataclass(frozen=True)
+class StaticObservationSource:
+    """A replayable local tensor and the observer that consumes it.
+
+    ``resolve`` obtains the current tensor and any currently available context
+    without copying, detaching or registering tensors. Resolvers should read
+    their owner's live attributes rather than capture a tensor snapshot. A
+    static tensor may still require runtime context to satisfy a collection
+    step; declaring or resolving a source does not begin or complete that step.
+    """
+
+    site: str
+    observer: ObserverBase
+    resolve: Callable[[], Observation]
 
 
 def _symmetric_qscheme_like(qscheme: QScheme) -> QScheme:
@@ -128,6 +157,16 @@ class QuantModuleBase(nn.Module, ABC):
 
     def _prepare_calibration(self) -> None:
         """Observe local deterministic parameters after the common reset."""
+
+    def observation_sources(
+        self,
+    ) -> Iterable[RuntimeObservationSource | StaticObservationSource]:
+        """Declare local sources without collecting or traversing children.
+
+        Existing wrappers retain preparation-time parameter collection. Source
+        discovery and replay are the responsibility of a future runner.
+        """
+        return ()
 
     def local_observer_groups(self) -> dict[str, tuple[ObserverBase, ...]]:
         """Declare required sites and optional execution capabilities."""
@@ -244,10 +283,27 @@ class QuantModuleBase(nn.Module, ABC):
         ):
             missing_keys.remove(prefix + "_extra_state")
 
-    def _fq(self, x: torch.Tensor, obs: ObserverBase) -> torch.Tensor:
-        """Fake-quant or collect."""
+    def _fq(
+        self,
+        x: torch.Tensor,
+        obs: ObserverBase,
+        *,
+        context: Optional[Mapping[str, Any]] = None,
+    ) -> torch.Tensor:
+        """Fake-quant or collect, optionally carrying observation context.
+
+        Calibration preserves the tensor-only path's detached target and returns
+        the original computation. Context references pass through unchanged.
+        Gradient-dependent collection requires execution support beyond this
+        helper's detached path.
+        """
         if self._mode is Mode.CALIB:
-            obs.collect(x.detach())
+            if obs.collection_complete and obs.enabled:
+                return x
+            if context is None:
+                obs.collect(x.detach())
+            else:
+                obs.observe(Observation(x.detach(), context))
             return x
         if self._mode is Mode.QUANT:
             return obs.fake_quant(x)

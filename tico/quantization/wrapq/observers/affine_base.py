@@ -142,6 +142,7 @@ class AffineObserverBase(ObserverBase):
         The supplied scale dtype is preserved; successful import does not imply
         that fake quantization can execute on the current storage device.
         """
+        self._check_collection_hook()
         scale = scale.detach().clone()
         zp = zp.detach().clone()
         if self.channel_axis is not None:
@@ -301,6 +302,7 @@ class AffineObserverBase(ObserverBase):
         self._validate_grid(state)
 
     def derive_candidate(self) -> FrozenObserverState:
+        self.validate_collection_ready()
         if self._requires_recalibration:
             raise ObserverNotReadyError(
                 f"Observer {self.name!r}: restored statistics require a fresh calibration cycle; reset and recalibrate."
@@ -391,6 +393,7 @@ class AffineObserverBase(ObserverBase):
         return self._grid_state().clone() if self._frozen else None
 
     def install_candidate(self, state: FrozenObserverState) -> None:
+        self._check_collection_hook()
         self.validate_candidate(state)
         owned = state.clone()
         if owned.kind == "affine":

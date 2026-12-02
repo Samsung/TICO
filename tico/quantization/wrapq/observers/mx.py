@@ -58,6 +58,7 @@ class MXObserver(ObserverBase):
         return "mx"
 
     def derive_candidate(self) -> FrozenObserverState:
+        self.validate_collection_ready()
         self._check_frozen_policy()
         state = FrozenObserverState(
             "mx",

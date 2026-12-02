@@ -31,6 +31,7 @@ class IdentityObserver(ObserverBase):
         return
 
     def derive_candidate(self) -> FrozenObserverState:
+        self.validate_collection_ready()
         self._check_frozen_policy()
         return FrozenObserverState(
             "identity",

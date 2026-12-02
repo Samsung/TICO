@@ -11,6 +11,8 @@ registration rules live in the [quantization overview](../README.md).
 
 - [Design philosophy](#1-design-philosophy)
 - [Quantization flow](#2-quantization-flow)
+- [Observer collection steps](#observer-collection-steps)
+- [Observation sources](#observation-sources)
 - [Wrapper design](#3-wrapper-design)
 - [LLaMA attention and cache](#llama-attention-and-cache)
 - [Gemma4 grouped attention boundaries](#gemma4-grouped-attention-boundaries)
@@ -52,6 +54,113 @@ extent. A new calibration cycle may therefore use a different per-channel size;
 rank and channel extent must still agree within each cycle. Reset preserves buffer
 device and dtype and leaves collection and fake-quantization flags unchanged.
 `enable_calibration()` resets observers and explicitly enables collection.
+
+### Observer collection steps
+
+`ObserverBase.collection_steps()` declares an ordered tuple of
+`CollectionStep(name, requires_grad=False, required_context=frozenset())` values.
+Names must be stable and unique within that observer. There may be one, two,
+three, or more steps; names describe local work, without assigning global passes
+or a scheduling policy. Requirements are declared metadata rather than inferred
+from observer types.
+
+Overriding `collection_steps()` opts into explicit collection, including for a
+single step. The caller uses `begin_step(step)`, `observe(observation)`, and
+`end_step(step)`, where a boundary accepts either the declared step or its name.
+Only one step may be active. The base enforces order and rejects unknown steps,
+skipped or repeated transitions, mismatched endings, and observations outside an
+active step. A failed hook does not mark its step complete. Reset clears progress
+along with the existing observer state; it retains the existing collection and
+fake-quantization flag policy.
+
+`Observation(tensor, context)` holds references to the current tensor and a
+`Mapping[str, Any]`. Creating or delivering this payload does not copy or retain
+calibration tensors automatically. Missing required context reports the observer,
+step, and missing keys. Context-aware observers implement `_observe(observation)`;
+the default adapter calls the existing `_update_stats(tensor)` exactly once and
+may ignore extra, unrequired context. It rejects required context it cannot
+consume, rather than silently discarding it. Wrappers can supply available context
+through `_fq(x, observer, context=...)` during calibration.
+
+Private `_begin_step(step)` and `_end_step(step)` hooks may initialize or finalize
+intermediate statistics. Collection hooks must not install final qparams, freeze
+an observer, or switch a wrapper to `Mode.QUANT`. `requires_grad` is metadata for
+future execution support: PR1 rejects gradient-dependent collection clearly and
+does not provide backward orchestration or gradient capture.
+
+This toy observer demonstrates two ordered collection steps using the existing
+MinMax statistics algorithm in both:
+
+```python
+import torch
+
+from tico.quantization.wrapq.observers.base import CollectionStep, Observation
+from tico.quantization.wrapq.observers.minmax import MinMaxObserver
+
+
+class TwoStepRange(MinMaxObserver):
+    def collection_steps(self):
+        return (CollectionStep("initial_range"), CollectionStep("refine_range"))
+
+
+observer = TwoStepRange(name="activation")
+observer.begin_step("initial_range")
+observer.observe(Observation(torch.tensor([-1.0, 2.0]), {}))
+observer.end_step("initial_range")
+observer.begin_step("refine_range")
+observer.observe(Observation(torch.tensor([-2.0, 3.0]), {}))
+observer.end_step("refine_range")
+assert observer.frozen_state is None
+# Model conversion later derives and freezes the final candidate.
+```
+
+Existing observers inherit a default `statistics` step and retain manual
+single-pass calibration: `prepare`, any number of model calls, then `convert`.
+Neither `collect(x)` nor the default observation adapter needs explicit step
+boundaries; the first batch never closes collection. Existing preparation-time
+parameter collection also remains in place. Numerical collection, shape
+observation, and fake quantization keep their separate gates: imported locks can
+suppress numerical updates while still permitting required channel-shape checks.
+Stateless and valid bypass policies retain their existing readiness rules.
+
+Completing a collection plan leaves calibration computation unchanged. Wrappers
+skip further numerical delivery to completed observers while other sites collect;
+`collection_complete` exposes that state without enabling fake quantization. Conversion
+checks required explicit plans without advancing them, then uses the existing
+pure `derive_candidate()`, validation, and transactional installation path.
+An unfinished or active required step blocks conversion with a diagnostic;
+optional capabilities and conditional subtrees retain their existing availability
+rules. Compatible installed or locked imported qparams retain precedence and
+still undergo policy and shape validation.
+
+Unfrozen explicit collection progress is not a calibration checkpoint or resumption
+contract. Restored statistics alone cannot prove completion: reset and recalibrate
+before converting an unfrozen explicit observer. Existing frozen checkpoint rules
+remain in force. In-memory copies used by `convert(..., inplace=False)` retain
+the live collection progress.
+
+Automatic execution, replay, scheduling, and a public `calibrate()` API belong to
+PR2 and are not available in this protocol foundation. Observers do not iterate
+datasets, execute models, or schedule other observers.
+
+### Observation sources
+
+`QuantModuleBase.observation_sources()` may declare local sources, defaulting to
+an empty tuple. The descriptors in `wrappers/quant_module_base.py` distinguish
+runtime delivery from replayable static tensors explicitly:
+
+| Descriptor | Contract |
+|---|---|
+| `RuntimeObservationSource(site, observer)` | Identifies observations supplied during model execution. |
+| `StaticObservationSource(site, observer, resolve)` | Identifies a static target and a callable returning its current `Observation`, including available context. |
+
+A resolver obtains the live weight, bias, or constant when called; it must not
+capture a stale tensor snapshot or copy/register parameters again. Declaring a
+source performs no collection and starts or completes no step. A static target
+may still require runtime activation context, so its descriptor does not promise
+that collection can execute independently of the model. Automatic source traversal,
+direct static collection, and replay are deferred. Existing wrappers continue
+their preparation-time parameter collection through `_prepare_calibration()`.
 
 ### Freezing and checkpoints
 

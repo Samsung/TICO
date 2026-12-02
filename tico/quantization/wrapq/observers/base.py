@@ -13,8 +13,9 @@
 # limitations under the License.
 
 from abc import ABC, abstractmethod
+from copy import deepcopy
 from dataclasses import dataclass, replace
-from typing import Any, Optional, Tuple
+from typing import Any, Mapping, Optional, Tuple
 
 import torch
 import torch.nn as nn
@@ -25,6 +26,33 @@ from tico.quantization.wrapq.qscheme import QScheme
 
 class ObserverNotReadyError(RuntimeError):
     """A required observation or semantic extent is missing."""
+
+
+@dataclass(frozen=True)
+class CollectionStep:
+    """One observer-local collection step; requirements do not imply scheduling."""
+
+    name: str
+    requires_grad: bool = False
+    required_context: frozenset[str] = frozenset()
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.name, str) or not self.name:
+            raise ValueError("Collection step names must be nonempty strings.")
+        if not isinstance(self.requires_grad, bool):
+            raise TypeError("requires_grad must be a bool.")
+        if not isinstance(self.required_context, frozenset) or not all(
+            isinstance(key, str) and key for key in self.required_context
+        ):
+            raise TypeError("required_context must be a frozenset of nonempty strings.")
+
+
+@dataclass(frozen=True)
+class Observation:
+    """Borrowed tensor and context references for one call; no copies or retention."""
+
+    tensor: torch.Tensor
+    context: Mapping[str, Any]
 
 
 @dataclass(frozen=True)
@@ -96,6 +124,178 @@ class ObserverBase(nn.Module, ABC):
         self._requires_recalibration = False
         self._provenance: Optional[str] = None
         self._observed_shape: Optional[tuple[int, ...]] = None
+        self._reset_collection_progress()
+
+    def collection_steps(self) -> tuple[CollectionStep, ...]:
+        """Declare stable, ordered steps. Override to opt into explicit collection.
+
+        The default adapter permits unlimited legacy ``collect``/``observe``
+        calls without step boundaries. Once ``begin_step`` is used, even this
+        default plan must be ended explicitly before conversion.
+        """
+        return (CollectionStep("statistics"),)
+
+    def _reset_collection_progress(self) -> None:
+        self._active_collection_step: Optional[CollectionStep] = None
+        self._completed_collection_steps = 0
+        self._collection_plan_snapshot: Optional[tuple[CollectionStep, ...]] = None
+        self._collection_hook_running = False
+
+    @property
+    def active_collection_step(self) -> Optional[CollectionStep]:
+        """The active step, available to collection hooks without advancing it."""
+        return self._active_collection_step
+
+    @property
+    def collection_complete(self) -> bool:
+        """Whether an explicit plan completed; legacy collection remains open.
+
+        Wrappers may bypass further delivery to completed observers while other
+        sites collect, without enabling fake quantization or changing modes.
+        """
+        return (
+            self._collection_plan_snapshot is not None
+            and self._active_collection_step is None
+            and self._completed_collection_steps == len(self._collection_plan())
+        )
+
+    def _collection_plan(self) -> tuple[CollectionStep, ...]:
+        plan = self.collection_steps()
+        if (
+            not isinstance(plan, tuple)
+            or not plan
+            or not all(isinstance(step, CollectionStep) for step in plan)
+        ):
+            raise RuntimeError(
+                f"Observer {self.name!r}: collection_steps must declare a nonempty tuple of CollectionStep values."
+            )
+        if len({step.name for step in plan}) != len(plan):
+            raise RuntimeError(
+                f"Observer {self.name!r}: collection step names must be unique."
+            )
+        if (
+            self._collection_plan_snapshot is not None
+            and plan != self._collection_plan_snapshot
+        ):
+            raise RuntimeError(
+                f"Observer {self.name!r}: collection steps changed during collection; reset first."
+            )
+        return plan
+
+    def _explicit_collection(self) -> bool:
+        return (
+            type(self).collection_steps is not ObserverBase.collection_steps
+            or self._collection_plan_snapshot is not None
+        )
+
+    def _resolve_step(self, step: str | CollectionStep) -> CollectionStep:
+        name = step.name if isinstance(step, CollectionStep) else step
+        for declared in self._collection_plan():
+            if declared.name == name:
+                if isinstance(step, CollectionStep) and step != declared:
+                    raise RuntimeError(
+                        f"Observer {self.name!r}: requirements differ for step {name!r}."
+                    )
+                return declared
+        raise RuntimeError(f"Observer {self.name!r}: unknown collection step {name!r}.")
+
+    def _check_collection_hook(self) -> None:
+        if self._collection_hook_running:
+            raise RuntimeError(
+                f"Observer {self.name!r}: collection hooks cannot freeze/install qparams or change collection transitions."
+            )
+
+    def begin_step(self, step: str | CollectionStep) -> None:
+        """Begin the next declared step; a failing hook does not start it.
+
+        Hooks may prepare algorithm state, but must not install final qparams.
+        Gradient execution is not supported by this protocol foundation yet.
+        """
+        self._check_collection_hook()
+        declared = self._resolve_step(step)
+        if self._frozen or self._requires_recalibration:
+            raise RuntimeError(
+                f"Observer {self.name!r}: reset before beginning a new collection cycle."
+            )
+        plan = self._collection_plan()
+        if self._active_collection_step is not None:
+            raise RuntimeError(
+                f"Observer {self.name!r}: step {self._active_collection_step.name!r} is already active."
+            )
+        if self._completed_collection_steps == len(plan):
+            raise RuntimeError(
+                f"Observer {self.name!r}: collection is complete; reset before repeating steps."
+            )
+        expected = plan[self._completed_collection_steps]
+        if declared != expected:
+            raise RuntimeError(
+                f"Observer {self.name!r}: expected step {expected.name!r}, received {declared.name!r}."
+            )
+        if declared.requires_grad:
+            raise RuntimeError(
+                f"Observer {self.name!r}, step {declared.name!r}: requires_grad execution is unsupported; a gradient-capable runner is required."
+            )
+        # Explicit entry opts out of the legacy shortcut even if its hook fails.
+        self._collection_plan_snapshot = plan
+        self._collection_hook_running = True
+        try:
+            self._begin_step(declared)
+        finally:
+            self._collection_hook_running = False
+        self._active_collection_step = declared
+
+    def end_step(self, step: str | CollectionStep) -> None:
+        """Finalize statistics for the active step, without deriving final qparams.
+
+        A failing hook leaves the step active and incomplete. Reset is available
+        for algorithms whose intermediate state cannot be retried.
+        """
+        self._check_collection_hook()
+        declared = self._resolve_step(step)
+        if self._active_collection_step != declared:
+            active = self._active_collection_step
+            raise RuntimeError(
+                f"Observer {self.name!r}: cannot end step {declared.name!r}; active step is {None if active is None else active.name!r}."
+            )
+        self._collection_hook_running = True
+        try:
+            self._end_step(declared)
+        finally:
+            self._collection_hook_running = False
+        self._active_collection_step = None
+        self._completed_collection_steps += 1
+
+    def _begin_step(self, step: CollectionStep) -> None:
+        """Optional algorithm initialization hook; never install final qparams."""
+
+    def _end_step(self, step: CollectionStep) -> None:
+        """Optional statistics finalization hook; never freeze or enable fake quant."""
+
+    def validate_collection_ready(self) -> None:
+        """Check explicit completion without mutation; grid validity stays separate."""
+        # Imported locked grids retain precedence, including pending channel extent.
+        if self._frozen or (
+            self._provenance == "imported" and getattr(self, "_qparams_locked", False)
+        ):
+            return
+        if not self._explicit_collection():
+            return
+        if self._requires_recalibration:
+            raise ObserverNotReadyError(
+                f"Observer {self.name!r}: restored statistics require a fresh calibration cycle; reset and recalibrate."
+            )
+        plan = self._collection_plan()
+        if self._active_collection_step is not None:
+            raise ObserverNotReadyError(
+                f"Observer {self.name!r}: collection step {self._active_collection_step.name!r} is active; end it and complete the remaining steps before conversion."
+            )
+        if self._completed_collection_steps < len(plan):
+            remaining = ", ".join(
+                step.name for step in plan[self._completed_collection_steps :]
+            )
+            raise ObserverNotReadyError(
+                f"Observer {self.name!r}: unfinished collection steps: {remaining}; begin, observe and end each step before conversion."
+            )
 
     def _policy(self) -> tuple:
         """Identify the observer implementation and its quantization settings."""
@@ -161,6 +361,7 @@ class ObserverBase(nn.Module, ABC):
 
     def _reset_frozen_state(self) -> None:
         """Clear lifecycle metadata without changing collection or fake-quant flags."""
+        self._reset_collection_progress()
         self._requires_recalibration = False
         self._frozen = False
         self._frozen_policy = None
@@ -197,15 +398,16 @@ class ObserverBase(nn.Module, ABC):
         raise NotImplementedError
 
     def collect(self, x: torch.Tensor) -> None:
-        """Observe shape and update statistics when collection is enabled.
+        """Tensor-only compatibility entry point, using the same observation gate."""
+        self.observe(Observation(x, {}))
 
-        Frozen observers ignore collection; restored statistics that require
-        recalibration reject calls until reset. Before freezing, nonempty inputs
-        record shape even when numerical collection is disabled by an import.
-        Empty inputs never update statistics; only imported per-channel state
-        learns semantic extent from them.
+    def observe(self, observation: Observation) -> None:
+        """Observe shape and update statistics exactly once when enabled.
 
-        Subclasses implement ``_update_stats()`` rather than overriding this gate.
+        Frozen/empty/disabled behavior matches legacy collection. Imported locks
+        suppress numerical updates while retaining shape validation. Explicit
+        plans require an active step. The payload is borrowed for this call;
+        this gate does not copy, detach, or retain tensor/context references.
         """
         if self._requires_recalibration:
             raise ObserverNotReadyError(
@@ -213,16 +415,45 @@ class ObserverBase(nn.Module, ABC):
             )
         if self._frozen:
             return
+        x = observation.tensor
         if x.numel() == 0:
-            # Empty storage has no statistics, but an imported grid still needs
-            # the semantic channel extent carried by the tensor's shape.
             if self._provenance == "imported" and self.channel_axis is not None:
                 self.observe_shape(x.shape)
             return
-        # Imported locks suppress statistics, but still need the site's extent.
+        # Keep shape observation independent of numerical collection.
+        if not self.enabled:
+            self.observe_shape(x.shape)
+            return
+        if self._explicit_collection() and self._active_collection_step is None:
+            raise RuntimeError(
+                f"Observer {self.name!r}: observation requires an active collection step; call begin_step first."
+            )
+        step = self._active_collection_step or self._collection_plan()[0]
+        missing = step.required_context.difference(observation.context)
+        if missing:
+            raise RuntimeError(
+                f"Observer {self.name!r}, step {step.name!r}: missing required context keys: {', '.join(sorted(missing))}."
+            )
         self.observe_shape(x.shape)
-        if self.enabled:
-            self._update_stats(x)
+        self._check_collection_hook()
+        self._collection_hook_running = True
+        try:
+            self._observe(observation)
+        finally:
+            self._collection_hook_running = False
+
+    def _observe(self, observation: Observation) -> None:
+        """Tensor-only adapter. Context-aware observers override this hook.
+
+        Additional context may be ignored, but declared required context must
+        never be silently discarded by a legacy statistics implementation.
+        """
+        step = self._active_collection_step
+        if step is not None and step.required_context:
+            raise RuntimeError(
+                f"Observer {self.name!r}, step {step.name!r}: required context needs a context-aware _observe implementation; the tensor-only _update_stats adapter cannot consume it."
+            )
+        self._update_stats(observation.tensor)
 
     @abstractmethod
     def _update_stats(self, x: torch.Tensor) -> None:
@@ -293,6 +524,7 @@ class ObserverBase(nn.Module, ABC):
         Subclasses also install numerical state. The lifecycle coordinator owns
         atomic freezing and rollback across multiple observers.
         """
+        self._check_collection_hook()
         self.validate_candidate(state)
         self._frozen = True
         self._frozen_policy = state.policy
@@ -342,6 +574,32 @@ class ObserverBase(nn.Module, ABC):
             )
         self._check_frozen_policy()
         return state
+
+    def __deepcopy__(self, memo) -> "ObserverBase":
+        """Copy live calibration state without applying checkpoint restoration.
+
+        Public ``convert(..., inplace=False)`` copies a prepared model before
+        freezing. Its in-memory copy retains collection progress; deserializing
+        a checkpoint still requires a fresh unfrozen collection cycle.
+        """
+        copied = type(self).__new__(type(self))
+        memo[id(self)] = copied
+        nn.Module.__setstate__(copied, deepcopy(self.__getstate__(), memo))
+        return copied
+
+    def __setstate__(self, state) -> None:
+        """Restore module checkpoints without resuming explicit collection plans."""
+        super().__setstate__(state)
+        self._reset_collection_progress()
+        if (
+            not getattr(self, "_frozen", False)
+            and type(self).collection_steps is not ObserverBase.collection_steps
+            and not (
+                getattr(self, "_provenance", None) == "imported"
+                and getattr(self, "_qparams_locked", False)
+            )
+        ):
+            self._requires_recalibration = True
 
     def get_extra_state(self) -> dict[str, Any]:
         """Serialize versioned lifecycle metadata and execution flags.
@@ -402,6 +660,16 @@ class ObserverBase(nn.Module, ABC):
         self._observed_shape = state["observed_shape"]
         self.enabled = state["enabled"]
         self.fake_quant_enabled = state["fake_quant_enabled"]
+        self._reset_collection_progress()
+        if (
+            not self._frozen
+            and type(self).collection_steps is not ObserverBase.collection_steps
+            and not (
+                self._provenance == "imported"
+                and getattr(self, "_qparams_locked", False)
+            )
+        ):
+            self._requires_recalibration = True
         if self._frozen:
             snapshot = self.frozen_state
             if snapshot is None or self.enabled:

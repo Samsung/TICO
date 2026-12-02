@@ -277,6 +277,7 @@ def freeze_qparams(root: nn.Module) -> None:
     plan: FreezePlan = {}
     for observer in observers:
         try:
+            observer.validate_collection_ready()
             plan[observer] = observer.derive_candidate()
         except ObserverNotReadyError:
             if observer in required:
