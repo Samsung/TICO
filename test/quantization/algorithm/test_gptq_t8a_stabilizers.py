@@ -34,7 +34,7 @@ import torch
 from tico.quantization import convert, prepare
 from tico.quantization.algorithm.gptq import quant as quant_module
 from tico.quantization.algorithm.gptq.gptq import _bucket_actorder_diag, GPTQ
-from tico.quantization.algorithm.gptq.quant import Quantizer, quantize
+from tico.quantization.algorithm.gptq.quant import quantize, Quantizer
 from tico.quantization.config.gptq import GPTQConfig, UniversalGPTQConfig
 from tico.quantization.recipes.utils import filter_dataclass_kwargs
 
@@ -414,9 +414,7 @@ class TestActorderPrecision(unittest.TestCase):
         diag = torch.tensor([1.5, 1.0002, 0.9998, 0.5])
         precision = diag.max().abs() * 1e-3
         expected = torch.round(diag / precision) * precision
-        self.assertTrue(
-            torch.equal(_bucket_actorder_diag(diag, 1e-3), expected)
-        )
+        self.assertTrue(torch.equal(_bucket_actorder_diag(diag, 1e-3), expected))
 
     def test_bucket_helper_degenerate_diagonal(self):
         # All-zero (or otherwise non-positive grid) diagonal: bucketing is
