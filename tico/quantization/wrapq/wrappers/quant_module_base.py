@@ -298,7 +298,8 @@ class QuantModuleBase(nn.Module, ABC):
         helper's detached path.
         """
         if self._mode is Mode.CALIB:
-            if obs.collection_complete and obs.enabled:
+            if obs.collection_complete:
+                obs.observe_shape_only(x)
                 return x
             if context is None:
                 obs.collect(x.detach())

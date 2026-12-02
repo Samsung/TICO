@@ -81,7 +81,85 @@ class SourceWrapper(QuantModuleBase):
         return self._fq(x, self.obs_act, context=context)
 
 
+class ChannelWrapper(QuantModuleBase):
+    def __init__(self):
+        super().__init__()
+        self.obs_act = MinMaxObserver(
+            name="act", qscheme=QScheme.PER_CHANNEL_ASYMM, channel_axis=0
+        )
+
+    def _all_observers(self):
+        return (self.obs_act,)
+
+    def forward(self, x, *, context=None):
+        return self._fq(x, self.obs_act, context=context)
+
+
 class TestObservationSources(unittest.TestCase):
+    def _completed_channel_wrapper(self):
+        wrapper = ChannelWrapper()
+        wrapper.enable_calibration()
+        wrapper.obs_act.begin_step("statistics")
+        wrapper(torch.tensor([[-2.0, 3.0], [-4.0, 1.0]]))
+        wrapper.obs_act.end_step("statistics")
+        return wrapper
+
+    def test_completed_channel_observer_validates_later_shapes_without_context(self):
+        wrapper = self._completed_channel_wrapper()
+        observer = wrapper.obs_act
+        minimum = observer.min_val.clone()
+        maximum = observer.max_val.clone()
+        later = torch.full((2, 3), 100.0, requires_grad=True)
+
+        self.assertIs(wrapper(later, context={}), later)
+
+        self.assertEqual(observer.derive_candidate().observed_shape, (2, 3))
+        torch.testing.assert_close(observer.min_val, minimum, rtol=0, atol=0)
+        torch.testing.assert_close(observer.max_val, maximum, rtol=0, atol=0)
+        self.assertIs(wrapper._mode, Mode.CALIB)
+        self.assertTrue(observer.enabled)
+        self.assertTrue(observer.collection_complete)
+        self.assertIsNone(observer.frozen_state)
+        self.assertFalse(observer.has_qparams)
+
+    def test_completed_channel_observer_rejects_later_channel_or_rank_change(self):
+        for shape in ((3, 2), (2, 2, 1)):
+            with self.subTest(shape=shape):
+                wrapper = self._completed_channel_wrapper()
+                observer = wrapper.obs_act
+                minimum = observer.min_val.clone()
+                maximum = observer.max_val.clone()
+
+                with self.assertRaisesRegex(RuntimeError, "act.*channel extent"):
+                    wrapper(torch.zeros(shape), context={})
+
+                self.assertEqual(observer.derive_candidate().observed_shape, (2, 2))
+                torch.testing.assert_close(observer.min_val, minimum, rtol=0, atol=0)
+                torch.testing.assert_close(observer.max_val, maximum, rtol=0, atol=0)
+                self.assertTrue(observer.collection_complete)
+                self.assertIs(wrapper._mode, Mode.CALIB)
+                self.assertIsNone(observer.frozen_state)
+
+    def test_completed_shape_delivery_preserves_empty_and_frozen_gates(self):
+        wrapper = self._completed_channel_wrapper()
+        observer = wrapper.obs_act
+        empty = torch.empty(3, 0)
+
+        self.assertIs(wrapper(empty, context={}), empty)
+        self.assertEqual(observer.derive_candidate().observed_shape, (2, 2))
+
+        observer.compute_qparams()
+        frozen = observer.require_frozen()
+        incompatible = torch.zeros(3, 2)
+        self.assertIs(wrapper(incompatible, context={}), incompatible)
+        self.assertEqual(observer.require_frozen().observed_shape, (2, 2))
+        torch.testing.assert_close(
+            observer.require_frozen().scale, frozen.scale, rtol=0, atol=0
+        )
+        torch.testing.assert_close(
+            observer.require_frozen().zero_point, frozen.zero_point, rtol=0, atol=0
+        )
+
     def test_declaration_resolves_live_parameter_without_registration_or_collection(
         self,
     ):
@@ -213,3 +291,30 @@ class TestObservationSources(unittest.TestCase):
         self.assertTrue(torch.isposinf(observer.min_val).all())
         with self.assertRaisesRegex(RuntimeError, "channel|shape"):
             wrapper._fq(torch.zeros(3, 2), observer)
+
+    def test_completed_plan_keeps_empty_shape_delivery_for_pending_import(self):
+        wrapper = SourceWrapper()
+        wrapper.enable_calibration()
+        observer = StaticWeightObserver(
+            name="pending_weight",
+            qscheme=QScheme.PER_CHANNEL_ASYMM,
+            channel_axis=0,
+        )
+        for step in observer.collection_steps():
+            observer.begin_step(step)
+            observer.end_step(step)
+        scale = torch.tensor([0.5, 0.25])
+        zero_point = torch.tensor([1, 2], dtype=torch.int)
+        observer.load_qparams(scale, zero_point, lock=True)
+
+        tensor = torch.empty(2, 0)
+        self.assertIs(wrapper._fq(tensor, observer), tensor)
+
+        candidate = observer.derive_candidate()
+        self.assertEqual(candidate.observed_shape, (2, 0))
+        torch.testing.assert_close(candidate.scale, scale, rtol=0, atol=0)
+        torch.testing.assert_close(candidate.zero_point, zero_point, rtol=0, atol=0)
+        self.assertTrue(candidate.locked)
+        self.assertTrue(torch.isposinf(observer.min_val).all())
+        with self.assertRaisesRegex(RuntimeError, "channel|shape"):
+            wrapper._fq(torch.empty(3, 0), observer)

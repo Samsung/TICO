@@ -14,6 +14,8 @@
 
 """Deterministic regressions for ordered and legacy observer collection."""
 
+import copy
+import io
 import unittest
 from unittest.mock import patch
 
@@ -31,6 +33,7 @@ from tico.quantization.wrapq.observers.minmax import MinMaxObserver
 from tico.quantization.wrapq.observers.mse import MSEObserver
 from tico.quantization.wrapq.observers.mx import MXObserver
 from tico.quantization.wrapq.observers.percentile import PercentileObserver
+from tico.quantization.wrapq.qscheme import QScheme
 
 
 class PlannedObserver(MinMaxObserver):
@@ -316,6 +319,216 @@ class TestCollectionProtocol(unittest.TestCase):
         observer.steps = (CollectionStep("range"), CollectionStep("changed"))
         with self.assertRaisesRegex(RuntimeError, "planned.*changed.*reset"):
             observer.validate_collection_ready()
+
+
+class TestCollectionCheckpoint(unittest.TestCase):
+    def _restore(self, observer, storage):
+        if storage == "state_dict":
+            restored = type(observer)(name=observer.name)
+            restored.load_state_dict(copy.deepcopy(observer.state_dict()))
+            return restored
+        checkpoint = io.BytesIO()
+        torch.save(observer, checkpoint)
+        checkpoint.seek(0)
+        return torch.load(checkpoint, weights_only=False)
+
+    def test_inherited_default_explicit_plan_requires_reset_after_restore(self):
+        for completed in (False, True):
+            for storage in ("state_dict", "module"):
+                with self.subTest(completed=completed, storage=storage):
+                    observer = MinMaxObserver(name="activation")
+                    observer.begin_step("statistics")
+                    observer.collect(torch.tensor([-1.0, 2.0]))
+                    if completed:
+                        observer.end_step("statistics")
+                    restored = self._restore(observer, storage)
+                    # Saving borrows metadata without changing the live cycle.
+                    self.assertEqual(observer.collection_complete, completed)
+                    self.assertEqual(
+                        observer.active_collection_step is not None, not completed
+                    )
+                    if completed:
+                        self.assertEqual(
+                            observer.derive_candidate().provenance, "calibrated"
+                        )
+                    else:
+                        with self.assertRaisesRegex(
+                            ObserverNotReadyError, "statistics.*active"
+                        ):
+                            observer.derive_candidate()
+                    self.assertFalse(restored.collection_complete)
+                    self.assertIsNone(restored.active_collection_step)
+                    with self.assertRaisesRegex(
+                        ObserverNotReadyError, "activation.*reset and recalibrate"
+                    ):
+                        restored.derive_candidate()
+                    with self.assertRaisesRegex(
+                        ObserverNotReadyError, "reset and recalibrate"
+                    ):
+                        restored.collect(torch.ones(2))
+                    restored.reset()
+                    finish_step(restored, "statistics", torch.tensor([-1.0, 2.0]))
+                    self.assertEqual(
+                        restored.derive_candidate().provenance, "calibrated"
+                    )
+
+    def test_explicit_stateless_default_plan_requires_reset_after_restore(self):
+        for observer_type in (IdentityObserver, MXObserver):
+            for completed in (False, True):
+                for storage in ("state_dict", "module"):
+                    with self.subTest(
+                        observer=observer_type.__name__,
+                        completed=completed,
+                        storage=storage,
+                    ):
+                        observer = observer_type(name="stateless")
+                        observer.begin_step("statistics")
+                        if completed:
+                            observer.end_step("statistics")
+                        restored = self._restore(observer, storage)
+                        with self.assertRaisesRegex(
+                            ObserverNotReadyError, "stateless.*reset and recalibrate"
+                        ):
+                            restored.derive_candidate()
+                        restored.reset()
+                        self.assertEqual(
+                            restored.derive_candidate().provenance, "stateless"
+                        )
+
+    def test_implicit_legacy_collection_keeps_checkpoint_readiness(self):
+        for observer_type in (MinMaxObserver, IdentityObserver, MXObserver):
+            for storage in ("state_dict", "module"):
+                with self.subTest(observer=observer_type.__name__, storage=storage):
+                    observer = observer_type(name="legacy")
+                    observer.collect(torch.tensor([-1.0, 2.0]))
+                    restored = self._restore(observer, storage)
+                    self.assertEqual(
+                        restored.derive_candidate().provenance,
+                        (
+                            "calibrated"
+                            if observer_type is MinMaxObserver
+                            else "stateless"
+                        ),
+                    )
+                    restored.collect(torch.tensor([-3.0, 4.0]))
+                    if observer_type is MinMaxObserver:
+                        self.assertEqual(restored.min_val.item(), -3.0)
+                        self.assertEqual(restored.max_val.item(), 4.0)
+
+    def test_default_explicit_frozen_and_imported_grids_keep_checkpoint_readiness(self):
+        for imported in (False, True):
+            for storage in ("state_dict", "module"):
+                with self.subTest(imported=imported, storage=storage):
+                    observer = MinMaxObserver(name="frozen")
+                    observer.begin_step("statistics")
+                    observer.collect(torch.tensor([-1.0, 2.0]))
+                    if imported:
+                        observer.load_qparams(torch.tensor(0.25), torch.tensor(3))
+                    else:
+                        observer.end_step("statistics")
+                        observer.compute_qparams()
+                    restored = self._restore(observer, storage)
+                    expected = observer.require_frozen()
+                    candidate = restored.derive_candidate()
+                    assert expected.scale is not None and candidate.scale is not None
+                    assert expected.zero_point is not None
+                    assert candidate.zero_point is not None
+                    self.assertEqual(candidate.provenance, expected.provenance)
+                    self.assertEqual(candidate.locked, expected.locked)
+                    self.assertTrue(torch.equal(candidate.scale, expected.scale))
+                    self.assertTrue(
+                        torch.equal(candidate.zero_point, expected.zero_point)
+                    )
+
+    def test_default_explicit_pending_import_needs_shape_instead_of_reset(self):
+        scale = torch.tensor([0.25, 0.5])
+        zero_point = torch.tensor([2, 3], dtype=torch.int)
+        for storage in ("state_dict", "module"):
+            with self.subTest(storage=storage):
+                observer = MinMaxObserver(
+                    name="weight", qscheme=QScheme.PER_CHANNEL_ASYMM, channel_axis=0
+                )
+                observer.begin_step("statistics")
+                observer.load_qparams(scale, zero_point, lock=True)
+                self.assertIsNone(observer.frozen_state)
+                if storage == "state_dict":
+                    restored = MinMaxObserver(
+                        name="weight", qscheme=QScheme.PER_CHANNEL_ASYMM, channel_axis=0
+                    )
+                    restored.load_state_dict(copy.deepcopy(observer.state_dict()))
+                else:
+                    restored = self._restore(observer, storage)
+
+                restored.validate_collection_ready()
+                with self.assertRaisesRegex(ObserverNotReadyError, "extent is unknown"):
+                    restored.derive_candidate()
+                with self.assertRaisesRegex(RuntimeError, "channel extent"):
+                    restored.collect(torch.ones(3, 2))
+                # Empty storage establishes extent without collecting statistics.
+                restored.collect(torch.empty(2, 0))
+                candidate = restored.derive_candidate()
+                assert candidate.scale is not None and candidate.zero_point is not None
+                self.assertTrue(torch.equal(candidate.scale, scale))
+                self.assertTrue(torch.equal(candidate.zero_point, zero_point))
+                self.assertEqual(candidate.provenance, "imported")
+                self.assertTrue(candidate.locked)
+                self.assertFalse(restored.enabled)
+                self.assertTrue(torch.isposinf(restored.min_val).all())
+                self.assertIsNone(restored.active_collection_step)
+                self.assertIsNotNone(observer.active_collection_step)
+
+    def test_deepcopy_preserves_live_default_explicit_collection(self):
+        for completed in (False, True):
+            with self.subTest(completed=completed):
+                observer = MinMaxObserver(name="live")
+                observer.begin_step("statistics")
+                observer.collect(torch.tensor([-1.0, 2.0]))
+                if completed:
+                    observer.end_step("statistics")
+                copied = copy.deepcopy(observer)
+                self.assertEqual(copied.collection_complete, completed)
+                if completed:
+                    self.assertEqual(copied.derive_candidate().provenance, "calibrated")
+                else:
+                    with self.assertRaisesRegex(
+                        ObserverNotReadyError, "statistics.*active"
+                    ):
+                        copied.derive_candidate()
+                    copied.end_step("statistics")
+                    self.assertEqual(copied.derive_candidate().provenance, "calibrated")
+                    self.assertIsNotNone(observer.active_collection_step)
+
+    def test_missing_explicit_checkpoint_marker_keeps_legacy_compatibility(self):
+        for observer_type in (MinMaxObserver, IdentityObserver, MXObserver):
+            with self.subTest(observer=observer_type.__name__):
+                observer = observer_type(name="legacy")
+                observer.collect(torch.tensor([-1.0, 2.0]))
+                state = copy.deepcopy(observer.state_dict())
+                state["_extra_state"].pop("explicit_collection", None)
+                restored = observer_type(name="legacy")
+                restored.load_state_dict(state)
+                self.assertEqual(
+                    restored.derive_candidate().provenance,
+                    "calibrated" if observer_type is MinMaxObserver else "stateless",
+                )
+
+    def test_corrupt_explicit_checkpoint_marker_rejects_non_strict_load(self):
+        observer = MinMaxObserver(name="activation")
+        observer.collect(torch.tensor([-1.0, 2.0]))
+        state = copy.deepcopy(observer.state_dict())
+        state["_extra_state"]["explicit_collection"] = "true"
+        with self.assertRaisesRegex(RuntimeError, "explicit_collection"):
+            MinMaxObserver(name="activation").load_state_dict(state, strict=False)
+
+    def test_checkpoint_marker_cannot_disable_a_declared_explicit_plan(self):
+        observer = PlannedObserver((CollectionStep("range"),))
+        finish_step(observer, "range", torch.tensor([-1.0, 2.0]))
+        state = copy.deepcopy(observer.state_dict())
+        state["_extra_state"]["explicit_collection"] = False
+        restored = PlannedObserver(observer.collection_steps())
+        restored.load_state_dict(state)
+        with self.assertRaisesRegex(ObserverNotReadyError, "reset and recalibrate"):
+            restored.derive_candidate()
 
 
 class TestLegacyCollectionAdapter(unittest.TestCase):

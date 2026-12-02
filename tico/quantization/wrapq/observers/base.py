@@ -401,6 +401,34 @@ class ObserverBase(nn.Module, ABC):
         """Tensor-only compatibility entry point, using the same observation gate."""
         self.observe(Observation(x, {}))
 
+    def _accept_collection_tensor(self, x: torch.Tensor) -> bool:
+        """Apply shared input gates before numerical or shape-only collection.
+
+        Empty inputs supply no statistics. Only pending imported per-channel
+        grids observe their shape here, preserving their semantic extent check.
+        """
+        if self._requires_recalibration:
+            raise ObserverNotReadyError(
+                f"Observer {self.name!r}: restored statistics require a fresh calibration cycle; reset and recalibrate."
+            )
+        if self._frozen:
+            return False
+        if x.numel() == 0:
+            if self._provenance == "imported" and self.channel_axis is not None:
+                self.observe_shape(x.shape)
+            return False
+        return True
+
+    def observe_shape_only(self, x: torch.Tensor) -> None:
+        """Observe semantic shape without numerical updates or step context.
+
+        Completed observers use this path while other sites still collect.
+        Restored, frozen and empty inputs follow the ordinary collection gates.
+        This method does not change collection progress or require an active step.
+        """
+        if self._accept_collection_tensor(x):
+            self.observe_shape(x.shape)
+
     def observe(self, observation: Observation) -> None:
         """Observe shape and update statistics exactly once when enabled.
 
@@ -409,16 +437,8 @@ class ObserverBase(nn.Module, ABC):
         plans require an active step. The payload is borrowed for this call;
         this gate does not copy, detach, or retain tensor/context references.
         """
-        if self._requires_recalibration:
-            raise ObserverNotReadyError(
-                f"Observer {self.name!r}: restored statistics require a fresh calibration cycle; reset and recalibrate."
-            )
-        if self._frozen:
-            return
         x = observation.tensor
-        if x.numel() == 0:
-            if self._provenance == "imported" and self.channel_axis is not None:
-                self.observe_shape(x.shape)
+        if not self._accept_collection_tensor(x):
             return
         # Keep shape observation independent of numerical collection.
         if not self.enabled:
@@ -589,16 +609,30 @@ class ObserverBase(nn.Module, ABC):
 
     def __setstate__(self, state) -> None:
         """Restore module checkpoints without resuming explicit collection plans."""
+        explicit_collection = (
+            type(self).collection_steps is not ObserverBase.collection_steps
+            or state.get("_collection_plan_snapshot") is not None
+        )
         super().__setstate__(state)
+        self._restore_collection_status(explicit_collection)
+
+    def _restore_collection_status(self, explicit_collection: bool) -> None:
+        """Retain explicit participation without restoring collection progress."""
         self._reset_collection_progress()
         if (
             not getattr(self, "_frozen", False)
-            and type(self).collection_steps is not ObserverBase.collection_steps
+            and (
+                explicit_collection
+                or type(self).collection_steps is not ObserverBase.collection_steps
+            )
             and not (
                 getattr(self, "_provenance", None) == "imported"
                 and getattr(self, "_qparams_locked", False)
             )
         ):
+            # This snapshot records only that the caller chose explicit steps.
+            # Active/completed progress stays cleared until reset/recalibration.
+            self._collection_plan_snapshot = self._collection_plan()
             self._requires_recalibration = True
 
     def get_extra_state(self) -> dict[str, Any]:
@@ -616,6 +650,7 @@ class ObserverBase(nn.Module, ABC):
             "enabled": self.enabled,
             "fake_quant_enabled": self.fake_quant_enabled,
             "requires_recalibration": self._requires_recalibration,
+            "explicit_collection": self._explicit_collection(),
         }
 
     def set_extra_state(self, state) -> None:
@@ -641,6 +676,14 @@ class ObserverBase(nn.Module, ABC):
                 raise RuntimeError(
                     f"Observer {self.name!r}: corrupt frozen-state field {field}."
                 )
+        explicit_collection = state.get(
+            "explicit_collection",
+            type(self).collection_steps is not ObserverBase.collection_steps,
+        )
+        if not isinstance(explicit_collection, bool):
+            raise RuntimeError(
+                f"Observer {self.name!r}: corrupt frozen-state field explicit_collection."
+            )
         self._frozen_policy = (
             state["policy"]
             if state["frozen"] or state.get("provenance") == "imported"
@@ -660,16 +703,7 @@ class ObserverBase(nn.Module, ABC):
         self._observed_shape = state["observed_shape"]
         self.enabled = state["enabled"]
         self.fake_quant_enabled = state["fake_quant_enabled"]
-        self._reset_collection_progress()
-        if (
-            not self._frozen
-            and type(self).collection_steps is not ObserverBase.collection_steps
-            and not (
-                self._provenance == "imported"
-                and getattr(self, "_qparams_locked", False)
-            )
-        ):
-            self._requires_recalibration = True
+        self._restore_collection_status(explicit_collection)
         if self._frozen:
             snapshot = self.frozen_state
             if snapshot is None or self.enabled:

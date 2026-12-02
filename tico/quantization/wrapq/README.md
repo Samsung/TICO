@@ -125,6 +125,9 @@ Stateless and valid bypass policies retain their existing readiness rules.
 
 Completing a collection plan leaves calibration computation unchanged. Wrappers
 skip further numerical delivery to completed observers while other sites collect;
+shape-only delivery continues to validate per-channel rank and extent without
+requiring the completed step's context. Compatible non-channel dimensions may
+still change. Empty inputs and frozen observers retain their existing gates.
 `collection_complete` exposes that state without enabling fake quantization. Conversion
 checks required explicit plans without advancing them, then uses the existing
 pure `derive_candidate()`, validation, and transactional installation path.
@@ -134,10 +137,13 @@ rules. Compatible installed or locked imported qparams retain precedence and
 still undergo policy and shape validation.
 
 Unfrozen explicit collection progress is not a calibration checkpoint or resumption
-contract. Restored statistics alone cannot prove completion: reset and recalibrate
-before converting an unfrozen explicit observer. Existing frozen checkpoint rules
-remain in force. In-memory copies used by `convert(..., inplace=False)` retain
-the live collection progress.
+contract. Calling `begin_step()` opts into this contract even for an inherited
+default `statistics` plan. Both active and completed-but-unfrozen explicit cycles
+require reset/recalibration after state-dict or whole-module checkpoint restoration;
+restored statistics alone cannot prove completion. Saving leaves the live cycle
+unchanged. Implicit legacy restoration, valid frozen checkpoints, and compatible
+locked imports retain their existing rules. In-memory copies used by
+`convert(..., inplace=False)` retain the live collection progress.
 
 Automatic execution, replay, scheduling, and a public `calibrate()` API belong to
 PR2 and are not available in this protocol foundation. Observers do not iterate
@@ -178,7 +184,12 @@ sites were not calibrated; requesting one fails before use. Required activations
 are never skipped merely because they were not observed.
 
 Observer state schema version 1 saves exact grids, policy, provenance, lock,
-bypass state and observed channel extent. Wrapper schema version 1 saves mode and
+bypass state and observed channel extent. Its optional boolean
+`explicit_collection` field records explicit participation without resuming step
+progress. Older version-1 metadata without this field retains legacy implicit
+semantics; observers declaring explicit plans still require fresh collection.
+Invalid field types reject even with `strict=False`.
+Wrapper schema version 1 saves mode and
 capability readiness. Frozen state dicts and whole-module checkpoints preserve
 exact grids; incompatible/corrupt state rejects even with `strict=False`.
 Range-only legacy state dicts load as not frozen and require recalibration.
