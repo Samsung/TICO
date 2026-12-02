@@ -181,7 +181,7 @@ class PadDomainExportTest(unittest.TestCase):
                 _Pad((0.125, 128), (0.5, 3), fill=1.0).eval(), (torch.ones(1, 3),)
             )
 
-    def test_affine_per_channel_source_is_not_inherited(self):
+    def test_affine_per_channel_source_follows_axis_safe_pad(self):
         class PadOnly(torch.nn.Module):
             def forward(self, value):
                 return torch.ops.aten.constant_pad_nd.default(value, [1, 1], 0.0)
@@ -198,6 +198,34 @@ class PadDomainExportTest(unittest.TestCase):
             zero_point=[128, 128],
             dtype="uint8",
             quantized_dimension=0,
+        )
+        # Zero padding the non-channel axis keeps the channel grid intact.
+        self.assertTrue(_inherit_qparam_from_view_chain(pad))
+        pad_qparam = pad.meta[QPARAM_KEY]
+        self.assertEqual(pad_qparam.quantized_dimension, 0)
+        self.assertEqual(pad_qparam.scale, [0.125, 0.25])
+        self.assertEqual(pad_qparam.zero_point, [128, 128])
+
+    @torch.no_grad()
+    def test_affine_per_channel_source_rejects_channel_axis_pad(self):
+        class PadOnly(torch.nn.Module):
+            def forward(self, value):
+                return torch.ops.aten.constant_pad_nd.default(value, [1, 1], 0.0)
+
+        exported = torch.export.export(PadOnly().eval(), (torch.ones(2, 3),))
+        source = next(node for node in exported.graph.nodes if node.op == "placeholder")
+        pad = next(
+            node
+            for node in exported.graph.nodes
+            if node.target == torch.ops.aten.constant_pad_nd.default
+        )
+        # Axis 1 is the padded axis, so the length-3 channel vector can no
+        # longer describe the padded tensor and nothing may be inherited.
+        source.meta[QPARAM_KEY] = QuantParam(
+            scale=[0.125, 0.25, 0.5],
+            zero_point=[128, 128, 128],
+            dtype="uint8",
+            quantized_dimension=1,
         )
         self.assertFalse(_inherit_qparam_from_view_chain(pad))
         self.assertNotIn(QPARAM_KEY, pad.meta)
