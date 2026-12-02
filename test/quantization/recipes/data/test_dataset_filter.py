@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Unit tests for dataset_filter (per-class calibration sample filtering)."""
+"""Unit tests for class-quota and question-ID calibration sample selection."""
 
 try:
     from quantization.recipes.optional_dependency_stubs import (
@@ -28,7 +28,7 @@ install_optional_dependency_stubs()
 import contextlib
 import io
 import unittest
-from typing import Any, Dict, List
+from typing import Any, Dict, Iterator, List
 from unittest.mock import MagicMock, patch
 
 import tico.quantization.recipes.data.vlm as vlm_data
@@ -297,6 +297,16 @@ class TestFilterConfigNormalization(unittest.TestCase):
         self.assertEqual(self._normalize_qids([1, "2", 3]), [1, "2", 3])
         self.assertEqual(self._normalize_qids([7]), [7])
 
+    def test_question_ids_tuple_and_zero_padding_preserved(self):
+        self.assertEqual(self._normalize_qids((120, "007")), [120, "007"])
+
+    def test_pin_does_not_relax_quota_validation(self):
+        with self.assertRaisesRegex(ValueError, "n_per_class"):
+            vlm_data.normalize_mixed_dataset_config(
+                {"textvqa": {"filter": {"question_ids": [120], "n_per_class": -1}}},
+                default_n_samples=1,
+            )
+
     def test_question_ids_null_allowed(self):
         self.assertIsNone(self._normalize_qids(None))
 
@@ -370,7 +380,7 @@ class TestMixedModeClassFiltering(unittest.TestCase):
             {
                 "textvqa": {
                     "n_samples": 50,
-                    "filter": {"n_per_class": 0, "question_ids": [7, "8"]},
+                    "filter": {"question_ids": [120, 7]},
                 }
             },
             default_n_samples=8,
@@ -392,8 +402,27 @@ class TestMixedModeClassFiltering(unittest.TestCase):
         mock_calib.assert_called_once()
         fc = mock_calib.call_args.kwargs["filter_config"]
         self.assertIsInstance(fc, CalibFilterConfig)
-        self.assertEqual(fc.question_ids, [7, "8"])
+        self.assertEqual(fc.question_ids, [120, 7])
+        self.assertEqual(fc.n_per_class, 0)
+        self.assertEqual(fc.filter_field, "image_classes")
         self.assertTrue(fc.is_active)
+
+    def test_pin_does_not_enable_disabled_dataset_entry(self):
+        """Mixed datasets still require a positive n_samples to be enabled."""
+        dataset_config = {
+            "textvqa": {"n_samples": 0, "filter": {"question_ids": [120, 7]}},
+            "vqav2": {"n_samples": 1, "filter": {"question_ids": [900]}},
+        }
+        with patch(
+            "tico.quantization.evaluation.vlm_eval_utils.get_calib_inputs",
+            return_value=[{"input_ids": "enabled"}],
+        ) as mock_calib:
+            result = get_mixed_calib_inputs(
+                processor=None, dataset_config=dataset_config, max_seq_len=64
+            )
+        mock_calib.assert_called_once()
+        self.assertEqual(mock_calib.call_args.kwargs["dataset"], "vqav2")
+        self.assertEqual(result, [{"input_ids": "enabled"}])
 
     def test_filtered_branch_forwards_dataset_policy_flags(self):
         """The filtered branch must forward dataset-usage policy flags.
@@ -657,9 +686,18 @@ class TestDatasetFilterIndices(unittest.TestCase):
         self.assertEqual(indices, [1, 3])
 
     def test_parity_max_classes(self):
-        self._assert_parity(
+        indices = self._assert_parity(
             CalibFilterConfig(n_per_class=1, max_classes=1, verbose=False)
         )
+        # Cat and dog have equal frequency; first discovery breaks the tie.
+        self.assertEqual(indices, [0])
+
+    def test_max_classes_prefers_most_frequent_class(self):
+        indices = dataset_filter_indices(
+            [["rare"], ["common"], ["common"]],
+            filter_config=CalibFilterConfig(n_per_class=1, max_classes=1),
+        )
+        self.assertEqual(indices, [1])
 
     def test_inactive_returns_all_indices(self):
         indices = dataset_filter_indices([["cat"], ["dog"]], filter_config=None)
@@ -673,7 +711,68 @@ class TestDatasetFilterIndices(unittest.TestCase):
 
 
 class TestQuestionIdPinning(unittest.TestCase):
-    """filter.question_ids must pin exact rows and restrict the candidate pool."""
+    """filter.question_ids selects matching rows independently of class data."""
+
+    def test_pin_without_class_field_preserves_dataset_order(self):
+        examples: List[Dict[str, Any]] = [
+            {"question_id": 120, "image_id": 5},
+            {"question_id": "007", "image_id": 5},
+            {"question_id": 900, "image_id": 6},
+        ]
+        for field in ("image_classes", "nonexistent_field"):
+            with self.subTest(filter_field=field):
+                config = CalibFilterConfig(
+                    question_ids=[7, 120],
+                    filter_field=field,
+                    n_per_class=1,
+                    max_classes=1,
+                    distinct_images=True,
+                )
+                indices = dataset_filter_indices(
+                    filter_config=config,
+                    question_ids=[ex["question_id"] for ex in examples],
+                    dataset_name="toy",
+                )
+                self.assertEqual(indices, [0, 1])
+                self.assertEqual(
+                    dataset_filter(examples, config, dataset_name="toy"),
+                    [examples[i] for i in indices],
+                )
+
+    def test_repeated_pin_keeps_each_matching_dataset_row_once(self):
+        examples: List[Dict[str, Any]] = [
+            {"question_id": "007", "marker": "first"},
+            {"question_id": 900},
+            {"question_id": 7, "marker": "second"},
+        ]
+        config = CalibFilterConfig(question_ids=[7, "007", 7])
+        self.assertEqual(
+            dataset_filter_indices(question_ids=["007", 900, 7], filter_config=config),
+            [0, 2],
+        )
+        self.assertEqual(dataset_filter(examples, config), [examples[0], examples[2]])
+
+    def test_pin_logs_do_not_depend_on_class_values(self):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            result = dataset_filter(
+                [{"question_id": 120}],
+                CalibFilterConfig(
+                    question_ids=[120], n_per_class=1, max_classes=1, verbose=True
+                ),
+            )
+        self.assertEqual(result, [{"question_id": 120}])
+        output = buf.getvalue()
+        self.assertIn("bypassed", output)
+        self.assertNotIn("Per-class counts", output)
+        self.assertNotIn("unique filter classes", output)
+
+    def test_missing_question_id_in_one_example_raises(self):
+        with self.assertRaisesRegex(ValueError, "question_id"):
+            dataset_filter(
+                [{"question_id": 120}, {"image_id": 5}],
+                CalibFilterConfig(question_ids=[120]),
+            )
 
     def _indices_with_pin(self, filter_config) -> List[int]:
         examples: List[Dict[str, Any]] = [
@@ -828,6 +927,14 @@ class TestQuestionIdPinning(unittest.TestCase):
         self.assertTrue(CalibFilterConfig(n_per_class=0, question_ids=[1]).is_active)
         self.assertFalse(CalibFilterConfig(n_per_class=0).is_active)
 
+    def test_empty_pin_cannot_fall_back_to_unfiltered_selection(self):
+        config = CalibFilterConfig(question_ids=[])
+        self.assertTrue(config.is_active)
+        with self.assertRaisesRegex(ValueError, "question_ids"):
+            dataset_filter_indices(question_ids=[120], filter_config=config)
+        with self.assertRaisesRegex(ValueError, "question_ids"):
+            dataset_filter([{"question_id": 120}], config)
+
     def test_pin_matching_no_rows_raises(self):
         # A pin is an explicit assertion about exact rows: a pin set that
         # matches no rows (typo, wrong split/dataset) is a configuration
@@ -861,31 +968,33 @@ class TestQuestionIdPinning(unittest.TestCase):
     def test_pin_with_classes_raises(self):
         # 'classes' plus a pin would silently degrade the class restriction
         # to a no-op: the combination is a configuration error.
-        with self.assertRaises(ValueError):
-            self._indices_with_pin(
-                CalibFilterConfig(
-                    n_per_class=2,
-                    classes=["dog"],
-                    distinct_images=True,
-                    question_ids=[11],
-                    verbose=False,
+        for classes in (["dog"], []):
+            with self.subTest(classes=classes), self.assertRaises(ValueError):
+                self._indices_with_pin(
+                    CalibFilterConfig(
+                        n_per_class=2,
+                        classes=classes,
+                        distinct_images=True,
+                        question_ids=[11],
+                        verbose=False,
+                    )
                 )
-            )
 
     def test_normalize_rejects_classes_with_question_ids(self):
         from tico.quantization.recipes.data.dataset_config import (
             _normalize_filter_config,
         )
 
-        with self.assertRaises(ValueError):
-            _normalize_filter_config(
-                {
-                    "field": "image_classes",
-                    "classes": ["dog"],
-                    "question_ids": [1, 2],
-                },
-                context="calibration.datasets.0",
-            )
+        for classes in (["dog"], []):
+            with self.subTest(classes=classes), self.assertRaises(ValueError):
+                _normalize_filter_config(
+                    {
+                        "field": "image_classes",
+                        "classes": classes,
+                        "question_ids": [1, 2],
+                    },
+                    context="calibration.datasets.0",
+                )
         # Without the pin the same filter normalizes fine.
         normalized = _normalize_filter_config(
             {"field": "image_classes", "classes": ["dog"], "n_per_class": 2},
@@ -985,8 +1094,194 @@ class TestQuestionIdPinning(unittest.TestCase):
             )
 
 
+class _QuestionIdDataset:
+    """Expose only ID metadata until select() materializes the chosen rows."""
+
+    def __init__(
+        self,
+        examples: List[Dict[str, Any]],
+        *,
+        extra_columns: tuple[str, ...] = (),
+    ) -> None:
+        self.examples = examples
+        self.column_names = ["question_id", "image", *extra_columns]
+        self.column_reads: List[str] = []
+        self.selected_indices: List[int] = []
+        self.materialized_indices: List[int] = []
+
+    def __getitem__(self, column: str) -> List[Any]:
+        if column != "question_id":
+            raise AssertionError(f"ID selection accessed unnecessary column: {column}")
+        self.column_reads.append(column)
+        return [ex[column] for ex in self.examples]
+
+    def __iter__(self) -> Iterator[Dict[str, Any]]:
+        raise AssertionError("Selection iterated the entire dataset")
+
+    def select(self, indices: List[int]) -> Iterator[Dict[str, Any]]:
+        self.selected_indices = list(indices)
+
+        def selected_rows() -> Iterator[Dict[str, Any]]:
+            for index in self.selected_indices:
+                self.materialized_indices.append(index)
+                yield self.examples[index]
+
+        return selected_rows()
+
+
 class TestGetCalibInputsLazyFilter(unittest.TestCase):
     """get_calib_inputs filter path selects rows via lazy columns only."""
+
+    def test_id_selection_reads_only_ids_and_processes_selected_rows(self):
+        import tico.quantization.evaluation.vlm_eval_utils as vlm
+
+        examples: List[Dict[str, Any]] = [
+            {"question_id": 120, "image": "img0"},
+            {"question_id": "007", "image": "img1"},
+            {"question_id": 900, "image": "img2"},
+        ]
+        # Optional metadata is neither required nor read in silent ID mode.
+        for extra_columns, verbose in (((), True), (("image_id", "question"), False)):
+            with self.subTest(extra_columns=extra_columns, verbose=verbose):
+                ds = _QuestionIdDataset(examples, extra_columns=extra_columns)
+                adapter = MagicMock(
+                    side_effect=lambda ex: {
+                        "image": ex["image"],
+                        "question": f"Question {ex['question_id']}",
+                    }
+                )
+                processor = MagicMock(spec=["apply_chat_template"])
+                processor.apply_chat_template.return_value = "prompt"
+                processor.side_effect = lambda **kwargs: {
+                    "input_ids": [[1, 2]],
+                    "image": kwargs["images"],
+                }
+                with (
+                    patch.dict(vlm.DATASETS, {"toy": {"adapter": adapter}}),
+                    patch.object(
+                        vlm, "get_dataset", return_value=(ds, adapter)
+                    ) as load,
+                ):
+                    result = vlm.get_calib_inputs(
+                        "toy",
+                        processor=processor,
+                        n_samples=1,
+                        split="train",
+                        max_seq_len=64,
+                        allow_benchmark_overlap=True,
+                        allow_unregistered_dataset=True,
+                        filter_config=CalibFilterConfig(
+                            question_ids=[7, 120],
+                            filter_field="nonexistent_field",
+                            n_per_class=1,
+                            max_classes=1,
+                            distinct_images=True,
+                            verbose=verbose,
+                        ),
+                    )
+                self.assertEqual(ds.column_reads, ["question_id"])
+                self.assertEqual(ds.selected_indices, [0, 1])
+                self.assertEqual(ds.materialized_indices, [0, 1])
+                self.assertEqual(
+                    [call.args[0] for call in adapter.call_args_list], examples[:2]
+                )
+                self.assertEqual(
+                    [call.kwargs["images"] for call in processor.call_args_list],
+                    ["img0", "img1"],
+                )
+                self.assertEqual([item["image"] for item in result], ["img0", "img1"])
+                load.assert_called_once_with(
+                    dataset="toy",
+                    role=vlm.CALIBRATION_ROLE,
+                    n=-1,
+                    split="train",
+                    streaming=False,
+                    allow_benchmark_overlap=True,
+                    allow_unregistered_dataset=True,
+                )
+
+    def test_mixed_pin_only_config_reaches_real_loader(self):
+        import tico.quantization.evaluation.vlm_eval_utils as vlm
+
+        examples: List[Dict[str, Any]] = [
+            {"question_id": 120, "image": "img0"},
+            {"question_id": "007", "image": "img1"},
+            {"question_id": 900, "image": "img2"},
+        ]
+        ds = _QuestionIdDataset(examples)
+        adapter = MagicMock(
+            side_effect=lambda ex: {"image": ex["image"], "question": "q"}
+        )
+        config = vlm_data.normalize_mixed_dataset_config(
+            {"textvqa": {"n_samples": 1, "filter": {"question_ids": [120, 7]}}},
+            default_n_samples=1,
+        )
+        with (
+            patch.dict(vlm.DATASETS, {"textvqa": {"adapter": adapter}}),
+            patch.object(vlm, "get_dataset", return_value=(ds, adapter)),
+            patch.object(
+                vlm,
+                "build_vlm_inputs",
+                side_effect=lambda **kwargs: {"image": kwargs["image"]},
+            ),
+        ):
+            result = get_mixed_calib_inputs(
+                processor=None, dataset_config=config, max_seq_len=64
+            )
+        self.assertEqual(ds.selected_indices, [0, 1])
+        self.assertEqual(result, [{"image": "img0"}, {"image": "img1"}])
+
+    def test_id_selection_still_skips_invalid_images_after_selection(self):
+        import tico.quantization.evaluation.vlm_eval_utils as vlm
+
+        ds = _QuestionIdDataset(
+            [{"question_id": 120, "image": None}, {"question_id": 7, "image": "img1"}]
+        )
+        adapter = MagicMock(
+            side_effect=lambda ex: {"image": ex["image"], "question": "q"}
+        )
+        with (
+            patch.dict(vlm.DATASETS, {"toy": {"adapter": adapter}}),
+            patch.object(vlm, "get_dataset", return_value=(ds, adapter)),
+            patch.object(
+                vlm, "build_vlm_inputs", return_value={"image": "img1"}
+            ) as build,
+        ):
+            result = vlm.get_calib_inputs(
+                "toy",
+                processor=None,
+                filter_config=CalibFilterConfig(question_ids=[120, 7]),
+            )
+        self.assertEqual(ds.materialized_indices, [0, 1])
+        self.assertEqual(adapter.call_count, 2)
+        build.assert_called_once()
+        self.assertEqual(result, [{"image": "img1"}])
+
+    def test_loader_validates_only_metadata_required_by_mode(self):
+        import tico.quantization.evaluation.vlm_eval_utils as vlm
+
+        for config, missing_field in (
+            (
+                CalibFilterConfig(n_per_class=1, filter_field="nonexistent_field"),
+                "nonexistent_field",
+            ),
+            (
+                CalibFilterConfig(question_ids=[120], filter_field="nonexistent_field"),
+                "question_id",
+            ),
+        ):
+            with self.subTest(missing_field=missing_field):
+                ds = _QuestionIdDataset([{"image": "img0"}])
+                ds.column_names = ["image"]
+                adapter = MagicMock()
+                with (
+                    patch.dict(vlm.DATASETS, {"toy": {"adapter": adapter}}),
+                    patch.object(vlm, "get_dataset", return_value=(ds, adapter)),
+                    self.assertRaisesRegex(ValueError, missing_field),
+                ):
+                    vlm.get_calib_inputs("toy", processor=None, filter_config=config)
+                adapter.assert_not_called()
+                self.assertEqual(ds.column_reads, [])
 
     def _toy_hf_dataset(self):
         from datasets import Dataset as HFDataset

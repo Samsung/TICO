@@ -91,16 +91,23 @@ def _parse_dataset_spec(
 def _normalize_filter_config(filter_cfg: Any, *, context: str) -> dict[str, Any]:
     """Normalize a per-dataset ``filter`` block.
 
-    Expected keys (all optional except ``n_per_class``):
-      - ``n_per_class`` (int, >= 0; required for the filter to activate unless
-        ``question_ids`` is provided)
+    Selection uses either question IDs or class quotas independently. ID
+    selection requires no class field or quota; without IDs, a positive
+    ``n_per_class`` activates class selection.
+
+    Expected keys (all optional):
+      - ``n_per_class`` (int, >= 0, default 0; class selection only)
       - ``field`` (str, default ``"image_classes"``)
       - ``classes`` (list[str] | None)
       - ``max_classes`` (int | None)
       - ``distinct_images`` (bool, default True)
       - ``verbose`` (bool, default True)
-      - ``question_ids`` (list[int | str] | None; pins exact rows; bool and
-        float elements are rejected)
+      - ``question_ids`` (list/tuple[int | str] | None; normalized to a list
+        preserving string IDs; bool and float elements are rejected)
+
+    Non-null ``question_ids`` must be non-empty and cannot be combined with
+    non-null ``classes`` (including an empty class list). Other options still
+    undergo normalization even when ID selection does not use them.
     """
     if not isinstance(filter_cfg, Mapping):
         raise TypeError(

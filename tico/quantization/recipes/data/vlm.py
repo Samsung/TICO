@@ -48,11 +48,17 @@ def build_vlm_calibration_inputs(
     When a dataset entry in ``datasets`` contains an active ``filter`` block
     (``n_per_class > 0``, or a ``question_ids`` pin), that dataset is loaded
     in non-streaming mode and filtered instead of taking the first
-    ``n_samples``.  With ``n_per_class``, up to that many samples per class
-    are selected (as determined by ``filter.field``, default
-    ``image_classes``).  With ``question_ids``, exactly the listed rows are
-    selected (class quotas and image deduplication are bypassed for pinned
-    rows).  Only selected rows are materialized (decoded).
+    ``n_samples``. The two selection modes run independently:
+
+    * ``question_ids`` selects all rows matching the stored ``question_id``
+      values, in dataset order. It requires no class field, ignores class
+      quotas and image deduplication, and cannot be combined with ``classes``.
+    * Without ``question_ids``, ``n_per_class`` selects up to that many samples
+      per class from ``filter.field`` (default ``image_classes``), with optional
+      target classes and image deduplication.
+
+    Only selected rows are materialized (decoded). The adapter may then skip
+    rows without a valid image, so fewer calibration inputs may be produced.
 
     Example YAML::
 
@@ -63,7 +69,9 @@ def build_vlm_calibration_inputs(
               filter:
                 field: image_classes
                 n_per_class: 5
-                question_ids: null   # or a list pinning exact rows
+            vqav2:
+              filter:
+                question_ids: [120, "007"]
             wikitext2:
               n_samples: 128
 
