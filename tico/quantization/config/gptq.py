@@ -81,11 +81,31 @@ class GPTQConfig(BaseConfig):
     mse: str | None = None
     sensitivity: dict[str, torch.Tensor] | None = None
 
+    # Relative tolerance for the MSE grid-search winner. A candidate
+    # scale/zero replaces the incumbent only if its error is relatively
+    # better by more than this margin (`err < best * (1 - mse_tolerance)`).
+    # Grid points that are within float noise of each other (e.g. due to
+    # batch-size-dependent Hessian rounding) then keep the first winner
+    # instead of letting noise flip the result, making runs reproducible
+    # across batch sizes/devices and keeping the GPTQ cache stable.
+    # Default 0.0 reproduces the strict `err < best` comparison exactly;
+    # 1e-5 is the recommended opt-in setting.
+    mse_tolerance: float = 0.0
+
     # GPTQ.fasterquant params (algorithm hyperparams)
     percdamp: float = 0.01
     groupsize: int = -1
     actorder: bool = True
     static_groups: bool = False
+
+    # Relative precision for bucketing the Hessian diagonal before the
+    # activation-ordering sort. When set, `diag(H)` values are rounded to a
+    # grid of `max(diag(H)) * actorder_precision` and the columns are sorted
+    # with a stable descending argsort, so near-tied columns are ordered by
+    # their natural index instead of by float noise. This makes the actorder
+    # permutation deterministic across batch sizes/devices. Default None
+    # keeps the exact previous sort. Inert unless `actorder` is enabled.
+    actorder_precision: float | None = None
 
     # use this option to stabilize GPTQ for deep models
     use_orig_model_inference: bool = False
@@ -110,6 +130,15 @@ class GPTQConfig(BaseConfig):
             raise ValueError(f"groupsize must be -1 or positive. got {self.groupsize}")
         if not (0.0 < self.percdamp <= 1.0):
             raise ValueError(f"percdamp must be in (0, 1]. got {self.percdamp}")
+        if not (0.0 <= self.mse_tolerance < 1.0):
+            raise ValueError(
+                f"mse_tolerance must be in [0, 1). got {self.mse_tolerance}"
+            )
+        if self.actorder_precision is not None and self.actorder_precision <= 0.0:
+            raise ValueError(
+                f"actorder_precision must be positive or None. "
+                f"got {self.actorder_precision}"
+            )
 
 
 @dataclass

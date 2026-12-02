@@ -309,6 +309,7 @@ class GPTQ:
         actorder=False,
         static_groups=False,
         verbose=False,
+        actorder_precision=None,
     ):
         W = self.layer.weight.data.clone()
         if isinstance(self.layer, (nn.Conv1d, nn.Conv2d, nn.Conv3d)):
@@ -354,7 +355,19 @@ class GPTQ:
         perm = None
         invperm = None
         if actorder:
-            perm = torch.argsort(torch.diag(H), descending=True)
+            if actorder_precision is not None:
+                # Bucket the Hessian diagonal to a relative precision grid
+                # before sorting so that differences smaller than
+                # max(diag(H)) * actorder_precision are treated as noise, and
+                # sort stably so near-tied columns keep their natural index
+                # order. This makes the actorder permutation deterministic
+                # across batch sizes/devices.
+                diag_H = torch.diag(H)
+                precision = diag_H.max().abs() * actorder_precision
+                diag_H = torch.round(diag_H / precision) * precision
+                perm = torch.argsort(diag_H, descending=True, stable=True)
+            else:
+                perm = torch.argsort(torch.diag(H), descending=True)
             W = W[:, perm]
             H = H[perm][:, perm]
             invperm = torch.argsort(perm)
