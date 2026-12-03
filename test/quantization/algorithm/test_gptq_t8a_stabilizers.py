@@ -130,6 +130,18 @@ class TestGPTQStabilizerConfig(unittest.TestCase):
         with self.assertRaises(ValueError):
             GPTQConfig(actorder_precision=-1e-3).validate()
 
+    def test_actorder_precision_must_be_finite(self):
+        # NaN and +inf satisfy neither `<= 0.0`; +inf additionally produces
+        # all-NaN bucket sort keys from a finite Hessian diagonal
+        # (max(diag) * inf = inf, then round(d / inf) * inf = 0 * inf = NaN),
+        # so validation must reject non-finite values explicitly.
+        with self.assertRaises(ValueError):
+            GPTQConfig(actorder_precision=float("nan")).validate()
+        with self.assertRaises(ValueError):
+            GPTQConfig(actorder_precision=float("inf")).validate()
+        with self.assertRaises(ValueError):
+            GPTQConfig(actorder_precision=float("-inf")).validate()
+
     def test_actorder_precision_inert_without_actorder(self):
         # Documented as inert (not rejected) when actorder is disabled, in
         # line with the per-field validation style of GPTQConfig.validate().

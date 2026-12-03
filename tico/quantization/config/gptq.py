@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import inspect
+import math
 from dataclasses import dataclass, field
 from typing import Any, Callable, TYPE_CHECKING, Union
 
@@ -137,11 +138,17 @@ class GPTQConfig(BaseConfig):
             raise ValueError(
                 f"mse_tolerance must be in [0, 1). got {self.mse_tolerance}"
             )
-        if self.actorder_precision is not None and self.actorder_precision <= 0.0:
-            raise ValueError(
-                f"actorder_precision must be positive or None. "
-                f"got {self.actorder_precision}"
-            )
+        if self.actorder_precision is not None:
+            # `<= 0.0` alone lets NaN and +inf through; +inf additionally
+            # turns the bucketing grid into NaN sort keys even for a finite
+            # Hessian diagonal, so require a finite positive value.
+            if not math.isfinite(self.actorder_precision) or (
+                self.actorder_precision <= 0.0
+            ):
+                raise ValueError(
+                    f"actorder_precision must be a positive finite number or "
+                    f"None. got {self.actorder_precision}"
+                )
 
 
 @dataclass
