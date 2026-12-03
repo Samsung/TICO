@@ -164,6 +164,9 @@ suppresses an invalid declaration or a raised collection error.
 
 Every call preflights plans, execution requirements and reproducible source
 coverage before resetting participating unlocked statistics and step progress.
+Preflight checks wrapper-specific runner support exactly once per distinct
+wrapper, including wrappers with shared registrations. Inventory checks do not
+repeat this support hook.
 It preserves collection/fake-quantization flags and authoritative frozen/locked
 imports. It does not call `enable_calibration()`, rerun all preparation hooks, or
 append to prior manual/runner statistics. Unfrozen, explicitly unlocked imports
@@ -206,6 +209,29 @@ and execution. The runner checks empty/exhausted replay and yielded-item counts;
 it does not compare tensor contents or retain data to replay it. Reports retain
 metadata only and count callback invocations, which can each contain multiple
 model calls. Failure raises rather than returning a successful report.
+
+Wrapper/observer composition, source declarations, ownership and capability
+declarations must remain stable throughout one `calibrate()` invocation. Before
+collection starts, the runner records both a full inventory/source signature and
+the ordered identities of distinct registered wrappers and observers. After each
+successful callback, it traverses the live module tree and compares those
+identities, detecting added, removed or replaced objects, including observers
+outside the initial ownership declarations. This traversal is cheaper than
+rebuilding the full inventory, but still visits the module tree. Since
+`root.modules()` deduplicates shared objects, the identity check does not detect
+every registration-path or alias change.
+
+Immediately after each runtime iterator finishes normally, even if it yielded no
+items, the runner compares the full inventory/source signature with the original
+baseline before completing any active step. This detects persistent changes to
+the ownership groups, required/optional relationships, conditional capabilities
+and semantic source declarations represented by that signature. Source or
+ownership declarations that change and revert within the same pass may escape
+detection; such mutation remains unsupported. Ordinary activation values,
+accumulated statistics and collection progress are expected to change and do not
+trigger either check. Inventory-change failures invalidate participating
+collection and block conversion; restoring valid declarations permits a fresh
+retry.
 
 The initial runner supports the WrapQ/PTQ prepared path, not `GPTQQuantizer`.
 PTQ's compatible GPTQ-imported grids remain supported. Gradient-dependent steps,

@@ -24,6 +24,7 @@ import torch
 
 from tico.quantization import calibrate, CalibrationReport, convert, prepare
 from tico.quantization.config import affine, no_quant, PTQConfig
+from tico.quantization.wrapq import calibration
 from tico.quantization.wrapq.dtypes import UINT8
 from tico.quantization.wrapq.lifecycle import enable_calibration
 from tico.quantization.wrapq.mode import Mode
@@ -183,6 +184,27 @@ class MissingSources(RuntimeWrapper):
         return ()
 
 
+class MutableDeclarationsWrapper(RuntimeWrapper):
+    """Change declarations independently of registered module identities."""
+
+    site = "input"
+    context: frozenset[str] = frozenset()
+    static = False
+    optional = False
+
+    def local_observer_groups(self):
+        return {"extra" if self.optional else "required": (self.obs,)}
+
+    def observation_sources(self):
+        if self.static:
+            return (
+                StaticObservationSource(
+                    self.site, self.obs, lambda: Observation(torch.ones(1), {})
+                ),
+            )
+        return (RuntimeObservationSource(self.site, self.obs, self.context),)
+
+
 class ConditionalRoot(QuantModuleBase):
     def __init__(self):
         super().__init__()
@@ -333,7 +355,9 @@ class TestCalibration(unittest.TestCase):
 
     def test_observer_inventory_changes_during_forward_are_rejected(self):
         model = prepared_fixture(GrowingWrapper())
-        with self.assertRaisesRegex(RuntimeError, "inventor|source.*chang|site.*chang"):
+        with self.assertRaisesRegex(
+            RuntimeError, "structure changed|inventory changed"
+        ):
             calibrate(
                 model, data_factory=lambda: [torch.tensor([1.0])], forward_fn=run_sample
             )
@@ -341,6 +365,254 @@ class TestCalibration(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             convert(model)
         self.assertTrue(hasattr(model, "tico_quantizer"))
+
+    def test_runner_validation_once_per_distinct_wrapper_per_invocation(self):
+        first = RuntimeWrapper(ThreeStepObserver(name="first"))
+        second = RuntimeWrapper(TwoStepObserver(name="second"))
+        root = prepared_fixture(nn.ModuleDict({"first": first, "second": second}))
+        root.alias = first
+        first.alias = first.obs
+
+        def callback(prepared, sample):
+            prepared["first"](sample)
+            prepared["second"](sample)
+            prepared.alias(sample)
+
+        with (
+            patch.object(
+                first,
+                "validate_calibration_runner",
+                wraps=first.validate_calibration_runner,
+            ) as validate_first,
+            patch.object(
+                second,
+                "validate_calibration_runner",
+                wraps=second.validate_calibration_runner,
+            ) as validate_second,
+        ):
+            for invocation in (1, 2):
+                report = calibrate(
+                    root,
+                    data_factory=lambda: [torch.tensor([-1.0, 2.0])] * 3,
+                    forward_fn=callback,
+                )
+                self.assertEqual(report.runtime_passes, 3)
+                self.assertEqual(validate_first.call_count, invocation)
+                self.assertEqual(validate_second.call_count, invocation)
+        self.assertEqual(first.obs.updates, 18)
+        self.assertEqual(second.obs.updates, 6)
+        convert(root)
+
+    def test_rejecting_runner_validation_preserves_existing_statistics(self):
+        model = prepared_fixture(RuntimeWrapper())
+        model.obs.collect(torch.tensor([-9.0, 10.0]))
+        before = hook_counts(model)
+        factory, callback = Mock(), Mock()
+        with (
+            patch.object(
+                model,
+                "validate_calibration_runner",
+                side_effect=RuntimeError("unsupported runner wrapper"),
+            ) as validate,
+            patch.object(model.obs, "reset", wraps=model.obs.reset) as reset,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "unsupported runner wrapper"):
+                calibrate(model, data_factory=factory, forward_fn=callback)
+            validate.assert_called_once_with()
+            reset.assert_not_called()
+        factory.assert_not_called()
+        callback.assert_not_called()
+        self.assertEqual(model.obs.updates, 1)
+        self.assertEqual(model.obs.min_val.item(), -9.0)
+        self.assertEqual(model.obs.max_val.item(), 10.0)
+        self.assertEqual(hook_counts(model), before)
+
+    def test_full_inventory_inspection_scales_with_passes_not_samples(self):
+        for observer_type, passes in ((CountingObserver, 1), (ThreeStepObserver, 3)):
+            counts = []
+            for samples in (1, 5):
+                with self.subTest(passes=passes, samples=samples):
+                    model = prepared_fixture(
+                        RuntimeWrapper(observer_type(name="count"))
+                    )
+                    with (
+                        patch.object(
+                            calibration, "_inventory", wraps=calibration._inventory
+                        ) as inventory,
+                        patch.object(
+                            calibration, "_sources", wraps=calibration._sources
+                        ) as sources,
+                    ):
+                        report = calibrate(
+                            model,
+                            data_factory=lambda: [torch.tensor([-1.0, 2.0])] * samples,
+                            forward_fn=run_sample,
+                        )
+                    self.assertEqual(report.runtime_passes, passes)
+                    self.assertEqual(model.obs.updates, passes * samples)
+                    self.assertGreaterEqual(inventory.call_count, passes + 1)
+                    self.assertGreaterEqual(sources.call_count, passes + 1)
+                    counts.append((inventory.call_count, sources.call_count))
+            self.assertEqual(counts[0], counts[1])
+
+    def test_registered_identity_changes_fail_before_the_next_callback(self):
+        for kind in ("observer", "wrapper"):
+            for operation in ("add", "remove", "replace"):
+                with self.subTest(kind=kind, operation=operation):
+                    original = RuntimeWrapper(TwoStepObserver(name="original"))
+                    root = prepared_fixture(nn.ModuleDict({"main": original}))
+                    observer = original.obs
+                    before = hook_counts(root)
+                    callbacks = 0
+
+                    def callback(prepared, sample):
+                        nonlocal callbacks
+                        callbacks += 1
+                        prepared["main"](sample)
+                        target, name = (
+                            (original, "obs")
+                            if kind == "observer"
+                            else (prepared, "main")
+                        )
+                        replacement_observer = type(observer)(name=observer.name)
+                        replacement = (
+                            replacement_observer
+                            if kind == "observer"
+                            else RuntimeWrapper(replacement_observer)
+                        )
+                        if operation == "add":
+                            # This observer is registered but absent from ownership declarations.
+                            target.add_module("new_site", replacement)
+                        elif operation == "remove":
+                            delattr(target, name)
+                        else:
+                            setattr(target, name, replacement)
+
+                    with self.assertRaisesRegex(
+                        RuntimeError, "runtime pass 1.*structure changed"
+                    ):
+                        calibrate(
+                            root,
+                            data_factory=lambda: [torch.tensor([1.0])] * 3,
+                            forward_fn=callback,
+                        )
+                    self.assertEqual(callbacks, 1)
+                    self.assertEqual(observer.updates, 1)
+                    self.assertFalse(observer.collection_complete)
+                    self.assertEqual(observer.events, [("begin", "range")])
+                    self.assertTrue(root._tico_calibration_failed)
+                    self.assertNotIn("observe", observer.__dict__)
+                    self.assertNotIn("observe_shape_only", observer.__dict__)
+                    with self.assertRaisesRegex(RuntimeError, "failed|calibrat"):
+                        convert(root)
+                    if operation == "add":
+                        delattr(original if kind == "observer" else root, "new_site")
+                    elif kind == "observer":
+                        original.obs = observer
+                    else:
+                        root.main = original
+                    self.assertEqual(hook_counts(root), before)
+
+                    def retry_callback(prepared, sample):
+                        prepared["main"](sample)
+
+                    report = calibrate(
+                        root,
+                        data_factory=lambda: [torch.tensor([-2.0, 3.0])],
+                        forward_fn=retry_callback,
+                    )
+                    self.assertEqual(report.runtime_passes, 2)
+                    self.assertTrue(observer.collection_complete)
+                    convert(root)
+
+    def test_declaration_changes_fail_at_pass_boundary_before_step_completion(self):
+        for declaration, changed in (
+            ("site", "renamed"),
+            ("context", frozenset({"gain"})),
+            ("static", True),
+            ("optional", True),
+        ):
+            for mutation_pass in (1, 2):
+                with self.subTest(declaration=declaration, pass_index=mutation_pass):
+                    model = prepared_fixture(
+                        MutableDeclarationsWrapper(TwoStepObserver(name="declaration"))
+                    )
+                    initial = getattr(model, declaration)
+                    identities = tuple(model.modules())
+                    before = hook_counts(model)
+                    callbacks = 0
+
+                    def callback(prepared, sample):
+                        nonlocal callbacks
+                        callbacks += 1
+                        prepared(sample)
+                        if callbacks > 2 * (mutation_pass - 1):
+                            setattr(prepared, declaration, changed)
+
+                    with patch.object(
+                        model.obs, "end_step", wraps=model.obs.end_step
+                    ) as end:
+                        with self.assertRaisesRegex(
+                            RuntimeError,
+                            f"runtime pass {mutation_pass}.*inventory changed during calibration",
+                        ):
+                            calibrate(
+                                model,
+                                data_factory=lambda: [
+                                    torch.tensor([1.0]),
+                                    torch.tensor([2.0]),
+                                ],
+                                forward_fn=callback,
+                            )
+                        self.assertEqual(end.call_count, mutation_pass - 1)
+                    self.assertEqual(callbacks, 2 * mutation_pass)
+                    self.assertEqual(tuple(model.modules()), identities)
+                    expected_events = [("begin", "range")]
+                    if mutation_pass == 2:
+                        expected_events += [("end", "range"), ("begin", "refine")]
+                    self.assertEqual(model.obs.events, expected_events)
+                    self.assertEqual(
+                        model.obs.active_collection_step.name,
+                        "range" if mutation_pass == 1 else "refine",
+                    )
+                    self.assertFalse(model.obs.collection_complete)
+                    self.assertTrue(model._tico_calibration_failed)
+                    self.assertEqual(hook_counts(model), before)
+                    with self.assertRaisesRegex(RuntimeError, "failed|calibrat"):
+                        convert(model)
+                    setattr(model, declaration, initial)
+                    report = calibrate(
+                        model,
+                        data_factory=lambda: [torch.tensor([-2.0, 3.0])],
+                        forward_fn=run_sample,
+                    )
+                    self.assertEqual(report.runtime_passes, 2)
+                    self.assertEqual(model.obs.updates, 2)
+                    self.assertTrue(model.obs.collection_complete)
+                    self.assertEqual(hook_counts(model), before)
+                    convert(model)
+
+    def test_empty_optional_pass_still_checks_declarations(self):
+        model = MutableDeclarationsWrapper(TwoStepObserver(name="empty_optional"))
+        model.optional = True
+        prepared_fixture(model)
+        callback = Mock()
+
+        def factory():
+            model.site = "changed"
+            return iter(())
+
+        with patch.object(model.obs, "end_step", wraps=model.obs.end_step) as end:
+            with self.assertRaisesRegex(
+                RuntimeError, "runtime pass 1.*inventory changed during calibration"
+            ):
+                calibrate(model, data_factory=factory, forward_fn=callback)
+            end.assert_not_called()
+        callback.assert_not_called()
+        self.assertFalse(model.obs.collection_complete)
+        self.assertTrue(model._tico_calibration_failed)
+        with self.assertRaisesRegex(RuntimeError, "failed|calibrat"):
+            convert(model)
 
     def test_lazy_decomposed_conv3d_rejects_runner_but_preserves_manual_path(self):
         original = nn.Conv3d(1, 1, 3, bias=False).eval()

@@ -29,6 +29,7 @@ from tico.quantization.wrapq.observers.base import (
     ObserverNotReadyError,
 )
 from tico.quantization.wrapq.wrappers.quant_module_base import (
+    QuantModuleBase,
     RuntimeObservationSource,
     StaticObservationSource,
 )
@@ -109,7 +110,6 @@ def _sources(root, modules, observers):
     names = {m: name for name, m in root.named_modules()}
     sources: dict[ObserverBase, list[tuple[str, Source]]] = {o: [] for o in observers}
     for module in modules:
-        module.validate_calibration_runner()
         owned = {o for group in module.local_observer_groups().values() for o in group}
         sites = set()
         for source in module.observation_sources():
@@ -156,6 +156,15 @@ def _resolve(
         ) from exc
 
 
+def _structure_signature(root: nn.Module) -> tuple[int, ...]:
+    """Read distinct live registrations without rebuilding ownership or sources."""
+    return tuple(
+        id(module)
+        for module in root.modules()
+        if isinstance(module, (QuantModuleBase, ObserverBase))
+    )
+
+
 def _signature(root):
     modules = _modules(root)
     groups, required, observers, conditional = _inventory(root, modules)
@@ -186,6 +195,8 @@ def _preflight(root):
         raise RuntimeError(
             "calibrate() requires prepared WrapQ wrappers in Mode.CALIB."
         )
+    for module in modules:
+        module.validate_calibration_runner()
     _, required, observers, _ = _inventory(root, modules)
     names, sources = _sources(root, modules, observers)
     for module in modules:
@@ -348,7 +359,8 @@ def run_calibration(
     if not callable(data_factory) or not callable(forward_fn):
         raise TypeError("data_factory and forward_fn must be callable.")
     work = _preflight(prepared)
-    signature = _signature(prepared)
+    initial_signature = _signature(prepared)
+    initial_structure = _structure_signature(prepared)
     participating = [w for w in work if w.status == "pending"]
     no_data_resets = [
         w
@@ -452,10 +464,15 @@ def run_calibration(
                     calls += 1
                     forward_fn(prepared, sample)
                     sample = None
-                    if _signature(prepared) != signature:
+                    if _structure_signature(prepared) != initial_structure:
                         raise RuntimeError(
-                            "observer/source inventory changed during forward; lazy calibration sites are unsupported"
+                            "Wrapper/observer structure changed during forward; "
+                            "lazy calibration sites are unsupported"
                         )
+                if _signature(prepared) != initial_signature:
+                    raise RuntimeError(
+                        "Observer/source inventory changed during calibration"
+                    )
                 if previous_count is not None and items != previous_count:
                     raise RuntimeError(
                         f"inconsistent replay yielded-item counts: expected {previous_count}, received {items} (empty/exhausted iterator)"
