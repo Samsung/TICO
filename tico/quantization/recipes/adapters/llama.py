@@ -19,6 +19,7 @@ import torch
 import tqdm
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
+from tico.quantization import calibrate, CalibrationReport
 from tico.quantization.config.builders import build_llm_ptq_config
 from tico.quantization.recipes.adapters.base import ModelAdapter
 from tico.quantization.recipes.config import stage_name_matches
@@ -264,7 +265,7 @@ class LlamaAdapter(ModelAdapter):
         ctx: RecipeContext,
         prepared_model: torch.nn.Module,
         stage_cfg: Mapping[str, Any],
-    ) -> None:
+    ) -> CalibrationReport:
         decode_steps = int(
             stage_cfg.get(
                 "decode_calibration_steps",
@@ -274,36 +275,52 @@ class LlamaAdapter(ModelAdapter):
         if decode_steps < 0:
             raise ValueError("ptq.decode_calibration_steps must be nonnegative.")
         show_progress = bool(ctx.cfg.get("runtime", {}).get("show_progress", True))
-        iterator = tqdm.tqdm(
-            ctx.calibration_inputs, desc="PTQ calibration", disable=not show_progress
-        )
         prepared_model.eval()
+        iterator = None
 
-        with torch.no_grad():
-            for inp in iterator:
-                inp = inp.to(ctx.device)
-                if decode_steps <= 0:
-                    # Cache outputs exercise the persistent storage observers
-                    # even when optional decode activation calibration is off.
-                    prepared_model(inp, use_cache=True)
-                    continue
+        def data_factory():
+            nonlocal iterator
+            if iterator is not None:
+                iterator.close()
+            iterator = tqdm.tqdm(
+                ctx.calibration_inputs,
+                desc="PTQ calibration",
+                disable=not show_progress,
+            )
+            return iter(iterator)
 
-                # Reserve dataset tokens for connected teacher-forced decode;
-                # calibration never expands the configured sample token budget.
-                steps = min(decode_steps, max(inp.shape[-1] - 1, 0))
-                prompt_len = inp.shape[-1] - steps
-                outputs = prepared_model(
-                    input_ids=inp[:, :prompt_len], use_cache=True, return_dict=True
+        def forward_fn(prepared, inp):
+            inp = inp.to(ctx.device)
+            if decode_steps <= 0:
+                # Cache outputs exercise the persistent storage observers
+                # even when optional decode activation calibration is off.
+                prepared(inp, use_cache=True)
+                return
+
+            # Reserve dataset tokens for connected teacher-forced decode;
+            # calibration never expands the configured sample token budget.
+            steps = min(decode_steps, max(inp.shape[-1] - 1, 0))
+            prompt_len = inp.shape[-1] - steps
+            outputs = prepared(
+                input_ids=inp[:, :prompt_len], use_cache=True, return_dict=True
+            )
+            past_key_values = outputs.past_key_values
+            for token_index in range(prompt_len, inp.shape[-1]):
+                outputs = prepared(
+                    input_ids=inp[:, token_index : token_index + 1],
+                    past_key_values=past_key_values,
+                    use_cache=True,
+                    return_dict=True,
                 )
                 past_key_values = outputs.past_key_values
-                for token_index in range(prompt_len, inp.shape[-1]):
-                    outputs = prepared_model(
-                        input_ids=inp[:, token_index : token_index + 1],
-                        past_key_values=past_key_values,
-                        use_cache=True,
-                        return_dict=True,
-                    )
-                    past_key_values = outputs.past_key_values
+
+        try:
+            return calibrate(
+                prepared_model, data_factory=data_factory, forward_fn=forward_fn
+            )
+        finally:
+            if iterator is not None:
+                iterator.close()
 
     def build_ptq_config(self, ctx: RecipeContext, stage_cfg: Mapping[str, Any]):
         num_hidden_layers = len(ctx.model.model.layers)

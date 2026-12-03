@@ -130,7 +130,7 @@ class TestGemma4DynamicCalibrationCapacity(unittest.TestCase):
                 ctx.calibration_inputs = [
                     {"input_ids": torch.ones(1, length, dtype=torch.long)}
                 ]
-                with self.assertRaisesRegex(ValueError, "calibration context budget"):
+                with self.assertRaisesRegex(RuntimeError, "calibration context budget"):
                     ctx.adapter.calibrate_prepared_model(ctx, prepared, {"name": "ptq"})
 
     def test_explicit_static_execution_retains_its_capacity(self):

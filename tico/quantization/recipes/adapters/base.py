@@ -17,6 +17,7 @@ from typing import Any, Mapping, Sequence, TYPE_CHECKING
 
 import torch
 
+from tico.quantization import CalibrationReport
 from tico.quantization.config.base import BaseConfig
 from tico.quantization.recipes.context import RecipeContext
 from tico.quantization.recipes.evaluation.eager import validate_eager_evaluation_config
@@ -137,7 +138,8 @@ class ModelAdapter(ABC):
         ctx: RecipeContext,
         prepared_model: torch.nn.Module,
         stage_cfg: Mapping[str, Any],
-    ) -> None:
+    ) -> CalibrationReport | None:
+        """Collect PTQ statistics; returning execution metadata is optional."""
         raise NotImplementedError
 
     @abstractmethod

@@ -61,6 +61,35 @@ runnable commands and YAML settings, use the
    synthetic smoke tools should live under `recipes/debug` and be exposed through
    `examples/inspector.py`, not as one-off public example scripts.
 
+## Built-in PTQ calibration
+
+Llama, Qwen3-VL, Gemma4 and Gemma4 Assistant route
+`calibrate_prepared_model(ctx, prepared_model, stage_cfg)` through the public
+[`calibrate()` runner](../README.md#calibration-runner). Observer declarations
+determine collection passes automatically; existing recipe YAML needs no pass or
+observer-transition settings.
+
+`PTQStage` applies configuration/overrides, prepares the PTQ model, imports and
+locks compatible GPTQ weight qparams when reuse is enabled, invokes adapter
+calibration, and converts only after success. Imported grids remain authoritative;
+required shape observation still runs. `convert()` owns final qparam freezing.
+A failed collection propagates and prevents conversion/export. A new calibration
+call starts a fresh cycle on the prepared model.
+
+Inputs are sampled and preprocessed once by the existing data builders. Adapters
+provide a fresh iterable over the same samples for every runtime pass and execute
+one connected prefill/decode or assisted-generation request per callback. They own
+cache, position/mask and request-state isolation; the runner owns observer
+scheduling and collection lifecycle. Sample budgets apply in full on every pass.
+Model-specific decode defaults, validation and policies are unchanged; see the
+[adapter guide](adapters/README.md#ptq-calibration-and-replay).
+
+GPTQ and other algorithm-specific statistics collection keep their existing raw
+execution paths, including `forward_calibration()`. Debug/trace paths that invoke
+`calibrate_prepared_model()` use the same built-in PTQ runner. External adapters
+may keep their existing `None` return and migrate independently; an optional
+`CalibrationReport` describes execution, not conversion readiness.
+
 ## Directory layout
 
 ```text

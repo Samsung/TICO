@@ -24,7 +24,7 @@ install_optional_dependency_stubs()
 import copy
 import unittest
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 import tico.quantization.recipes.adapters.gemma4 as gemma4_mod
 
@@ -32,6 +32,12 @@ import torch
 from tico.quantization.recipes.adapters.gemma4 import Gemma4Adapter
 from tico.quantization.recipes.context import RecipeContext
 from tico.quantization.wrapq.mode import Mode
+
+from test.quantization.wrapq.test_calibration import (
+    prepared_fixture,
+    RuntimeWrapper,
+    TwoStepObserver,
+)
 
 
 class _Cache:
@@ -72,6 +78,8 @@ class _RecordingModel(torch.nn.Module):
         self.return_cache = return_cache
         self.missing_cache_call = missing_cache_call
         self.eos = eos
+        self.statistics = RuntimeWrapper()
+        prepared_fixture(self)
         self.reset_observers = Mock(side_effect=AssertionError("observer reset"))
         self.freeze_observers = Mock(side_effect=AssertionError("observer freeze"))
 
@@ -85,6 +93,10 @@ class _RecordingModel(torch.nn.Module):
             }
         )
         input_ids = kwargs["input_ids"]
+        self.statistics(input_ids.float())
+        refinement = getattr(self, "refinement", None)
+        if isinstance(refinement, RuntimeWrapper):
+            refinement(input_ids.float())
         old_cache = kwargs.get("past_key_values")
         seq_len = input_ids.shape[1]
         if old_cache is not None:
@@ -263,7 +275,7 @@ class TestGemma4DecodeCalibrationConfig(unittest.TestCase):
             ctx.adapter.build_calibration_inputs(ctx)
         self.assertEqual(build.call_args.kwargs["max_seq_len"], 6)
         ctx.calibration_inputs = [_batch(7)]
-        with self.assertRaisesRegex(ValueError, "(context|capacity|budget)"):
+        with self.assertRaisesRegex(RuntimeError, "(context|capacity|budget)"):
             ctx.adapter.calibrate_prepared_model(ctx, ctx.model, {"name": "ptq"})
         self.assertEqual(ctx.model.calls, [])
 
@@ -293,7 +305,7 @@ class TestGemma4DecodeCalibrationConfig(unittest.TestCase):
         input_ids = sample["input_ids"].clone()
         image_positions = sample["image_position_ids"].clone()
         ctx.calibration_inputs = [sample]
-        with self.assertRaisesRegex(ValueError, "(seq_len|capacity|context|length)"):
+        with self.assertRaisesRegex(RuntimeError, "(seq_len|capacity|context|length)"):
             ctx.adapter.calibrate_prepared_model(ctx, ctx.model, {"name": "ptq"})
         self.assertEqual(ctx.model.calls, [])
         torch.testing.assert_close(sample["input_ids"], input_ids)
@@ -311,6 +323,28 @@ class TestGemma4DecodeCalibrationControlFlow(unittest.TestCase):
         self.assertFalse(ctx.model.calls[0]["use_cache"])
         self.assertNotIn("past_key_values", ctx.model.calls[0])
         self.assertIs(ctx.model.calls[0]["pixel_values"], sample["pixel_values"])
+
+    def test_zero_steps_replays_the_same_unmodified_multimodal_prefill(self):
+        ctx = _context()
+        ctx.model.refinement = RuntimeWrapper(TwoStepObserver(name="refinement"))
+        prepared_fixture(ctx.model)
+        sample = _batch()
+        sample["pixel_values"] = torch.ones(1, 3, 2, 2)
+        ctx.calibration_inputs = [sample]
+        report = ctx.adapter.calibrate_prepared_model(ctx, ctx.model, {"name": "ptq"})
+        self.assertEqual(report.runtime_passes, 2)
+        self.assertEqual([(p.items, p.calls) for p in report.passes], [(1, 1), (1, 1)])
+        self.assertEqual(len(ctx.model.calls), 2)
+        self.assertEqual(ctx.model.statistics.obs.updates, 1)
+        self.assertEqual(ctx.model.refinement.obs.updates, 2)
+        for call in ctx.model.calls:
+            self.assertFalse(call["use_cache"])
+            self.assertNotIn("past_key_values", call)
+            self.assertNotIn("position_ids", call)
+            self.assertIs(call["pixel_values"], sample["pixel_values"])
+            torch.testing.assert_close(
+                call["input_ids"], sample["input_ids"], rtol=0, atol=0
+            )
 
     def test_two_decodes_are_single_token_and_cache_state_is_sample_local(self):
         ctx = _context(global_steps=2)
@@ -362,6 +396,56 @@ class TestGemma4DecodeCalibrationControlFlow(unittest.TestCase):
                     torch.testing.assert_close(sample[key], snapshot[key])
                 else:
                     self.assertEqual(sample[key], snapshot[key])
+
+    def test_runner_replays_samples_with_fresh_generated_decode_and_cache(self):
+        ctx = _context(global_steps=2)
+        model = ctx.model
+        model.refinement = RuntimeWrapper(TwoStepObserver(name="refinement"))
+        prepared_fixture(model)
+        ctx.calibration_inputs = [_batch(4), _batch(3)]
+        snapshots = copy.deepcopy(ctx.calibration_inputs)
+        report = ctx.adapter.calibrate_prepared_model(ctx, model, {"name": "ptq"})
+        self.assertEqual(report.runtime_passes, 2)
+        self.assertEqual([(p.items, p.calls) for p in report.passes], [(2, 2), (2, 2)])
+        self.assertEqual(len(model.calls), 12)
+        # The settled single-step observer still sees shape validation, but no
+        # numerical updates after its six forwards in the first dataset pass.
+        self.assertEqual(model.statistics.obs.updates, 6)
+        self.assertEqual(model.refinement.obs.updates, 12)
+        for offset, prompt_length in ((0, 4), (3, 3), (6, 4), (9, 3)):
+            self.assertIsNone(model.calls[offset].get("past_key_values"))
+            self.assertEqual(model.calls[offset]["input_ids"].shape[1], prompt_length)
+            for step in (1, 2):
+                call = model.calls[offset + step]
+                self.assertIs(call["past_key_values"], model.caches[offset + step - 1])
+                torch.testing.assert_close(
+                    call["position_ids"], torch.tensor([[prompt_length + step - 1]])
+                )
+        for original, replay in zip(model.calls[:6], model.calls[6:]):
+            for name in ("input_ids", "attention_mask", "position_ids"):
+                torch.testing.assert_close(original[name], replay[name], rtol=0, atol=0)
+        for sample, snapshot in zip(ctx.calibration_inputs, snapshots):
+            for name in ("input_ids", "attention_mask"):
+                torch.testing.assert_close(sample[name], snapshot[name], rtol=0, atol=0)
+        self.assertIsNot(model.caches[0], model.caches[6])
+
+    def test_runner_failure_preserves_cause_and_retry_starts_with_fresh_prefill(self):
+        ctx = _context(global_steps=2, model=_RecordingModel(missing_cache_call=2))
+        ctx.calibration_inputs = [_batch()]
+        progress = MagicMock()
+        progress.__iter__.return_value = iter(ctx.calibration_inputs)
+        with patch.object(gemma4_mod.tqdm, "tqdm", return_value=progress):
+            with self.assertRaisesRegex(RuntimeError, "cache length") as error:
+                ctx.adapter.calibrate_prepared_model(ctx, ctx.model, {"name": "ptq"})
+        progress.close.assert_called_once_with()
+        self.assertIsInstance(error.exception.__cause__, RuntimeError)
+        ctx.model.missing_cache_call = None
+        report = ctx.adapter.calibrate_prepared_model(ctx, ctx.model, {"name": "ptq"})
+        self.assertEqual(report.passes[0].calls, 1)
+        self.assertEqual(len(ctx.model.calls), 5)
+        self.assertIsNone(ctx.model.calls[2].get("past_key_values"))
+        self.assertIs(ctx.model.calls[3]["past_key_values"], ctx.model.caches[2])
+        self.assertEqual(ctx.model.statistics.obs.updates, 3)
 
     def test_images_and_prefill_metadata_are_not_replayed_on_decode(self):
         ctx = _context(global_steps=2)
@@ -426,7 +510,7 @@ class TestGemma4DecodeCalibrationControlFlow(unittest.TestCase):
                 "attention_mask": torch.tensor([[1, 1, 0, 0], [0, 1, 1, 1]]),
             }
         ]
-        with self.assertRaisesRegex(ValueError, "(right.*padding|sliding)"):
+        with self.assertRaisesRegex(RuntimeError, "(right.*padding|sliding)"):
             ctx.adapter.calibrate_prepared_model(ctx, ctx.model, {"name": "ptq"})
         self.assertEqual(ctx.model.calls, [])
 
@@ -472,7 +556,7 @@ class TestGemma4DecodeCalibrationControlFlow(unittest.TestCase):
                 sample = _batch()
                 sample[name] = value
                 ctx.calibration_inputs = [sample]
-                with self.assertRaisesRegex(ValueError, name):
+                with self.assertRaisesRegex(RuntimeError, name):
                     ctx.adapter.calibrate_prepared_model(
                         ctx, ctx.model, {"name": "ptq"}
                     )
@@ -492,7 +576,7 @@ class TestGemma4DecodeCalibrationControlFlow(unittest.TestCase):
                 sample["input_ids"] = sample["input_ids"].expand(len(mask), -1)
                 sample["attention_mask"] = torch.tensor(mask)
                 ctx.calibration_inputs = [sample]
-                with self.assertRaisesRegex(ValueError, "(mask|padding)"):
+                with self.assertRaisesRegex(RuntimeError, "(mask|padding)"):
                     ctx.adapter.calibrate_prepared_model(
                         ctx, ctx.model, {"name": "ptq"}
                     )
@@ -503,7 +587,7 @@ class TestGemma4DecodeCalibrationControlFlow(unittest.TestCase):
         sample = _batch()
         sample["position_ids"] = torch.tensor([[4, 5, 6, 7]])
         ctx.calibration_inputs = [sample]
-        with self.assertRaisesRegex(ValueError, "position_ids"):
+        with self.assertRaisesRegex(RuntimeError, "position_ids"):
             ctx.adapter.calibrate_prepared_model(ctx, ctx.model, {"name": "ptq"})
         self.assertEqual(ctx.model.calls, [])
 
@@ -514,7 +598,7 @@ class TestGemma4DecodeCalibrationControlFlow(unittest.TestCase):
                 sample = _batch()
                 sample["position_ids"] = positions
                 ctx.calibration_inputs = [sample]
-                with self.assertRaisesRegex(ValueError, "position_ids"):
+                with self.assertRaisesRegex(RuntimeError, "position_ids"):
                     ctx.adapter.calibrate_prepared_model(
                         ctx, ctx.model, {"name": "ptq"}
                     )

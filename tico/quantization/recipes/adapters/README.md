@@ -32,7 +32,7 @@ class ModelAdapter(ABC):
     def load_model(self, ctx: RecipeContext) -> RecipeContext: ...
     def build_calibration_inputs(self, ctx: RecipeContext) -> list[Any]: ...
     def forward_calibration(self, ctx, model, calibration_inputs, *, desc: str) -> None: ...
-    def calibrate_prepared_model(self, ctx, prepared_model, stage_cfg) -> None: ...
+    def calibrate_prepared_model(self, ctx, prepared_model, stage_cfg) -> CalibrationReport | None: ...
     def build_ptq_config(self, ctx, stage_cfg): ...
     def evaluate(self, ctx: RecipeContext) -> None: ...
     def export(self, ctx: RecipeContext) -> None: ...
@@ -132,6 +132,7 @@ from typing import Any, Mapping, Sequence
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
+from tico.quantization import calibrate, CalibrationReport
 from tico.quantization.recipes.adapters.base import ModelAdapter
 from tico.quantization.recipes.context import RecipeContext
 
@@ -170,12 +171,18 @@ class GemmaAdapter(ModelAdapter):
         ctx: RecipeContext,
         prepared_model: torch.nn.Module,
         stage_cfg: Mapping[str, Any],
-    ) -> None:
-        self.forward_calibration(
-            ctx,
-            prepared_model,
-            ctx.calibration_inputs,
-            desc="PTQ calibration",
+    ) -> CalibrationReport:
+        prepared_model.eval()
+
+        def data_factory():
+            return iter(ctx.calibration_inputs)
+
+        def forward_fn(prepared, sample):
+            # Initialize sample-local cache/position state here when needed.
+            prepared(sample.to(ctx.device))
+
+        return calibrate(
+            prepared_model, data_factory=data_factory, forward_fn=forward_fn
         )
 
     def build_ptq_config(self, ctx: RecipeContext, stage_cfg: Mapping[str, Any]):
@@ -255,6 +262,49 @@ or:
 ```python
 ctx.adapter.calibrate_prepared_model(ctx, prepared_model, stage_cfg)
 ```
+
+## PTQ calibration and replay
+
+Built-in PTQ adapters call the public `calibrate()` once per
+`calibrate_prepared_model()` invocation. Keep `forward_calibration()` as a raw
+model-execution hook for GPTQ and other algorithm-specific collection; a
+GPTQ-prepared catcher is not a PTQ runner input. External adapters can optionally
+adopt the sample/factory pattern above without adding methods or changing YAML.
+Existing implementations returning `None` remain supported. Neither a report nor
+its absence establishes success or readiness; failures raise and `convert()`
+checks and freezes qparams.
+
+The factory creates a new iterable/progress iterator over the previously built
+inputs on every pass. Do not regenerate datasets/preprocessing or split the
+sample budget across passes. The callback uses its `prepared` argument and runs
+one complete connected request, even when that entails several forwards. Do not
+wrap an entire dataset as one sample or start separate collection cycles for
+prefill and decode. Observers and the runner manage steps; adapters do not loop
+over observer passes.
+
+Initialize cache, position and mask state at every sample boundary, including
+replay. Preserve input mappings/tensors and `ctx.cfg`. Keep execution state in
+call-local closures, not registry-shared adapter instances. Restore temporary
+request state, hooks and generation settings on success and failure around the
+whole runner call; cleanup cannot rely on an exhausted/closed generator. A
+static-only plan may call neither factory nor callback. For stochastic execution,
+replay the pass's RNG sequence without reseeding every prompt. The runner checks
+item counts, so adapter tests must also verify input/order and state equivalence.
+
+The built-in execution semantics remain:
+
+| Adapter | Per-sample behavior |
+|---|---|
+| Llama | Teacher-forced suffix decode within the original token budget; stage `decode_calibration_steps` overrides `calibration.decode_steps` (default 0). Prefill uses cache even with zero decode. |
+| Qwen3-VL | Teacher-forced multimodal prefill/suffix decode, default 1 with explicit zero supported. Visual-span validation and zero-decode cache flags are preserved. Vision payload stays in prefill; request `rope_deltas` is restored between requests and after failure. |
+| Gemma4 | Full prompt prefill, then exactly the configured number of greedy generated-token cached decodes (default 0), including after EOS. Existing padding, logical position, cache and native/static capacity checks apply. |
+| Gemma4 Assistant | One full FP-target assisted generation per prompt, calling the prepared assistant's wrapped module. The aggregate assistant-call cap resets per pass and is checked after each completed prompt, before yielding the next. The target is reused across passes; hooks/settings are cleaned up and evaluation controls target retention. |
+
+A report counts callback invocations (samples/prompts), which can differ from
+internal prefill/decode or assistant draft-call counts. No report file or new
+scheduling configuration is required. See the
+[public runner contract](../../README.md#calibration-runner) for static-only work,
+retry and finalization behavior.
 
 ## PTQ config construction
 

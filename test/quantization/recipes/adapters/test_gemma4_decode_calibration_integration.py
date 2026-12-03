@@ -530,7 +530,7 @@ class TestGemma4DecodeCalibrationIntegration(unittest.TestCase):
             calibration_inputs=[{"input_ids": torch.arange(1, 16).reshape(1, 15)}],
         )
         with mock.patch.object(prepared, "forward") as forward:
-            with self.assertRaisesRegex(ValueError, "capacity=16"):
+            with self.assertRaisesRegex(RuntimeError, "capacity=16"):
                 adapter.calibrate_prepared_model(ctx, prepared, {})
         forward.assert_not_called()
 
@@ -551,7 +551,7 @@ class TestGemma4DecodeCalibrationIntegration(unittest.TestCase):
             ],
         )
         with mock.patch.object(prepared, "forward") as forward:
-            with self.assertRaisesRegex(ValueError, "right padding"):
+            with self.assertRaisesRegex(RuntimeError, "right padding"):
                 adapter.calibrate_prepared_model(ctx, prepared, {})
         forward.assert_not_called()
 

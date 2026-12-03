@@ -20,13 +20,20 @@ import unittest
 from pathlib import Path
 
 import torch
-from tico.quantization import prepare
+from tico.quantization import convert, prepare
+from tico.quantization.config import affine
 from tico.quantization.recipes.debug.cpu_fixtures import (
     fixture_context,
     qwen_batch,
     qwen_model,
 )
 from tico.quantization.recipes.debug.cpu_validation import _command
+from tico.quantization.wrapq.dtypes import DType
+from tico.quantization.wrapq.observers.affine_base import AffineObserverBase
+from tico.quantization.wrapq.observers.ema import EMAObserver
+from tico.quantization.wrapq.observers.minmax import MinMaxObserver
+
+from test.quantization.wrapq.test_calibration import CountingObserver, TwoStepObserver
 
 
 class TestCPUFixtures(unittest.TestCase):
@@ -75,6 +82,176 @@ class TestCPUFixtures(unittest.TestCase):
                     [value.shape[-1] for value in calls], [length - steps] + [1] * steps
                 )
                 self.assertEqual(ctx.cfg, original_config)
+
+    def test_llama_runner_matches_legacy_statistics_and_converted_outputs(self):
+        for observer_type in (MinMaxObserver, EMAObserver):
+            for steps in (0, 2):
+                with self.subTest(observer=observer_type.__name__, steps=steps):
+                    ctx = fixture_context("llama")
+                    ctx.calibration_inputs = [
+                        ctx.calibration_inputs[0],
+                        ctx.calibration_inputs[0].flip(-1),
+                    ]
+                    stage = dict(
+                        ctx.cfg["pipeline"][0],
+                        decode_calibration_steps=steps,
+                        activation=affine(DType.int(16), observer=observer_type),
+                    )
+                    config = ctx.adapter.build_ptq_config(ctx, stage)
+                    manual = prepare(ctx.model, config, inplace=False)
+                    prepared = prepare(ctx.model, config, inplace=False)
+                    # The old dataset loop, kept independent of the new callback.
+                    with torch.no_grad():
+                        for sample in ctx.calibration_inputs:
+                            if steps == 0:
+                                manual(sample, use_cache=True)
+                                continue
+                            prompt_len = sample.shape[-1] - steps
+                            output = manual(
+                                input_ids=sample[:, :prompt_len],
+                                use_cache=True,
+                                return_dict=True,
+                            )
+                            for index in range(prompt_len, sample.shape[-1]):
+                                output = manual(
+                                    input_ids=sample[:, index : index + 1],
+                                    past_key_values=output.past_key_values,
+                                    use_cache=True,
+                                    return_dict=True,
+                                )
+                    report = ctx.adapter.calibrate_prepared_model(ctx, prepared, stage)
+                    self.assertEqual(report.runtime_passes, 1)
+                    self.assertEqual(
+                        (report.passes[0].items, report.passes[0].calls), (2, 2)
+                    )
+                    reference_observers = dict(manual.named_modules())
+                    for name, observer in prepared.named_modules():
+                        if isinstance(observer, AffineObserverBase):
+                            reference = reference_observers[name]
+                            for field in ("min_val", "max_val"):
+                                torch.testing.assert_close(
+                                    getattr(observer, field),
+                                    getattr(reference, field),
+                                    rtol=0,
+                                    atol=0,
+                                )
+                    manual, prepared = convert(manual), convert(prepared)
+                    for name, observer in prepared.named_modules():
+                        if (
+                            isinstance(observer, AffineObserverBase)
+                            and observer.has_qparams
+                        ):
+                            state = observer.require_frozen()
+                            reference_state = reference_observers[name].require_frozen()
+                            torch.testing.assert_close(
+                                state.scale,
+                                reference_state.scale,
+                                rtol=0,
+                                atol=0,
+                            )
+                            torch.testing.assert_close(
+                                state.zero_point,
+                                reference_state.zero_point,
+                                rtol=0,
+                                atol=0,
+                            )
+                    with torch.no_grad():
+                        sample = ctx.calibration_inputs[0]
+                        torch.testing.assert_close(
+                            prepared(sample).logits,
+                            manual(sample).logits,
+                            rtol=0,
+                            atol=0,
+                        )
+
+    def test_llama_runner_replays_connected_samples_and_settles_shorter_observer(self):
+        for steps in (0, 2):
+            with self.subTest(steps=steps):
+                ctx = fixture_context("llama")
+                ctx.calibration_inputs = [
+                    ctx.calibration_inputs[0],
+                    ctx.calibration_inputs[0].flip(-1),
+                ]
+                original_inputs = [sample.clone() for sample in ctx.calibration_inputs]
+                original_config = copy.deepcopy(ctx.cfg)
+                stage = dict(ctx.cfg["pipeline"][0], decode_calibration_steps=steps)
+                config = ctx.adapter.build_ptq_config(ctx, stage)
+                config.set_override(
+                    "model.layers.0.self_attn.new_k",
+                    affine(DType.int(16), observer=TwoStepObserver),
+                )
+                config.set_override(
+                    "model.layers.0.self_attn.new_v",
+                    affine(DType.int(16), observer=CountingObserver),
+                )
+                prepared = prepare(ctx.model, config)
+                calls = []
+                outputs = []
+
+                def record(_module, args, kwargs):
+                    ids = kwargs.get("input_ids", args[0] if args else None)
+                    calls.append(
+                        (
+                            ids.clone(),
+                            kwargs.get("past_key_values"),
+                            kwargs["use_cache"],
+                        )
+                    )
+
+                def record_output(_module, _args, output):
+                    outputs.append(
+                        (output.past_key_values, output.logits.detach().clone())
+                    )
+
+                before = prepared.register_forward_pre_hook(record, with_kwargs=True)
+                after = prepared.register_forward_hook(record_output)
+                try:
+                    report = ctx.adapter.calibrate_prepared_model(ctx, prepared, stage)
+                finally:
+                    before.remove()
+                    after.remove()
+                self.assertEqual(report.runtime_passes, 2)
+                self.assertEqual(
+                    [(p.items, p.calls) for p in report.passes], [(2, 2), (2, 2)]
+                )
+                forwards_per_sample = 1 + steps
+                forwards_per_pass = 2 * forwards_per_sample
+                self.assertEqual(len(calls), 2 * forwards_per_pass)
+                for pass_index in range(2):
+                    for sample_index, sample in enumerate(original_inputs):
+                        offset = (
+                            pass_index * forwards_per_pass
+                            + sample_index * forwards_per_sample
+                        )
+                        chunk = calls[offset : offset + forwards_per_sample]
+                        torch.testing.assert_close(
+                            torch.cat([call[0] for call in chunk], -1),
+                            sample,
+                            rtol=0,
+                            atol=0,
+                        )
+                        self.assertIsNone(chunk[0][1])
+                        self.assertTrue(all(call[2] for call in chunk))
+                        for index in range(1, forwards_per_sample):
+                            self.assertIs(
+                                chunk[index][1], outputs[offset + index - 1][0]
+                            )
+                for index in range(forwards_per_pass):
+                    torch.testing.assert_close(
+                        outputs[index][1],
+                        outputs[index + forwards_per_pass][1],
+                        rtol=0,
+                        atol=0,
+                    )
+                observers = list(prepared.modules())
+                one = next(obs for obs in observers if type(obs) is CountingObserver)
+                two = next(obs for obs in observers if type(obs) is TwoStepObserver)
+                self.assertEqual(one.updates, forwards_per_pass)
+                self.assertEqual(two.updates, 2 * forwards_per_pass)
+                self.assertEqual(ctx.cfg, original_config)
+                for sample, original in zip(ctx.calibration_inputs, original_inputs):
+                    torch.testing.assert_close(sample, original, rtol=0, atol=0)
+                convert(prepared)
 
     def test_llama_rejects_negative_decode_calibration_before_execution(self):
         ctx = fixture_context("llama")
