@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import inspect
+import math
 from dataclasses import dataclass, field
 from typing import Any, Callable, TYPE_CHECKING, Union
 
@@ -81,11 +82,34 @@ class GPTQConfig(BaseConfig):
     mse: str | None = None
     sensitivity: dict[str, torch.Tensor] | None = None
 
+    # Relative tolerance for the MSE grid-search winner. A candidate
+    # scale/zero replaces the incumbent only if its error is relatively
+    # better by more than this margin (`err < best * (1 - mse_tolerance)`).
+    # Grid points that are within float noise of each other (e.g. due to
+    # batch-size-dependent Hessian rounding) then keep the first winner
+    # instead of letting noise flip the result, making runs reproducible
+    # across batch sizes/devices and keeping the GPTQ cache stable.
+    # Default 0.0 reproduces the strict `err < best` comparison exactly;
+    # 1e-5 is the recommended opt-in setting.
+    mse_tolerance: float = 0.0
+
     # GPTQ.fasterquant params (algorithm hyperparams)
     percdamp: float = 0.01
     groupsize: int = -1
     actorder: bool = True
     static_groups: bool = False
+
+    # Relative precision for bucketing the Hessian diagonal before the
+    # activation-ordering sort. When set, `diag(H)` values are rounded to a
+    # grid of `max(diag(H)) * actorder_precision` and the columns are sorted
+    # with a stable descending argsort, so near-tied columns are ordered by
+    # their natural index instead of by float noise. This reduces the
+    # sensitivity of the actorder permutation to numerical perturbations
+    # across batch sizes/devices but does not guarantee identical
+    # permutations: values near a bucket boundary can still change buckets,
+    # and the grid depends on `max(diag(H))`. Default None keeps the exact
+    # previous sort. Inert unless `actorder` is enabled.
+    actorder_precision: float | None = None
 
     # use this option to stabilize GPTQ for deep models
     use_orig_model_inference: bool = False
@@ -110,6 +134,41 @@ class GPTQConfig(BaseConfig):
             raise ValueError(f"groupsize must be -1 or positive. got {self.groupsize}")
         if not (0.0 < self.percdamp <= 1.0):
             raise ValueError(f"percdamp must be in (0, 1]. got {self.percdamp}")
+        if not (0.0 <= self.mse_tolerance < 1.0):
+            raise ValueError(
+                f"mse_tolerance must be in [0, 1). got {self.mse_tolerance}"
+            )
+        if self.actorder_precision is not None:
+            # `<= 0.0` alone lets NaN and +inf through; +inf additionally
+            # turns the bucketing grid into NaN sort keys even for a finite
+            # Hessian diagonal, so require a finite positive value.
+            if not math.isfinite(self.actorder_precision) or (
+                self.actorder_precision <= 0.0
+            ):
+                raise ValueError(
+                    f"actorder_precision must be a positive finite number or "
+                    f"None. got {self.actorder_precision}"
+                )
+
+    def _reject_stabilizer_knobs(self, quantizer_label: str, guidance: str) -> None:
+        """Reject non-default stabilizer knobs unsupported by this config.
+
+        ``mse_tolerance`` and ``actorder_precision`` are only applied by the
+        classic ``GPTQConfig``/``GPTQQuantizer`` path. Subclasses whose
+        quantizer drops these fields must call this from ``validate()`` so an
+        explicitly set option fails loudly instead of being silently ignored.
+        """
+        if self.mse_tolerance != 0.0:
+            raise ValueError(
+                f"mse_tolerance is not supported by the {quantizer_label} "
+                f"quantizer. got {self.mse_tolerance}. {guidance}"
+            )
+        if self.actorder_precision is not None:
+            raise ValueError(
+                f"actorder_precision is not supported by the "
+                f"{quantizer_label} quantizer. got {self.actorder_precision}. "
+                f"{guidance}"
+            )
 
 
 @dataclass
@@ -211,6 +270,16 @@ class UniversalGPTQConfig(GPTQConfig):
     def validate(self) -> None:
         # First validate parent class
         super().validate()
+
+        # The universal executor drops both stabilizer knobs before they can
+        # reach the GPTQ implementation (GPTQProtocol has no parameters for
+        # them), so a non-default value would be silently ignored even though
+        # the default factory instantiates the classic GPTQ class that does
+        # support them. Reject instead of silently ignoring; remove this guard
+        # once GPTQProtocol carries the parameters through.
+        self._reject_stabilizer_knobs(
+            "universal GPTQ", "Use GPTQConfig for the classic quantizer."
+        )
 
         if not isinstance(self.gptq_v2_alpha, (int, float)):
             raise TypeError(

@@ -285,6 +285,7 @@ class GPTQQuantizer(BaseQuantizer):
                         sym=gptq_conf.symmetric,
                         mse=gptq_conf.mse,
                         sensitivity=cur_sensitivity,
+                        mse_tolerance=gptq_conf.mse_tolerance,
                     )
 
                 # Hook to collect (inp, out) for GPTQ
@@ -339,6 +340,7 @@ class GPTQQuantizer(BaseQuantizer):
                         actorder=gptq_conf.actorder,
                         static_groups=gptq_conf.static_groups,
                         verbose=gptq_conf.verbose,
+                        actorder_precision=gptq_conf.actorder_precision,
                     )
                     quantizers[full_module_name] = gptq[name].quantizer
                     gptq[name].free()
@@ -465,6 +467,7 @@ class GPTQQuantizer(BaseQuantizer):
             sym=gptq_conf.symmetric,
             mse=gptq_conf.mse,
             sensitivity=cur_sensitivity,
+            mse_tolerance=gptq_conf.mse_tolerance,
         )
 
         # Hook to collect (inp, out) for GPTQ
@@ -514,6 +517,7 @@ class GPTQQuantizer(BaseQuantizer):
             actorder=gptq_conf.actorder,
             static_groups=gptq_conf.static_groups,
             verbose=gptq_conf.verbose,
+            actorder_precision=gptq_conf.actorder_precision,
         )
         quantizers[f"lm_head"] = gptq.quantizer
         gptq.free()

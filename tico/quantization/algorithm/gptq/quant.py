@@ -37,6 +37,9 @@ class Quantizer(nn.Module):
         self.register_buffer("maxq", torch.tensor(0))
         self.register_buffer("scale", torch.zeros(shape))
         self.register_buffer("zero", torch.zeros(shape))
+        # Default preserves the strict `err < best` grid-search comparison;
+        # configure() may raise it to make the winner noise-robust.
+        self.mse_tolerance = 0.0
 
     def configure(
         self,
@@ -49,6 +52,7 @@ class Quantizer(nn.Module):
         maxshrink=0.8,
         trits=False,
         sensitivity=None,
+        mse_tolerance=0.0,
     ):
         self.maxq = torch.tensor(2**bits - 1)
         self.perchannel = perchannel
@@ -58,6 +62,7 @@ class Quantizer(nn.Module):
         self.grid = grid
         self.maxshrink = maxshrink
         self.sensitivity = sensitivity
+        self.mse_tolerance = mse_tolerance
         if trits:
             self.maxq = torch.tensor(-1)
 
@@ -209,7 +214,14 @@ class Quantizer(nn.Module):
         Returns:
             Updated best error values
         """
-        tmp = err < best
+        if self.mse_tolerance > 0.0:
+            # Relative tolerance: a candidate only wins if it beats the
+            # current best by more than mse_tolerance (relatively). This
+            # prevents tiny float noise (e.g. from batch-size-dependent
+            # Hessian rounding) from flipping the winning scale/zero.
+            tmp = err < best * (1.0 - self.mse_tolerance)
+        else:
+            tmp = err < best
         if torch.any(tmp):
             best[tmp] = err[tmp]
             self.scale[tmp] = scale1[tmp]

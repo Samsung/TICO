@@ -53,14 +53,22 @@ GPTQ quantizer.
 | `symmetric` | `False` | Symmetric quantization grid. |
 | `mse` | `None` | MSE-based quantizer tuning; one of `"mse"`, `"smse"`, `"mse_for_gptq"`, `"smse_for_gptq"` (see [MSE](#mse) below). |
 | `sensitivity` | `None` | `{module_name: tensor}` sensitivities for the `smse*` modes. |
+| `mse_tolerance` | `0.0` | Relative tolerance for the MSE grid-search winner: a candidate scale/zero replaces the incumbent only if `err < best * (1 - mse_tolerance)`. Keeps float noise from flipping the winning grid point between batch sizes/devices. `0.0` keeps the strict `err < best` comparison; `1e-5` is the recommended opt-in value. Applies to the classic layer-by-layer GPTQ quantizer; `UniversalGPTQConfig`, `Gemma4GPTQConfig`, and `Qwen3VLGPTQConfig` reject non-default values. |
 | `percdamp` | `0.01` | Hessian damping, relative to the mean diagonal. |
 | `groupsize` | `-1` | Group size for grouped quantization; `-1` disables grouping. |
 | `actorder` | `True` | Process columns in order of decreasing Hessian diagonal (activation order). |
+| `actorder_precision` | `None` | When set, the Hessian diagonal is bucketed to a relative precision of `max(diag(H)) * actorder_precision` and sorted with a stable descending argsort, so near-tied columns within one bucket keep their natural index order. This reduces the sensitivity of the permutation to numerical perturbations (e.g. across batch sizes or devices) but does not guarantee identical permutations: values near a bucket boundary can still land in different buckets after tiny perturbations, and the bucket size depends on `max(diag(H))`, so a change in that maximum can re-order otherwise unchanged columns. `None` keeps the exact previous sort. Inert unless `actorder` is enabled. Applies to the classic layer-by-layer GPTQ quantizer; `UniversalGPTQConfig`, `Gemma4GPTQConfig`, and `Qwen3VLGPTQConfig` reject non-default values. |
 | `static_groups` | `False` | Precompute group quantizers before reordering. |
 | `quantize_lm_head` | `False` | Also apply GPTQ to `lm_head`. Off by default: many models tie `lm_head.weight` to the input embedding, and quantizing the head would modify the shared weights. |
 | `use_orig_model_inference` | `False` | Keep a float copy of the model and use *its* layers to produce inputs for the next layer during `convert()`. Stabilizes GPTQ for deep models at the cost of one extra model copy in memory. |
 | `verbose` | `False` | Print per-module timing/error logs. |
 | `show_progress` | `True` | Show tqdm progress bars. |
+
+> Note: `GPTQConfig` currently has no artifact-cache manifest; knobs are
+> tracked only as dataclass fields. If a GPTQ artifact cache is introduced,
+> every quantization-relevant `GPTQConfig` field — including `mse_tolerance`
+> and `actorder_precision` — must be part of its invalidation manifest so
+> that a knob change cannot silently reuse cached artifacts.
 
 ### How to use GPTQQuantizer
 

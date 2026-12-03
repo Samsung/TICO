@@ -162,6 +162,38 @@ def get_matmul_input_for_convtranspose2d(layer, inp):
     return inp
 
 
+def _bucket_actorder_diag(
+    diag_H: torch.Tensor,
+    actorder_precision: float,
+    scale_ref: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Round a Hessian diagonal onto a relative bucketing grid for actorder.
+
+    Values closer than ``max(scale_ref).abs() * actorder_precision`` collapse
+    onto a common grid so that a subsequent stable sort resolves near-tied
+    columns by natural index instead of by float noise. ``scale_ref`` selects
+    the values that define the grid scale (default: ``diag_H`` itself); callers
+    pass the pre-patch diagonal so that synthetic dead-column patch values
+    cannot dominate the bucket size. This reduces sensitivity to numerical
+    perturbations; it does not guarantee identical permutations: values close
+    to a bucket boundary can still change buckets under tiny perturbations,
+    and the grid scale depends on ``max(scale_ref).abs()``, so a change in that
+    maximum can re-order otherwise unchanged columns. If the grid is not
+    strictly positive (degenerate all-zero or non-finite reference, or an
+    empty reference), bucketing is undefined and the diagonal is returned
+    unchanged, which keeps the stable sort deterministic.
+    """
+    if scale_ref is None:
+        scale_ref = diag_H
+    if scale_ref.numel() == 0:
+        # No live columns to measure against: bucketing is undefined.
+        return diag_H
+    precision = scale_ref.max().abs() * actorder_precision
+    if not precision > 0:
+        return diag_H
+    return torch.round(diag_H / precision) * precision
+
+
 class GPTQ:
     def __init__(self, layer):
         self.layer = layer
@@ -309,6 +341,7 @@ class GPTQ:
         actorder=False,
         static_groups=False,
         verbose=False,
+        actorder_precision=None,
     ):
         W = self.layer.weight.data.clone()
         if isinstance(self.layer, (nn.Conv1d, nn.Conv2d, nn.Conv3d)):
@@ -354,7 +387,26 @@ class GPTQ:
         perm = None
         invperm = None
         if actorder:
-            perm = torch.argsort(torch.diag(H), descending=True)
+            diag_H = torch.diag(H)
+            if actorder_precision is not None:
+                # Bucket the Hessian diagonal to a relative precision grid
+                # before sorting so that differences smaller than
+                # max(diag(H)) * actorder_precision are treated as noise, and
+                # sort stably so near-tied columns keep their natural index
+                # order. This reduces the sensitivity of the actorder
+                # permutation to numerical perturbations across batch
+                # sizes/devices without guaranteeing identical permutations
+                # (see _bucket_actorder_diag). The bucket size is measured on
+                # the original (pre-patch) diagonal: dead columns were set to
+                # exactly 1 before sorting, and those synthetic values must
+                # not dominate the grid and collapse live columns that differ
+                # well beyond the requested relative precision.
+                diag_H = _bucket_actorder_diag(
+                    diag_H, actorder_precision, scale_ref=diag_H[~dead]
+                )
+                perm = torch.argsort(diag_H, descending=True, stable=True)
+            else:
+                perm = torch.argsort(diag_H, descending=True)
             W = W[:, perm]
             H = H[perm][:, perm]
             invperm = torch.argsort(perm)
