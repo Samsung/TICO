@@ -63,6 +63,10 @@ class QuantElementwise(QuantModuleBase):
         return y_q
 
     # ------------------------------------------------------------
+    def observation_sources(self):
+        """Declare local observations delivered by this wrapper during forward."""
+        return self._runtime_observation_sources()
+
     def _all_observers(self):
         return (self.act_in_obs, self.act_out_obs)
 

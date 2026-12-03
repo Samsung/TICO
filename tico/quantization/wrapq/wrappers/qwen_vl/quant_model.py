@@ -745,6 +745,10 @@ class QuantQwen3VLModel(QuantModuleBase):
 
             return position_ids, mrope_deltas_tensor
 
+    def observation_sources(self):
+        """Declare local observations delivered by this wrapper during forward."""
+        return self._runtime_observation_sources()
+
     def _all_observers(self) -> Iterable:
         """Yield the local multimodal fusion site."""
         yield self.obs_mm_fusion

@@ -726,6 +726,9 @@ class QuantGemma4TextAttention(QuantModuleBase):
             observer.require_frozen()
         self._validate_cache_conversion()
 
+    def observation_sources(self):
+        return self._runtime_observation_sources()
+
     def _prepare_calibration(self) -> None:
         self._validate_cache_observers()
 

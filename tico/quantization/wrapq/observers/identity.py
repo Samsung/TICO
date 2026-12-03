@@ -24,6 +24,10 @@ class IdentityObserver(ObserverBase):
         super().__init__(**kwargs)
         self.enabled = False
 
+    @property
+    def collection_required(self) -> bool:
+        return False
+
     def reset(self) -> None:
         self._reset_frozen_state()
 
@@ -31,6 +35,7 @@ class IdentityObserver(ObserverBase):
         return
 
     def derive_candidate(self) -> FrozenObserverState:
+        self.validate_collection_ready()
         self._check_frozen_policy()
         return FrozenObserverState(
             "identity",

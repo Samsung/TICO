@@ -11,6 +11,9 @@ registration rules live in the [quantization overview](../README.md).
 
 - [Design philosophy](#1-design-philosophy)
 - [Quantization flow](#2-quantization-flow)
+- [Observer collection steps](#observer-collection-steps)
+- [Calibration runner](#calibration-runner)
+- [Observation sources](#observation-sources)
 - [Wrapper design](#3-wrapper-design)
 - [LLaMA attention and cache](#llama-attention-and-cache)
 - [Gemma4 grouped attention boundaries](#gemma4-grouped-attention-boundaries)
@@ -53,6 +56,268 @@ rank and channel extent must still agree within each cycle. Reset preserves buff
 device and dtype and leaves collection and fake-quantization flags unchanged.
 `enable_calibration()` resets observers and explicitly enables collection.
 
+### Observer collection steps
+
+`ObserverBase.collection_steps()` declares an ordered tuple of
+`CollectionStep(name, requires_grad=False, required_context=frozenset())` values.
+Names must be stable and unique within that observer. There may be one, two,
+three, or more steps; names describe local work, without assigning global passes
+or a scheduling policy. Requirements are declared metadata rather than inferred
+from observer types.
+
+Overriding `collection_steps()` opts into explicit collection, including for a
+single step. The caller uses `begin_step(step)`, `observe(observation)`, and
+`end_step(step)`, where a boundary accepts either the declared step or its name.
+Only one step may be active. The base enforces order and rejects unknown steps,
+skipped or repeated transitions, mismatched endings, and observations outside an
+active step. Direct observation after explicit manual completion also rejects;
+completing a plan does not itself authorize further direct delivery. A failed hook
+does not mark its step complete. Reset clears progress and runner settlement
+along with the existing observer state; it retains the existing collection and
+fake-quantization flag policy.
+
+`Observation(tensor, context)` holds references to the current tensor and a
+`Mapping[str, Any]`. Creating or delivering this payload does not copy or retain
+calibration tensors automatically. Missing required context reports the observer,
+step, and missing keys. Context-aware observers implement `_observe(observation)`;
+the default adapter calls the existing `_update_stats(tensor)` exactly once and
+may ignore extra, unrequired context. It rejects required context it cannot
+consume, rather than silently discarding it. Wrappers can supply available context
+through `_fq(x, observer, context=...)` during calibration.
+
+Private `_begin_step(step)` and `_end_step(step)` hooks may initialize or finalize
+intermediate statistics. Collection hooks must not install final qparams, freeze
+an observer, or switch a wrapper to `Mode.QUANT`. `requires_grad` is metadata for
+future execution support. The runner rejects gradient-dependent collectible
+steps during preflight and provides no backward orchestration or gradient capture.
+
+This toy observer demonstrates two ordered collection steps using the existing
+MinMax statistics algorithm in both:
+
+```python
+import torch
+
+from tico.quantization.wrapq.observers.base import CollectionStep, Observation
+from tico.quantization.wrapq.observers.minmax import MinMaxObserver
+
+
+class TwoStepRange(MinMaxObserver):
+    def collection_steps(self):
+        return (CollectionStep("initial_range"), CollectionStep("refine_range"))
+
+
+observer = TwoStepRange(name="activation")
+observer.begin_step("initial_range")
+observer.observe(Observation(torch.tensor([-1.0, 2.0]), {}))
+observer.end_step("initial_range")
+observer.begin_step("refine_range")
+observer.observe(Observation(torch.tensor([-2.0, 3.0]), {}))
+observer.end_step("refine_range")
+assert observer.frozen_state is None
+# Model conversion later derives and freezes the final candidate.
+```
+
+Existing observers inherit a default `statistics` step and retain manual
+single-pass calibration: `prepare`, any number of model calls, then `convert`.
+Neither `collect(x)` nor the default observation adapter needs explicit step
+boundaries; the first batch never closes collection. Existing preparation-time
+parameter collection also remains in place. Numerical collection, shape
+observation, and fake quantization keep their separate gates: imported locks can
+suppress numerical updates while still permitting required channel-shape checks.
+Stateless and valid bypass policies retain their existing readiness rules.
+
+Completing a collection plan leaves calibration computation unchanged. Wrappers
+skip further numerical delivery to completed observers while other sites collect;
+shape-only delivery continues to validate per-channel rank and extent without
+requiring the completed step's context. Compatible non-channel dimensions may
+still change. Empty inputs retain their existing no-statistics behavior. Authoritative
+per-channel observers, including frozen imports, validate current rank and channel
+extent without replacing frozen shape metadata or updating numerical statistics.
+`collection_complete` exposes completion without enabling fake quantization. Conversion
+checks required explicit plans without advancing them, then uses the existing
+pure `derive_candidate()`, validation, and transactional installation path.
+An unfinished or active required step blocks conversion with a diagnostic;
+optional capabilities and conditional subtrees retain their existing availability
+rules. Compatible installed or locked imported qparams retain precedence and
+still undergo policy and shape validation.
+
+Unfrozen explicit collection progress is not a calibration checkpoint or resumption
+contract. Calling `begin_step()` opts into this contract even for an inherited
+default `statistics` plan. Both active and completed-but-unfrozen explicit cycles
+require reset/recalibration after state-dict or whole-module checkpoint restoration;
+restored statistics alone cannot prove completion. Saving leaves the live cycle
+unchanged. Implicit legacy restoration, valid frozen checkpoints, and compatible
+locked imports retain their existing rules. In-memory copies used by
+`convert(..., inplace=False)` retain independent live collection progress. A
+`deepcopy()` made inside a runner callback also owns independent statistics and
+counters; deliveries to the copy cannot change the original runner report. Copies
+do not inherit active runner ownership or scoped diagnostics.
+
+### Calibration runner
+
+The public `calibrate(prepared, *, data_factory, forward_fn)` delegates scheduling
+to [`calibration.py`](./calibration.py). Observers own local step transitions and
+statistics; they do not iterate datasets, execute models, or schedule each other.
+The [public guide](../README.md#calibration-runner) specifies callback signatures,
+replay responsibilities, report fields, and the runnable synthetic example.
+
+The runner reuses the lifecycle ownership/capability inventory through plain
+containers, transparent wrappers and shared registrations. Lifecycle boundaries
+run once per observer, while all declared observation sites retain their delivery
+multiplicity. Required work, optional groups, conditional subtrees and borrowed
+frozen dependencies keep their existing ownership semantics. Unvisited required
+work fails; unvisited optional work remains unavailable. Its active step is
+abandoned without a successful end hook or an increment to completed-step count.
+It remains incomplete and unready, so conversion may exclude its optional
+capability. Optional status never suppresses an invalid declaration or a raised
+collection error.
+
+The runner records delivery policy explicitly through
+`ObserverBase.settle_collection(outcome)`, independently of its scheduling and
+report records:
+
+| Outcome | Observer transition |
+|---|---|
+| `complete` | Requires an actually completed plan and validated readiness; later deliveries are shape-only. |
+| `unavailable` | Abandons the current attempt without completing it; later deliveries are shape-only and readiness remains false until reset or a fresh cycle. |
+| `skipped` | Preserves validated no-data or disabled-valid state and suppresses numerical delivery, including for enabled bypass, Identity and MX policies. |
+
+Settlement applies to `collect()`, `observe()` and wrapper delivery during later
+passes and after the runner returns. These paths perform the applicable shape
+checks without changing statistics or observation counts. Authoritative frozen
+and locked imports retain their existing state and validation rules rather than
+being rewritten as settled ordinary work. Explicit manual completion retains its
+direct-observation error; only runner settlement enables this shape-only policy.
+
+Every call preflights plans, execution requirements and reproducible source
+coverage before resetting participating unlocked statistics and step progress.
+Preflight checks wrapper-specific runner support exactly once per distinct
+wrapper, including wrappers with shared registrations. Inventory checks do not
+repeat this support hook.
+It preserves collection/fake-quantization flags and authoritative frozen/locked
+imports. It does not call `enable_calibration()`, rerun all preparation hooks, or
+append to prior manual/runner statistics. Unfrozen, explicitly unlocked imports
+with collection enabled are freshly estimated; disabled collection is never
+reactivated implicitly. A failed attempt leaves required work incomplete; retry restarts the
+whole fresh cycle. Failure invalidation takes precedence over settlement,
+including for observers that completed before another site failed: shape-only
+delivery cannot bypass the failed-cycle checks. A normal observer reset clears
+settlement while preserving its collection and fake-quantization flags. If an
+incomplete or failed default-plan observer is changed to a no-data bypass policy
+before retry, the runner discards its obsolete statistics and collection
+lifecycle after preflight, without scheduling collection or changing its enable
+flags. This also recovers disabled optional unavailable state that never acquired
+a collection-plan snapshot. Already-ready skips, authoritative imports and explicitly
+overridden collection plans retain their existing rules. An explicit successful
+`enable_calibration()` reset can also restart the legacy manual workflow after
+failure. No transactional rollback of
+observer or callback side effects is promised, and checkpoint restoration still
+follows the rules above.
+
+Nested runs that overlap any owned observer reject before resetting state or
+changing failure markers. This includes distinct root containers sharing an
+owning wrapper. A callback may catch that rejection and continue the outer run;
+ownership is released on every exit so subsequent runs can proceed. This guard
+does not provide general concurrent model execution support.
+
+Each round advances compatible next runtime steps together without grouping by
+step name. A model with independent one-, two-, and three-step observers needs
+three runtime passes. Resolvable static work runs directly once per declared
+source per local step. Static-only collection calls neither `data_factory` nor
+`forward_fn`. All passes retain `Mode.CALIB` floating computation under no-grad;
+completed observers receive shape-only checks while other observers continue.
+No intermediate step freezes observers, installs qparams, or enables fake quant.
+Collection completion and usable statistics are validated separately; merely
+beginning and ending an unobserved required step cannot make it ready.
+
+The observer protocol exposes `collection_plan()`, `start_collection_cycle()` and
+`step_observations` so scheduling never rewrites private progress counters.
+`collection_required` identifies policies that need numerical data independently
+of the collection-enable flag. Stateless policies opt out explicitly; affine
+bypass policies retain no-data readiness. `validate_statistics_ready()` is a pure
+readiness check, separate from final grid derivation; extensions may strengthen
+it for their statistical invariants. Disabled collectible sites keep their flags
+and must already have validated usable statistics, or required work fails.
+Frozen/locked imported channel grids also validate delivered runtime/static
+shapes during the runner without replacing their frozen shape metadata.
+
+Factories must provide a fresh iterator per pass and callbacks must reset any
+sample-local state, including KV caches, so replay reproduces equivalent data
+and execution. The runner checks empty/exhausted replay and yielded-item counts;
+it does not compare tensor contents or retain data to replay it. Reports retain
+metadata only and count callback invocations, which can each contain multiple
+model calls. Failure raises rather than returning a successful report.
+
+Wrapper/observer composition, source declarations, ownership and capability
+declarations must remain stable throughout one `calibrate()` invocation. Before
+collection starts, the runner records both a full inventory/source signature and
+the ordered identities of distinct registered wrappers and observers. After each
+successful callback, it traverses the live module tree and compares those
+identities, detecting added, removed or replaced objects, including observers
+outside the initial ownership declarations. This traversal is cheaper than
+rebuilding the full inventory, but still visits the module tree. Since
+`root.modules()` deduplicates shared objects, the identity check does not detect
+every registration-path or alias change.
+
+Immediately after each runtime iterator finishes normally, even if it yielded no
+items, the runner compares the full inventory/source signature with the original
+baseline before completing any active step. This detects persistent changes to
+the ownership groups, required/optional relationships, conditional capabilities
+and semantic source declarations represented by that signature. Source or
+ownership declarations that change and revert within the same pass may escape
+detection; such mutation remains unsupported. Ordinary activation values,
+accumulated statistics and collection progress are expected to change and do not
+trigger either check. Inventory-change failures invalidate participating
+collection and block conversion; restoring valid declarations permits a fresh
+retry.
+
+The initial runner supports the WrapQ/PTQ prepared path, not `GPTQQuantizer`.
+PTQ's compatible GPTQ-imported grids remain supported. Gradient-dependent steps,
+new runtime context production and changing observer inventories are unsupported.
+The decomposed Conv3D wrapper uses lazy sites and rejects runner use; its legacy
+manual path remains available. Recipe/stage/adapter integration belongs to PR3;
+Dataset MSE, OCTAV, matmul-aware objectives and gradient execution are later work.
+
+### Observation sources
+
+`QuantModuleBase.observation_sources()` may declare local sources, defaulting to
+an empty tuple. The descriptors in `wrappers/quant_module_base.py` distinguish
+runtime delivery from replayable static tensors explicitly:
+
+| Descriptor | Contract |
+|---|---|
+| `RuntimeObservationSource(site, observer, available_context=frozenset())` | Identifies observations supplied during model execution and the context keys that path actually delivers. |
+| `StaticObservationSource(site, observer, resolve)` | Identifies a static target and a callable returning its current `Observation`, including available context. |
+
+A resolver obtains the live weight, bias, or constant when called; it must not
+capture a stale tensor snapshot or copy/register parameters again. Declaring a
+source performs no collection and starts or completes no step. Source kind is
+explicit and is never inferred from names such as `weight`, `bias`, or `act`.
+Every participating observer must have reproducible declared coverage before its
+statistics can be reset. Missing coverage rejects instead of erasing
+preparation-only statistics. Conflicting declarations also reject.
+
+Static resolvers return an `Observation` with the context actually available at
+that delivery path. A static target may require runtime activation context, so a
+static descriptor alone does not establish that a step can run independently.
+A runtime source declares its `available_context` keys and supplies those values
+through `_fq(..., context=...)`; merely listing a key does not create its value.
+Missing requirements reject with the site and step; an extra dataset pass cannot
+supply undeclared context. Independently resolvable sources are replayed once per
+applicable local step, preserving the multiplicity of multiple sources sharing
+an observer. Resolvers read current parameters, including replacements made after
+preparation, without caching observations.
+
+Built-in preparation hooks retain validation and dynamic-profile setup. Legacy
+implicit observers still eagerly observe static parameters during preparation;
+explicit static plans defer numerical collection until the runner begins their
+steps. A runner's fresh cycle resets unlocked preparation-time statistics and
+replays their declared sources, so eager preparation is not counted twice.
+Runtime-derived constants retain their actual construction semantics: LayerNorm
+epsilon, for example, uses the input's accumulator dtype/device and is a runtime
+source, not an arbitrary CPU/FP32 constant. Wrappers declaring no sources keep
+their manual workflow, but cannot run fresh collection without complete coverage.
+
 ### Freezing and checkpoints
 
 The common lifecycle coordinator enumerates active sites once through arbitrary
@@ -69,7 +334,12 @@ sites were not calibrated; requesting one fails before use. Required activations
 are never skipped merely because they were not observed.
 
 Observer state schema version 1 saves exact grids, policy, provenance, lock,
-bypass state and observed channel extent. Wrapper schema version 1 saves mode and
+bypass state and observed channel extent. Its optional boolean
+`explicit_collection` field records explicit participation without resuming step
+progress. Older version-1 metadata without this field retains legacy implicit
+semantics; observers declaring explicit plans still require fresh collection.
+Invalid field types reject even with `strict=False`.
+Wrapper schema version 1 saves mode and
 capability readiness. Frozen state dicts and whole-module checkpoints preserve
 exact grids; incompatible/corrupt state rejects even with `strict=False`.
 Range-only legacy state dicts load as not frozen and require recalibration.
@@ -276,19 +546,22 @@ enabled. Obsolete past statistics are never reused as storage or compute qparams
 Use the public API with `PTQConfig` to quantize supported modules:
 
 ```python
-from tico.quantization import prepare, convert
+from tico.quantization import prepare, calibrate, convert
 from tico.quantization.config import PTQConfig
 
-# Step 1: Prepare the model
-model = prepare(model, PTQConfig())
-
-# Step 2: Calibrate
-for batch in calibration_dataloader:
-    model(batch)
-
-# Step 3: Convert to quantized form
-quantized_model = convert(model)
+prepared = prepare(model.eval(), PTQConfig())
+report = calibrate(
+    prepared,
+    data_factory=make_calibration_data,
+    forward_fn=run_calibration_sample,
+)
+quantized_model = convert(prepared)
 ```
+
+Here `make_calibration_data()` provides one replayable pass and
+`run_calibration_sample(prepared, sample)` performs the model invocation. The
+[public guide](../README.md#calibration-runner) also retains the legacy manual
+loop. Collection alone leaves qparams unfrozen.
 
 The [public API guide](../README.md#overview) defines dispatch, `inplace` behavior,
 and conversion-handle ownership. Its

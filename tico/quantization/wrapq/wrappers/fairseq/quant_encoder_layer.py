@@ -150,5 +150,9 @@ class QuantFairseqEncoderLayer(QuantModuleBase):
             return x, fc_result
         return x
 
+    def observation_sources(self):
+        """Declare local observations delivered by this wrapper during forward."""
+        return self._runtime_observation_sources()
+
     def _all_observers(self):
         yield from (self.obs_activation_fn,)

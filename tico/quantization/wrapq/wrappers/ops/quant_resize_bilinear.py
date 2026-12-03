@@ -49,6 +49,10 @@ class QuantResizeBilinear2d(QuantModuleBase):
         output = self.module(input_q)
         return self._fq(output, self.obs_act_out)
 
+    def observation_sources(self):
+        """Declare local observations delivered by this wrapper during forward."""
+        return self._runtime_observation_sources()
+
     def _all_observers(self):
         """Return observers owned directly by this wrapper."""
         return self.obs_act_in, self.obs_act_out

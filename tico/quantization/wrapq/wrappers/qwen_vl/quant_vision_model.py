@@ -519,6 +519,10 @@ class QuantQwen3VLVisionModel(QuantModuleBase):
 
         return Qwen3VLVisionPrefillExportAdapter(self, grid_thw=grid_thw)
 
+    def observation_sources(self):
+        """Declare local observations delivered by this wrapper during forward."""
+        return self._runtime_observation_sources()
+
     def _all_observers(self) -> Iterable:
         """Yield all observers from this module."""
         # Local observers

@@ -68,9 +68,22 @@ class QuantPReLU(QuantModuleBase):
         self.obs_act_in = self._make_obs("act_in")
         self.obs_act_out = self._make_obs("act_out")
 
+    def observation_sources(self):
+        static = (
+            self._static_observation_source(
+                "weight", self.obs_weight, lambda: self.module.weight
+            ),
+        )
+        static_observers = {self.obs_weight}
+        return static + self._runtime_observation_sources(
+            observer
+            for observer in self._all_observers()
+            if observer not in static_observers
+        )
+
     def _prepare_calibration(self) -> None:
         """Collect every fixed slope after common observer reset."""
-        self.obs_weight.collect(self.module.weight.detach())
+        self._collect_static(self.obs_weight, self.module.weight.detach())
 
     def forward(self, input_: torch.Tensor) -> torch.Tensor:
         """Execute PReLU under the current WrapQ mode."""

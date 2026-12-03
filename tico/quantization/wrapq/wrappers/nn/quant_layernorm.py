@@ -147,15 +147,38 @@ class QuantLayerNorm(QuantModuleBase):
             error_msgs,
         )
 
+    def observation_sources(self):
+        static = []
+        if self.module.elementwise_affine:
+            if self.obs_weight is not None and self.module.weight is not None:
+                static.append(
+                    self._static_observation_source(
+                        "weight", self.obs_weight, lambda: self.module.weight
+                    )
+                )
+            if self.obs_bias is not None and self.module.bias is not None:
+                static.append(
+                    self._static_observation_source(
+                        "bias", self.obs_bias, lambda: self.module.bias
+                    )
+                )
+        static_observers = {source.observer for source in static}
+        # Epsilon is constructed with the runtime accumulator's dtype/device.
+        return tuple(static) + self._runtime_observation_sources(
+            observer
+            for observer in self._all_observers()
+            if observer not in static_observers
+        )
+
     def _prepare_calibration(self) -> None:
         """
         Collect fixed affine parameters after the common calibration reset.
         """
         if self.module.elementwise_affine:
             if self.obs_weight is not None and self.module.weight is not None:
-                self.obs_weight.collect(self.module.weight)
+                self._collect_static(self.obs_weight, self.module.weight)
             if self.obs_bias is not None and self.module.bias is not None:
-                self.obs_bias.collect(self.module.bias)
+                self._collect_static(self.obs_bias, self.module.bias)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         # Decomposed arithmetic would accept broadcasting that native LayerNorm

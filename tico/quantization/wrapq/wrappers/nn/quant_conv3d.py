@@ -90,9 +90,22 @@ class QuantConv3d(QuantModuleBase):
         # Store the original module
         self.module = fp
 
+    def observation_sources(self):
+        static = (
+            self._static_observation_source(
+                "weight", self.obs_weight, lambda: self.module.weight
+            ),
+        )
+        static_observers = {self.obs_weight}
+        return static + self._runtime_observation_sources(
+            observer
+            for observer in self._all_observers()
+            if observer not in static_observers
+        )
+
     def _prepare_calibration(self) -> None:
         """Collect the fixed weight after common observer reset."""
-        self.obs_weight.collect(self.module.weight)
+        self._collect_static(self.obs_weight, self.module.weight)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """

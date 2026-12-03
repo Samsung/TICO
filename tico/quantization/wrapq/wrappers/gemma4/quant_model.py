@@ -366,8 +366,8 @@ class QuantGemma4Model(QuantModuleBase):
         # also exercises PLE inside each decoder layer's
         # ``_apply_per_layer_input()``, but the export path receives PLE as
         # an external input that must be fake-quantized at this level.
-        if per_layer_inputs is not None:
-            self.obs_per_layer_inputs.collect(per_layer_inputs)
+        if per_layer_inputs is not None and self._mode is Mode.CALIB:
+            self._fq(per_layer_inputs, self.obs_per_layer_inputs)
 
         # --- Multimodal fusion (image only for v0) -----------------------
         if pixel_values is not None:
@@ -598,6 +598,9 @@ class QuantGemma4Model(QuantModuleBase):
         )
 
         return Gemma4ModelPrefillExportAdapter(wrapped_model=self)
+
+    def observation_sources(self):
+        return self._runtime_observation_sources()
 
     def _all_observers(self) -> Iterable:
         """Return observers owned directly by this wrapper."""

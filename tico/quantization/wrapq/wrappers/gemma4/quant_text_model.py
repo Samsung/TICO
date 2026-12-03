@@ -34,7 +34,10 @@ from tico.quantization.wrapq.wrappers.gemma4.utils import (
     validate_gemma4_ple_projection_state,
 )
 from tico.quantization.wrapq.wrappers.ptq_wrapper import PTQWrapper
-from tico.quantization.wrapq.wrappers.quant_module_base import QuantModuleBase
+from tico.quantization.wrapq.wrappers.quant_module_base import (
+    QuantModuleBase,
+    StaticObservationSource,
+)
 from tico.quantization.wrapq.wrappers.registry import try_register
 
 if TYPE_CHECKING:
@@ -240,15 +243,42 @@ class QuantGemma4TextModel(QuantModuleBase):
             elif attention.store_full_length_kv:
                 sources[layer_type] = attention
 
+    def observation_sources(self):
+        static: tuple[StaticObservationSource, ...] = ()
+        if self.hidden_size_per_layer_input:
+            assert self.obs_per_layer_model_projection_scale is not None
+            assert self.obs_per_layer_input_scale is not None
+            static = (
+                self._static_observation_source(
+                    "per_layer_model_projection_scale",
+                    self.obs_per_layer_model_projection_scale,
+                    lambda: self.per_layer_model_projection_scale_tensor,
+                ),
+                self._static_observation_source(
+                    "per_layer_input_scale",
+                    self.obs_per_layer_input_scale,
+                    lambda: self.per_layer_input_scale_tensor,
+                ),
+            )
+        static_observers = {source.observer for source in static}
+        return static + self._runtime_observation_sources(
+            observer
+            for observer in self._all_observers()
+            if observer not in static_observers
+        )
+
     def _prepare_calibration(self) -> None:
         """Capture constant PLE scales after the common observer reset."""
         if self.hidden_size_per_layer_input:
             assert self.obs_per_layer_model_projection_scale is not None
             assert self.obs_per_layer_input_scale is not None
-            self.obs_per_layer_model_projection_scale.collect(
-                self.per_layer_model_projection_scale_tensor
+            self._collect_static(
+                self.obs_per_layer_model_projection_scale,
+                self.per_layer_model_projection_scale_tensor,
             )
-            self.obs_per_layer_input_scale.collect(self.per_layer_input_scale_tensor)
+            self._collect_static(
+                self.obs_per_layer_input_scale, self.per_layer_input_scale_tensor
+            )
 
     def _resolve_static_max_seq(self) -> int:
         """Resolve the capacity of static mask, position, and RoPE templates."""

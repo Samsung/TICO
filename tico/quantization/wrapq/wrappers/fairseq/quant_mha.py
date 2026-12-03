@@ -382,6 +382,10 @@ class QuantFairseqMultiheadAttention(QuantModuleBase):
             "key_padding_mask": key_padding_mask,
         }
 
+    def observation_sources(self):
+        """Declare local observations delivered by this wrapper during forward."""
+        return self._runtime_observation_sources()
+
     def _all_observers(self):
         yield from (
             self.obs_query_in,

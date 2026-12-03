@@ -4,7 +4,7 @@
 
 ## Overview
 
-The _quantization_ module provides the public `prepare` / `convert` API for neural
+The _quantization_ module provides the public `prepare` / `calibrate` / `convert` API for neural
 networks, including LLMs and VLMs. This guide owns the shared API, Python PTQ
 configuration, and quantizer registration contract. Algorithm-specific options
 and numerical behavior are documented in the
@@ -17,6 +17,11 @@ contracts are documented in [WrapQ](./wrapq/README.md).
       configuration. This involves setting up necessary observers or hooks, and may
       optionally use example inputs (provided as separate positional and keyword
       arguments), which is particularly useful for activation quantization.
+  - `calibrate(prepared, *, data_factory, forward_fn) -> CalibrationReport`
+    - Runs fresh ordered collection on a WrapQ/PTQ prepared model, retaining its
+      `tico_quantizer` handle. The caller supplies replayable data and model
+      invocation; see [Calibration runner](#calibration-runner). Collection does
+      not freeze qparams or return a replacement model.
   - `convert(model, inplace=True)`
     - Converts the model that has been prepared and calibrated into its quantized form.
       It retrieves the quantizer attached by `prepare()` and uses the existing
@@ -52,18 +57,33 @@ external calibration dataset:
 import torch
 from torch import nn
 
-from tico.quantization import prepare, convert
+from tico.quantization import prepare, calibrate, convert
 from tico.quantization.config import PTQConfig
 
 torch.manual_seed(0)
 model = nn.Linear(8, 4, bias=False).eval()
 prepared_model = prepare(model, PTQConfig(), inplace=False).eval()
 
-with torch.no_grad():
-    # Replace these synthetic batches with representative inputs for a real model.
+def make_calibration_data():
+    # Reset the generator so every pass sees the same inputs in the same order.
+    generator = torch.Generator().manual_seed(1)
     for _ in range(4):
-        prepared_model(torch.randn(2, 8))
-    quantized_model = convert(prepared_model)
+        yield torch.randn(2, 8, generator=generator)
+
+
+def run_calibration_sample(prepared, sample):
+    prepared(sample)
+
+
+report = calibrate(
+    prepared_model,
+    data_factory=make_calibration_data,
+    forward_fn=run_calibration_sample,
+)
+assert report.runtime_passes == 1
+assert hasattr(prepared_model, "tico_quantizer")
+quantized_model = convert(prepared_model)
+with torch.no_grad():
     example_input = torch.randn(2, 8)
     output = quantized_model(example_input)
 
@@ -72,12 +92,105 @@ assert torch.isfinite(output).all()
 assert not hasattr(quantized_model, "tico_quantizer")
 ```
 
-PTQ `prepare()` enables calibration; forward calls collect activation statistics.
-`convert()` freezes the required observers and switches the wrappers to fake
+PTQ `prepare()` enables calibration. `calibrate()` collects statistics while
+preserving floating calibration computation. `convert()` freezes the required observers and switches the wrappers to fake
 quantization. Calibration must cover the execution paths used after conversion;
 see [WrapQ freezing and checkpoints](./wrapq/README.md#freezing-and-checkpoints)
 for readiness and failure behavior. For weight reconstruction with GPTQ, use the
 [GPTQ guide](./algorithm/gptq/README.md).
+
+### Calibration runner
+
+`calibrate(prepared, *, data_factory, forward_fn)` supports models prepared with
+`PTQConfig`. It rejects unprepared and converted models and other quantizer
+backends, including `GPTQQuantizer`. PTQ with imported GPTQ weight qparams remains
+supported. The model stays in calibration mode, its training/evaluation flags are
+preserved, and callbacks run under `torch.no_grad()`.
+
+`data_factory()` returns an iterable for one complete runtime collection pass.
+`forward_fn(prepared, sample)` invokes the prepared model for one yielded item;
+its return value is ignored. A sample is opaque: the callback handles positional
+or keyword arguments, preprocessing, device placement, and any model-specific
+prefill/decode work. One callback may invoke the model several times. The runner
+retains no batches or outputs and does not materialize the iterable.
+
+Each invocation starts a **fresh numerical collection cycle** for participating,
+unfrozen, unlocked observers. Previous manual or runner statistics are replaced.
+A retry after failure starts the same complete fresh cycle. Compatible frozen or
+locked imported state keeps its exact grids, dtypes, provenance, lock and
+fake-quantization policy. Unfrozen imports explicitly loaded with `lock=False`
+participate in fresh estimation when collection is enabled. The runner does not
+reactivate explicitly disabled collection. Disabled collection and bypass
+policies are preserved; a cached qparam alone does not prove readiness. See the
+[WrapQ source contract](./wrapq/README.md#observation-sources) for coverage checks
+performed before resetting statistics.
+
+Independent observers advance their next local steps together: independent one-,
+two-, and three-step runtime plans need three data passes, even when every local
+step has a different name. Resolvable static tensors collect directly and do not
+consume a data pass. A static-only run calls neither callback nor factory.
+Completing collection leaves final qparam derivation and atomic installation to
+`convert()`. Runner-completed, skipped and unavailable observers subsequently
+receive shape-only delivery through both direct observer calls and model calls,
+including after `calibrate()` returns. Their numerical statistics and counts stay
+unchanged. Unavailable optional work stays incomplete and unready; conversion
+may exclude its capability. A fresh cycle or explicit reset clears settlement.
+See the [observer settlement contract](./wrapq/README.md#calibration-runner) for
+manual completion, authoritative imports and no-data policy recovery.
+
+For every replay, the factory and callback must reproduce equivalent inputs,
+order, preprocessing, and sample-local execution state. In particular, create or
+reset callback-owned KV caches for each sample. The runner neither copies the
+model nor resets model-family caches. A list is reusable because `iter(list)`
+creates a fresh iterator; returning the same exhausted generator is invalid.
+Required collection rejects empty input and inconsistent yielded-item counts
+across passes. Counts cannot establish tensor-level equivalence of arbitrary
+callbacks or data.
+
+The returned `CalibrationReport` contains metadata only:
+
+| Field | Meaning |
+|---|---|
+| `runtime_passes` | Number of complete runtime data passes. Static work is separate. |
+| `passes` | Tuple of records with `index`, `items` and `calls`: pass index, yielded-item count and callback invocation count. A callback may perform several internal model forwards. |
+| `sites` | Tuple of records with `observer` (qualified registration name), `sites` (qualified source names), `sources` (`static`/`runtime` kinds), `steps`, `status`, and `reason`. |
+| `sites[i].steps` | Tuple of local records with `name`, `status`, `pass_index`, and successful numerical `observations`. Static work has no runtime pass index. |
+
+A report is not a checkpoint or proof that qparams have frozen. Failures raise
+with site, step and pass context where applicable. Temporary runner state is
+cleaned up; required partial collection blocks conversion. This does not promise
+rollback of arbitrary observer statistics or callback side effects. Failure
+invalidation also applies to observers that completed earlier in the same run;
+settlement cannot bypass recovery requirements.
+
+Nested calibration rejects overlapping observers before changing their state,
+even when different root containers share an owning wrapper. A caught rejection
+leaves the outer run usable; ownership is released on success or failure. An
+in-memory `deepcopy()` during a callback retains independent live statistics and
+progress without active runner ownership or scoped diagnostics. Checkpoint
+restoration retains its existing reset/recalibration requirements.
+
+The runner requires a fixed, declared observer/source inventory. Lazy sites such
+as decomposed Conv3D are unsupported and retain their manual workflow. Steps
+requiring gradients or context absent from their actual source delivery path
+reject before collection. Runtime context producers, recipe/stage/adapter
+migration, and new calibration algorithms remain separate work.
+
+The legacy workflow remains valid for the default single-step observers:
+
+```python
+prepared = prepare(model.eval(), PTQConfig())
+with torch.no_grad():
+    for sample in make_calibration_data():
+        prepared(sample)
+quantized = convert(prepared)
+```
+
+For a runnable local example, use:
+
+```bash
+python -m tico.quantization.wrapq.examples.calibrate_synthetic
+```
 
 ### Quantization conversion and Circle export
 

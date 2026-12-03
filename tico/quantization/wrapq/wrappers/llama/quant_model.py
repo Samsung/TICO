@@ -654,6 +654,10 @@ class QuantLlamaModel(QuantModuleBase):
         )
         return output if return_dict else output.to_tuple()
 
+    def observation_sources(self):
+        """Declare local observations delivered by this wrapper during forward."""
+        return self._runtime_observation_sources()
+
     def _all_observers(self):
         yield from (self.obs_causal_mask, self.obs_cos, self.obs_sin)
 

@@ -82,6 +82,10 @@ class QuantGemma4VisionPooler(QuantModuleBase):
         self.obs_root_hidden_size = self._make_obs("root_hidden_size")
         self.obs_pool_matmul_out = self._make_obs("pool_matmul_out")
 
+    def observation_sources(self):
+        """Declare local observations delivered by this wrapper during forward."""
+        return self._runtime_observation_sources()
+
     def _all_observers(self) -> Iterable[ObserverBase]:
         return (
             self.obs_act_in,

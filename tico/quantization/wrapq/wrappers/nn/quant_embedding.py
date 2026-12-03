@@ -45,9 +45,22 @@ class QuantEmbedding(QuantModuleBase):
         self.act_out_obs = self._make_obs("act_out")
         self.module = fp
 
+    def observation_sources(self):
+        static = (
+            self._static_observation_source(
+                "weight", self.weight_obs, lambda: self.module.weight
+            ),
+        )
+        static_observers = {self.weight_obs}
+        return static + self._runtime_observation_sources(
+            observer
+            for observer in self._all_observers()
+            if observer not in static_observers
+        )
+
     def _prepare_calibration(self) -> None:
         # immediately capture the fixed weight range
-        self.weight_obs.collect(self.module.weight)
+        self._collect_static(self.weight_obs, self.module.weight)
 
     def forward(self, x: torch.Tensor):
 

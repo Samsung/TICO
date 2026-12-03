@@ -62,6 +62,10 @@ class PTQWrapper(QuantModuleBase):
             )
         return getattr(self.wrapped, "as_export_module")(mode=mode, **kwargs)
 
+    def observation_sources(self):
+        """Declare local observations delivered by this wrapper during forward."""
+        return self._runtime_observation_sources()
+
     def _all_observers(self):
         """
         PTQWrapper itself owns NO observers (transparent node).

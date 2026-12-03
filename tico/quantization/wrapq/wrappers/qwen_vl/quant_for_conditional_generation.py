@@ -199,6 +199,10 @@ class QuantQwen3VLForConditionalGeneration(QuantModuleBase, GenerationMixin):
 
         return output
 
+    def observation_sources(self):
+        """Declare local observations delivered by this wrapper during forward."""
+        return self._runtime_observation_sources()
+
     def _all_observers(self) -> Iterable:
         """This wrapper owns no observers directly."""
         return ()

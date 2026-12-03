@@ -56,5 +56,9 @@ class QuantSiLU(QuantModuleBase):
 
         return y
 
+    def observation_sources(self):
+        """Declare local observations delivered by this wrapper during forward."""
+        return self._runtime_observation_sources()
+
     def _all_observers(self):
         return (self.obs_act_in, self.obs_sig, self.obs_mul)

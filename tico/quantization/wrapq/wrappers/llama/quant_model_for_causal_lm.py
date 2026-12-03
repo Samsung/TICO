@@ -344,6 +344,10 @@ class QuantLlamaForCausalLM(QuantModuleBase, GenerationMixin):
             attentions=outputs.attentions,
         )
 
+    def observation_sources(self):
+        """Declare local observations delivered by this wrapper during forward."""
+        return self._runtime_observation_sources()
+
     def _all_observers(self):
         # This wrapper owns no observers directly.
         return ()

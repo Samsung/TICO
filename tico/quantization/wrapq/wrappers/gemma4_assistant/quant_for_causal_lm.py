@@ -65,8 +65,21 @@ class QuantGemma4AssistantLMHeadWeight(QuantModuleBase):
             "weight", qscheme=QScheme.PER_CHANNEL_ASYMM, channel_axis=0
         )
 
+    def observation_sources(self):
+        static = (
+            self._static_observation_source(
+                "weight", self.obs_weight, lambda: self.module.weight
+            ),
+        )
+        static_observers = {self.obs_weight}
+        return static + self._runtime_observation_sources(
+            observer
+            for observer in self._all_observers()
+            if observer not in static_observers
+        )
+
     def _prepare_calibration(self) -> None:
-        self.obs_weight.collect(self.module.weight)
+        self._collect_static(self.obs_weight, self.module.weight)
 
     def _all_observers(self) -> Iterable:
         return (self.obs_weight,)
@@ -357,6 +370,10 @@ class QuantGemma4AssistantForCausalLM(QuantModuleBase, GenerationMixin):
 
     def get_input_embeddings(self):
         return self.module.get_input_embeddings()
+
+    def observation_sources(self):
+        """Declare local observations delivered by this wrapper during forward."""
+        return self._runtime_observation_sources()
 
     def _all_observers(self) -> Iterable:
         """Return observers owned directly by this wrapper."""

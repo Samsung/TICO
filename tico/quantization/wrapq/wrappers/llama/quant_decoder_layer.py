@@ -410,6 +410,10 @@ class QuantLlamaDecoderLayer(QuantModuleBase):
             return hidden_states
         raise RuntimeError("Invalid return_type configuration.")
 
+    def observation_sources(self):
+        """Declare local observations delivered by this wrapper during forward."""
+        return self._runtime_observation_sources()
+
     def _all_observers(self):
         yield from (
             self.obs_attn_mask,

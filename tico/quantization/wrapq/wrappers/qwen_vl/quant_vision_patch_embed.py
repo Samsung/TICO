@@ -165,6 +165,10 @@ class QuantQwen3VLVisionPatchEmbed(QuantModuleBase):
         hidden_states = self.proj(hidden_states)
         return hidden_states.reshape(-1, self.embed_dim)
 
+    def observation_sources(self):
+        """Declare local observations delivered by this wrapper during forward."""
+        return self._runtime_observation_sources()
+
     def _all_observers(self) -> Iterable:
         """This wrapper owns no observers directly."""
         return ()

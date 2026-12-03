@@ -46,58 +46,148 @@ class _ExplicitPLEStage(torch.nn.Module):
 
 @unittest.skipUnless(_has_gemma4(), "transformers Gemma4 modules are required")
 class TestStaticGemma4SplitPLE(unittest.TestCase):
-    def assert_caches_close(self, runtime, expected):
+    def assert_caches_close(self, runtime, expected, *, split=False, quantized=False):
+        # A bounded PLE projection changes GEMM width even for the S-token
+        # producer prefix. Only float split execution needs the same FP32
+        # roundoff bound already used for its hidden states and logits.
+        tolerance = 1e-5 if split and not quantized else 0.0
+        self.assertEqual(len(runtime.layer_caches), len(expected))
         for cache, (key, value) in zip(runtime.layer_caches, expected):
-            # The producer prefix always has the original S-token execution.
-            torch.testing.assert_close(cache.past_k, key, atol=0, rtol=0)
-            torch.testing.assert_close(cache.past_v, value, atol=0, rtol=0)
+            torch.testing.assert_close(
+                cache.past_k, key, atol=tolerance, rtol=tolerance
+            )
+            torch.testing.assert_close(
+                cache.past_v, value, atol=tolerance, rtol=tolerance
+            )
+
+    def _capture_prefill_producers(self, runtime, captured):
+        handles = []
+        for index, layer in enumerate(runtime.prefill_layers):
+
+            def capture(module, args, result, index=index):
+                if isinstance(result, tuple) and len(result) == 3:
+                    captured[index] = (result[1].clone(), result[2].clone())
+
+            handles.append(layer.register_forward_hook(capture))
+        return handles
+
+    def assert_prefill_cache_copies(self, runtime, produced):
+        """Check storage against each path's actual producer, without roundoff."""
+        self.assertEqual(len(runtime.layer_caches), len(runtime.prefill_layers))
+        consumers = set(runtime.shared_kv_producers)
+        self.assertEqual(
+            set(produced), set(range(len(runtime.layer_caches))) - consumers
+        )
+        for index, cache in enumerate(runtime.layer_caches):
+            if index in consumers:
+                self.assertEqual(cache.past_k.shape[2], 0)
+                self.assertEqual(cache.past_v.shape[2], 0)
+                self.assertEqual(cache.retained_len, 0)
+                continue
+            capacity = cache.past_k.shape[2]
+            retained = min(runtime.past_len, capacity)
+            self.assertEqual(cache.retained_len, retained)
+            for storage, source in zip((cache.past_k, cache.past_v), produced[index]):
+                # Persistent slots contain the latest valid producer tokens,
+                # followed by real-zero padding, never computed padded tokens.
+                valid = source[:, :, runtime.past_len - retained : runtime.past_len]
+                padding = torch.zeros_like(storage[:, :, retained:])
+                expected = torch.cat((valid, padding), dim=2)
+                torch.testing.assert_close(storage, expected, atol=0, rtol=0)
 
     def _compare_three_paths(self, *, length, quantized=False, visual_tokens=0):
         runtime = fixture.make_runtime(quantized=quantized, visual_tokens=visual_tokens)
         batch = fixture.make_batch(length, visual_tokens=visual_tokens)
         before = _state_contract(runtime.text_model) if quantized else None
         last_hidden = []
-        handle = runtime.lm_head.register_forward_pre_hook(
-            lambda module, args: last_hidden.append(args[0].clone())
+        produced: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+        handles = self._capture_prefill_producers(runtime, produced)
+        handles.append(
+            runtime.lm_head.register_forward_pre_hook(
+                lambda module, args: last_hidden.append(args[0].clone())
+            )
         )
-        with torch.no_grad():
-            full_logits = runtime.prefill(batch, last_token_only=False)
-            full_hidden = last_hidden[-1]
-            expected_cache = fixture.cache_snapshot(runtime)
-            self.assertEqual(runtime.past_len, length)
-            continuation = []
-            for token in (17, 8, 29)[: min(3, 9 - length)]:
-                result = runtime.decode_one(torch.tensor([[token]]))
-                continuation.append(
-                    (
-                        token,
-                        result.clone(),
-                        fixture.cache_snapshot(runtime),
-                        runtime.past_len,
-                    )
-                )
-            for split in (False, True):
-                logits = runtime.prefill(
-                    batch, last_token_only=True, ple_prefill_split=split
-                )
-                # The float S-token versus one-token GEMM reduction can differ
-                # by roundoff. This is the existing finalize regression bound.
-                torch.testing.assert_close(logits, full_logits, atol=1e-5, rtol=1e-5)
-                torch.testing.assert_close(
-                    last_hidden[-1], full_hidden, atol=1e-5, rtol=1e-5
-                )
-                self.assert_caches_close(runtime, expected_cache)
+        try:
+            with torch.no_grad():
+                full_logits = runtime.prefill(batch, last_token_only=False)
+                full_hidden = last_hidden[-1]
+                self.assert_prefill_cache_copies(runtime, produced)
+                expected_cache = fixture.cache_snapshot(runtime)
                 self.assertEqual(runtime.past_len, length)
-                for token, expected_logits, cache, past_len in continuation:
-                    actual = runtime.decode_one(torch.tensor([[token]]))
-                    torch.testing.assert_close(
-                        actual, expected_logits, atol=1e-5, rtol=1e-5
+                continuation = []
+                for token in (17, 8, 29)[: min(3, 9 - length)]:
+                    result = runtime.decode_one(torch.tensor([[token]]))
+                    continuation.append(
+                        (
+                            token,
+                            result.clone(),
+                            fixture.cache_snapshot(runtime),
+                            runtime.past_len,
+                        )
                     )
-                    self.assert_caches_close(runtime, cache)
-                    self.assertEqual(runtime.past_len, past_len)
-        handle.remove()
+                for split in (False, True):
+                    produced.clear()
+                    logits = runtime.prefill(
+                        batch, last_token_only=True, ple_prefill_split=split
+                    )
+                    # The float S-token versus one-token GEMM reduction can differ
+                    # by roundoff. This is the existing finalize regression bound.
+                    torch.testing.assert_close(
+                        logits, full_logits, atol=1e-5, rtol=1e-5
+                    )
+                    torch.testing.assert_close(
+                        last_hidden[-1], full_hidden, atol=1e-5, rtol=1e-5
+                    )
+                    self.assert_prefill_cache_copies(runtime, produced)
+                    self.assert_caches_close(
+                        runtime, expected_cache, split=split, quantized=quantized
+                    )
+                    self.assertEqual(runtime.past_len, length)
+                    for token, expected_logits, cache, past_len in continuation:
+                        actual = runtime.decode_one(torch.tensor([[token]]))
+                        torch.testing.assert_close(
+                            actual, expected_logits, atol=1e-5, rtol=1e-5
+                        )
+                        self.assert_caches_close(
+                            runtime, cache, split=split, quantized=quantized
+                        )
+                        self.assertEqual(runtime.past_len, past_len)
+        finally:
+            for handle in handles:
+                handle.remove()
         if quantized:
             self.assertEqual(_state_contract(runtime.text_model), before)
+
+    def test_cache_copy_checks_reject_single_ulp_corruption(self):
+        runtime = fixture.make_runtime()
+        produced: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+        handles = self._capture_prefill_producers(runtime, produced)
+        try:
+            with torch.no_grad():
+                runtime.prefill(
+                    fixture.make_batch(4), last_token_only=True, ple_prefill_split=True
+                )
+                self.assert_prefill_cache_copies(runtime, produced)
+                expected = fixture.cache_snapshot(runtime)
+                cache = runtime.layer_caches[0].past_k
+                old = cache[0, 0, 0, 0].clone()
+                cache[0, 0, 0, 0] = torch.nextafter(
+                    old, torch.full_like(old, torch.inf)
+                )
+                self.assertFalse(torch.equal(cache[0, 0, 0, 0], old))
+                # Numerical equivalence must not serve as the storage-copy oracle.
+                self.assert_caches_close(runtime, expected, split=True, quantized=False)
+                with self.assertRaises(AssertionError):
+                    self.assert_prefill_cache_copies(runtime, produced)
+                for split, quantized in ((False, False), (False, True), (True, True)):
+                    with self.subTest(split=split, quantized=quantized):
+                        with self.assertRaises(AssertionError):
+                            self.assert_caches_close(
+                                runtime, expected, split=split, quantized=quantized
+                            )
+        finally:
+            for handle in handles:
+                handle.remove()
 
     def test_fp_and_frozen_quantized_three_paths_with_continuation(self):
         for quantized in (False, True):

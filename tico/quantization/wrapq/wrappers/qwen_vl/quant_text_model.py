@@ -693,6 +693,10 @@ class QuantQwen3VLTextModel(QuantModuleBase):
         hidden_states[visual_pos_masks, :] = local_this
         return hidden_states
 
+    def observation_sources(self):
+        """Declare local observations delivered by this wrapper during forward."""
+        return self._runtime_observation_sources()
+
     def _all_observers(self) -> Iterable:
         """Yield all observers from this module."""
         yield from (

@@ -38,6 +38,10 @@ class MXObserver(ObserverBase):
         self.shared_exp_method = shared_exp_method
         self.round = round
 
+    @property
+    def collection_required(self) -> bool:
+        return False
+
     def reset(self) -> None:
         self._reset_frozen_state()
 
@@ -58,6 +62,7 @@ class MXObserver(ObserverBase):
         return "mx"
 
     def derive_candidate(self) -> FrozenObserverState:
+        self.validate_collection_ready()
         self._check_frozen_policy()
         state = FrozenObserverState(
             "mx",
@@ -68,6 +73,19 @@ class MXObserver(ObserverBase):
         )
         self.validate_candidate(state)
         return state
+
+    def validate_statistics_ready(self, *, require_extent: bool = True) -> None:
+        """Validate the stateless policy without deriving or installing qparams."""
+        self._check_frozen_policy()
+        self.validate_candidate(
+            FrozenObserverState(
+                "mx",
+                self._policy(),
+                "stateless",
+                fake_quant_enabled=self.fake_quant_enabled,
+                observed_shape=self._observed_shape,
+            )
+        )
 
     def validate_candidate(self, state: FrozenObserverState) -> None:
         super().validate_candidate(state)

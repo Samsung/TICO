@@ -525,6 +525,10 @@ class QuantGemma4VisionAttention(QuantModuleBase):
             attention_mask=attn_mask,
         )
 
+    def observation_sources(self):
+        """Declare local observations delivered by this wrapper during forward."""
+        return self._runtime_observation_sources()
+
     def _all_observers(self) -> Iterable:
         """Return observers owned directly by this wrapper."""
         return (
