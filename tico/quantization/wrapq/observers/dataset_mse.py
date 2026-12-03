@@ -115,11 +115,25 @@ class DatasetMSEObserver(AffineObserverBase):
                 dtype = torch.float64 if name == "candidate_sse" else buffer.dtype
                 setattr(self, name, buffer.new_empty((0,), dtype=dtype))
 
+    def _align_collection_device(self, device: torch.device) -> None:
+        """Keep small numerical state with observations, preserving storage dtypes.
+
+        prepare() can attach CPU observers to an already placed model. Move
+        state once at delivery, rather than moving grids and SSE reductions in
+        every candidate/row chunk. Check buffers themselves so reset() and normal
+        module moves need no separate device bookkeeping.
+        """
+        for name in ("min_val", "max_val", *self._SEARCH_BUFFERS):
+            buffer = getattr(self, name)
+            if buffer.device != device:
+                setattr(self, name, buffer.to(device=device))
+
     @torch.no_grad()
     def _update_stats(self, x: torch.Tensor) -> None:
         if not bool(torch.isfinite(x).all()):
             raise RuntimeError(f"Observer {self.name!r}: nonfinite calibration input.")
         assert self.active_collection_step is not None
+        self._align_collection_device(x.device)
         if self.active_collection_step.name == "range":
             if self.channel_axis is None:
                 minimum, maximum = x.amin(), x.amax()
@@ -231,8 +245,8 @@ class DatasetMSEObserver(AffineObserverBase):
         for c in range(0, channels, channel_block):
             end = min(c + channel_block, channels)
             for k in range(candidates):
-                scale = self.candidate_scale[c:end, k].to(x.device)
-                zp = self.candidate_zp[c:end, k].to(x.device)
+                scale = self.candidate_scale[c:end, k]
+                zp = self.candidate_zp[c:end, k]
                 for r in range(0, values.shape[0], row_block):
                     rows = values[r : r + row_block, c:end]
                     # Use exactly the execution kernels, including inverse-scale
@@ -246,9 +260,7 @@ class DatasetMSEObserver(AffineObserverBase):
                             rows, scale, zp, 1, self.dtype.qmin, self.dtype.qmax
                         )
                     residual = rows.to(torch.float64) - quantized.to(torch.float64)
-                    self.candidate_sse[c:end, k] += (
-                        residual.square().sum(dim=0).to(self.candidate_sse.device)
-                    )
+                    self.candidate_sse[c:end, k] += residual.square().sum(dim=0)
             self.element_count[c:end] += values.shape[0]
 
     def _statistics_bounds(self) -> tuple[torch.Tensor, torch.Tensor]:

@@ -17,7 +17,7 @@
 import copy
 import io
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import torch
 
@@ -28,6 +28,8 @@ from tico.quantization.wrapq.mode import Mode
 from tico.quantization.wrapq.observers.dataset_mse import DatasetMSEObserver
 from tico.quantization.wrapq.qscheme import QScheme
 from torch import nn
+
+from test.quantization.wrapq.observers.test_dataset_mse import _reference
 
 _CANDIDATE_FIELDS = (
     "candidate_min",
@@ -287,6 +289,194 @@ class TestDatasetMSECalibration(unittest.TestCase):
             restored.require_frozen().policy, frozen.require_frozen().policy
         )
         self.assertFalse(restored.enabled)
+
+
+@unittest.skipUnless(
+    torch.cuda.is_available(), "CUDA device required for collection device alignment"
+)
+class TestDatasetMSECUDACalibration(unittest.TestCase):
+    def _assert_collection_device(self, observer, device):
+        for name in ("min_val", "max_val") + observer._SEARCH_BUFFERS:
+            self.assertEqual(getattr(observer, name).device, device, name)
+        self.assertEqual(observer.candidate_sse.dtype, torch.float64)
+        self.assertEqual(observer.element_count.dtype, torch.int64)
+
+    def _check_public_device_calibration(self, device):
+        torch.manual_seed(45)
+        floating = nn.Sequential(nn.Linear(3, 2, bias=False)).eval().to(device)
+        config = PTQConfig(
+            activation=affine(
+                UINT8, observer=DatasetMSEObserver, num_grid=4, search_chunk_size=2
+            ),
+            weight=affine(
+                UINT4, observer=DatasetMSEObserver, num_grid=4, search_chunk_size=2
+            ),
+        )
+        # The model is already on the requested GPU. No prepared.to() call should
+        # be necessary for newly constructed observer statistics to follow it.
+        prepared = prepare(floating, config)
+        observers = [
+            obs for obs in prepared.modules() if isinstance(obs, DatasetMSEObserver)
+        ]
+        self.assertEqual(len(observers), 3)
+        self.assertTrue(all(obs.min_val.device.type == "cpu" for obs in observers))
+        samples = [
+            torch.tensor([[-2.0, 0.3, 0.9], [0.25, 0.8, 3.0]], device=device),
+            torch.tensor([[-0.6, 1.3, 5.0]], device=device),
+        ]
+        observations: dict[int, list[torch.Tensor]] = {id(obs): [] for obs in observers}
+        previous_counts = {id(obs): 0 for obs in observers}
+        dtype_casts = []
+        original_score = DatasetMSEObserver._accumulate_error
+        original_to = torch.Tensor.to
+
+        def dtype_only_to(tensor, *args, **kwargs):
+            self.assertIsNone(kwargs.get("device"), "device transfer inside scoring")
+            if args:
+                self.assertIsInstance(
+                    args[0], torch.dtype, "device transfer inside scoring"
+                )
+            result = original_to(tensor, *args, **kwargs)
+            self.assertEqual(result.device, tensor.device)
+            dtype_casts.append((tensor.dtype, result.dtype))
+            return result
+
+        def score(observer, values):
+            self._assert_collection_device(observer, values.device)
+            before_sse = observer.candidate_sse.clone()
+            before_grid = tuple(
+                getattr(observer, name).clone() for name in _CANDIDATE_FIELDS
+            )
+            self.assertTrue(
+                bool((observer.element_count == previous_counts[id(observer)]).all())
+            )
+            observations[id(observer)].append(values.detach().clone())
+            # Catch explicit device arguments even when they happen to target
+            # the current GPU. Only numeric dtype casts belong in this loop.
+            with patch.object(torch.Tensor, "to", new=dtype_only_to):
+                original_score(observer, values)
+            self._assert_collection_device(observer, values.device)
+            self.assertTrue(bool((observer.candidate_sse >= before_sse).all()))
+            channels = (
+                values.shape[observer.channel_axis]
+                if observer.channel_axis is not None
+                else 1
+            )
+            previous_counts[id(observer)] += values.numel() // channels
+            self.assertTrue(
+                bool((observer.element_count == previous_counts[id(observer)]).all())
+            )
+            for name, expected in zip(_CANDIDATE_FIELDS, before_grid):
+                torch.testing.assert_close(
+                    getattr(observer, name), expected, rtol=0, atol=0
+                )
+
+        with patch.object(DatasetMSEObserver, "_accumulate_error", new=score):
+            report = calibrate(
+                prepared, data_factory=lambda: iter(samples), forward_fn=_run
+            )
+        self.assertEqual(report.runtime_passes, 2)
+        self.assertTrue(dtype_casts)
+        self.assertTrue(any(target == torch.float64 for _source, target in dtype_casts))
+        references = {}
+        for observer in observers:
+            self._assert_collection_device(observer, device)
+            values = torch.cat(observations[id(observer)], dim=0)
+            expected = _reference(
+                values, observer.dtype, observer.qscheme, observer.channel_axis, grid=4
+            )
+            references[id(observer)] = (values, expected)
+            for name, reference in zip(
+                _CANDIDATE_FIELDS + ("candidate_sse",), expected
+            ):
+                torch.testing.assert_close(
+                    getattr(observer, name), reference, rtol=1e-6, atol=1e-12
+                )
+        convert(prepared)
+        for observer in observers:
+            values, (_lower, _upper, scales, zps, errors) = references[id(observer)]
+            state = observer.require_frozen()
+            assert state.scale is not None and state.zero_point is not None
+            self.assertEqual(state.scale.device, device)
+            self.assertEqual(state.zero_point.device, device)
+            winner = errors.argmin(dim=1, keepdim=True)
+            torch.testing.assert_close(
+                state.scale, scales.gather(1, winner).squeeze(1), rtol=1e-6, atol=0
+            )
+            torch.testing.assert_close(
+                state.zero_point, zps.gather(1, winner).squeeze(1), rtol=0, atol=0
+            )
+            residual = values.double() - observer.fake_quant(values).double()
+            actual_sse = (
+                residual.square().sum()
+                if observer.channel_axis is None
+                else residual.square().sum(dim=1)
+            )
+            torch.testing.assert_close(
+                actual_sse.reshape(-1), errors.min(1).values, rtol=1e-6, atol=1e-12
+            )
+        with torch.no_grad():
+            self.assertEqual(prepared(samples[0]).device, device)
+
+    def test_public_prepare_cuda_zero_without_prepared_device_move(self):
+        self._check_public_device_calibration(torch.device("cuda", 0))
+
+    @unittest.skipUnless(
+        torch.cuda.device_count() >= 2,
+        "A second CUDA device is required to validate cuda:1 placement",
+    )
+    def test_public_prepare_nondefault_cuda_without_prepared_device_move(self):
+        with torch.cuda.device(0):
+            self._check_public_device_calibration(torch.device("cuda", 1))
+
+    def test_observation_device_migration_and_reset_preserve_statistics(self):
+        device = torch.device("cuda", 0)
+        samples = [
+            torch.tensor([[-2.0, 0.3, 0.9], [0.25, 0.8, 3.0]]),
+            torch.tensor([[-0.6, 1.3, 5.0]]),
+        ]
+        observer = DatasetMSEObserver(
+            name="migrating", dtype=UINT4, num_grid=4, search_chunk_size=2
+        )
+        observer.begin_step("range")
+        observer.collect(samples[0])
+        observer.collect(samples[1].to(device))
+        self._assert_collection_device(observer, device)
+        observer.end_step("range")
+        fixed = tuple(
+            getattr(observer, name).cpu().clone() for name in _CANDIDATE_FIELDS
+        )
+        observer.begin_step("candidate_error")
+        observer.collect(samples[0].to(device))
+        partial = observer.candidate_sse.cpu().clone()
+        observer.collect(samples[1])
+        self._assert_collection_device(observer, torch.device("cpu"))
+        self.assertEqual(observer.element_count.item(), 9)
+        self.assertTrue(bool((observer.candidate_sse >= partial).all()))
+        for name, expected in zip(_CANDIDATE_FIELDS, fixed):
+            torch.testing.assert_close(
+                getattr(observer, name), expected, rtol=0, atol=0
+            )
+        observer.end_step("candidate_error")
+        _lower, _upper, _scale, _zp, expected_sse = _reference(
+            torch.cat(samples), grid=4
+        )
+        torch.testing.assert_close(
+            observer.candidate_sse, expected_sse, rtol=1e-6, atol=1e-12
+        )
+        completed_sse = observer.candidate_sse.clone()
+        observer.to(device)
+        self._assert_collection_device(observer, device)
+        torch.testing.assert_close(
+            observer.candidate_sse.cpu(), completed_sse, rtol=0, atol=0
+        )
+        observer.reset()
+        self._assert_collection_device(observer, device)
+        self.assertFalse(observer.collection_complete)
+        self.assertEqual(observer.min_val.ndim, 0)
+        self.assertTrue(torch.isposinf(observer.min_val))
+        for name in observer._SEARCH_BUFFERS:
+            self.assertEqual(getattr(observer, name).numel(), 0, name)
 
 
 if __name__ == "__main__":

@@ -23,7 +23,11 @@ from unittest import mock
 import torch
 
 from tico.quantization.wrapq.dtypes import DType, INT16, INT8, UINT4, UINT8
-from tico.quantization.wrapq.observers.base import CollectionStep, ObserverNotReadyError
+from tico.quantization.wrapq.observers.base import (
+    CollectionStep,
+    FrozenObserverState,
+    ObserverNotReadyError,
+)
 from tico.quantization.wrapq.observers.dataset_mse import DatasetMSEObserver
 from tico.quantization.wrapq.qscheme import QScheme
 
@@ -510,6 +514,138 @@ class DatasetMSEObserverTest(unittest.TestCase):
             self.assertEqual((buffer.device, buffer.dtype), metadata[name])
         self.assertEqual(observer.candidate_sse.numel(), 0)
         self.assertEqual(observer.element_count.numel(), 0)
+
+    def test_same_device_alignment_preserves_buffers_without_to_calls(self):
+        values = torch.tensor([[-1.0, 0.3], [0.0, 1.1], [2.0, 4.0]])
+        observer = self._observer(qscheme=QScheme.PER_CHANNEL_ASYMM, channel_axis=-1)
+        _finish(observer, [values])
+        buffers = dict(observer.named_buffers())
+        statistics = {name: buffer.clone() for name, buffer in buffers.items()}
+        # Alignment alone must not replace tensors or even request a no-op copy.
+        with mock.patch.object(
+            torch.Tensor, "to", side_effect=AssertionError("unexpected state copy")
+        ):
+            observer._align_collection_device(values.device)
+            observer._align_collection_device(values.device)
+        for name, buffer in observer.named_buffers():
+            self.assertIs(buffer, buffers[name])
+            self.assertEqual(buffer.device, statistics[name].device)
+            self.assertEqual(buffer.dtype, statistics[name].dtype)
+            torch.testing.assert_close(buffer, statistics[name], rtol=0, atol=0)
+
+    def test_same_device_scoring_uses_only_fp64_dtype_conversions(self):
+        values = torch.tensor([[-1.0, 0.3, 1.0], [0.0, 1.1, -3.0], [2.0, 4.0, 2.0]])
+        for scheme, axis in (
+            (QScheme.PER_TENSOR_ASYMM, None),
+            (QScheme.PER_CHANNEL_ASYMM, -1),
+        ):
+            with self.subTest(scheme=scheme):
+                observer = self._observer(
+                    qscheme=scheme, channel_axis=axis, search_chunk_size=2
+                )
+                observer.begin_step("range")
+                observer.collect(values)
+                observer.end_step("range")
+                buffers = dict(observer.named_buffers())
+                fixed = {
+                    name: getattr(observer, name).clone()
+                    for name in (
+                        "min_val",
+                        "max_val",
+                        "candidate_min",
+                        "candidate_max",
+                        "candidate_scale",
+                        "candidate_zp",
+                    )
+                }
+                real_to = torch.Tensor.to
+                conversions = []
+
+                def tracked_to(tensor, *args, **kwargs):
+                    conversions.append((args, kwargs))
+                    # Device alignment has already happened outside the scoring
+                    # loop. Residual arithmetic alone promotes to FP64 here.
+                    self.assertIn(
+                        (args, kwargs),
+                        (((torch.float64,), {}), ((), {"dtype": torch.float64})),
+                    )
+                    return real_to(tensor, *args, **kwargs)
+
+                observer.begin_step("candidate_error")
+                with mock.patch.object(torch.Tensor, "to", tracked_to):
+                    observer.collect(values[:1])
+                    observer.collect(values[1:])
+                self.assertGreater(len(conversions), 0)
+                for name, buffer in observer.named_buffers():
+                    self.assertIs(buffer, buffers[name])
+                    self.assertEqual(buffer.dtype, buffers[name].dtype)
+                for name, expected in fixed.items():
+                    torch.testing.assert_close(
+                        getattr(observer, name), expected, rtol=0, atol=0
+                    )
+                self.assertEqual(observer.candidate_sse.dtype, torch.float64)
+                self.assertEqual(observer.element_count.dtype, torch.int64)
+                observer.end_step("candidate_error")
+                _, _, _, _, expected_error = _reference(
+                    values, scheme=scheme, axis=axis
+                )
+                torch.testing.assert_close(
+                    observer.candidate_sse, expected_error, rtol=1e-12, atol=1e-12
+                )
+
+    def test_base_observation_gates_skip_device_alignment(self):
+        values = torch.tensor([[-1.0, 0.3], [2.0, 4.0]])
+        shared = dict(qscheme=QScheme.PER_CHANNEL_ASYMM, channel_axis=-1)
+        empty = self._observer(**shared)
+        disabled = self._observer(**shared)
+        disabled.enabled = False
+        frozen = _finish(self._observer(**shared), [values])
+        frozen.compute_qparams()
+        imported = self._observer(**shared)
+        imported.load_qparams(
+            torch.tensor([0.25, 0.5]), torch.tensor([3, 4], dtype=torch.int), lock=True
+        )
+        bypassed = self._observer(**shared)
+        bypassed.install_candidate(
+            FrozenObserverState(
+                "bypass",
+                bypassed.policy_signature(),
+                "bypassed",
+                fake_quant_enabled=False,
+                observed_shape=tuple(values.shape),
+            )
+        )
+        cases = (
+            ("empty", empty, values[:0]),
+            ("disabled", disabled, values),
+            ("frozen", frozen, values),
+            ("imported", imported, values),
+            ("bypassed", bypassed, values),
+        )
+        for label, observer, observation in cases:
+            with self.subTest(gate=label):
+                buffers = dict(observer.named_buffers())
+                snapshots = {name: buffer.clone() for name, buffer in buffers.items()}
+                with mock.patch.object(
+                    observer,
+                    "_align_collection_device",
+                    side_effect=AssertionError(
+                        "numerical collection gate was bypassed"
+                    ),
+                ) as align:
+                    observer.collect(observation)
+                    observer.observe_shape_only(values)
+                    align.assert_not_called()
+                for name, buffer in observer.named_buffers():
+                    self.assertIs(buffer, buffers[name])
+                    torch.testing.assert_close(buffer, snapshots[name], rtol=0, atol=0)
+        # The authoritative per-channel gate still validates imported extent.
+        with mock.patch.object(imported, "_align_collection_device") as align:
+            with self.assertRaisesRegex(
+                RuntimeError, "channel extent|grid does not match"
+            ):
+                imported.collect(torch.ones(2, 3))
+            align.assert_not_called()
 
     def test_checkpoint_policy_mismatch_is_rejected(self):
         source = _finish(self._observer(), [torch.tensor([-1.0, 0.3, 2.0])])

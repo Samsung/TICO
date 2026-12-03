@@ -342,6 +342,13 @@ Batch/chunk splits can introduce small floating-point reduction differences;
 bitwise equality is not promised. Non-finite inputs or invalid accumulated error
 fail with a diagnostic rather than dropping elements or selecting a default.
 
+At numerical observation entry, range and search buffers follow the observation's
+device without changing their storage dtypes. This also supports preparing a model
+that is already on CUDA: no second model device move is needed. Fixed grids and
+FP64 SSE stay together during scoring, avoiding explicit device transfers inside
+the candidate/row loops. A later observation on another device moves the small
+state at entry while preserving accumulated statistics.
+
 Use the shared runner so runtime activations receive the two replay passes:
 
 ```python
