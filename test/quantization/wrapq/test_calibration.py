@@ -130,7 +130,7 @@ class PairWrapper(RuntimeWrapper):
 class OptionalWrapper(RuntimeWrapper):
     def __init__(self):
         super().__init__()
-        self.optional = TwoStepObserver(name="optional")
+        self.optional: MinMaxObserver = TwoStepObserver(name="optional")
 
     def _all_observers(self):
         return self.obs, self.optional
@@ -800,6 +800,194 @@ class TestCalibration(unittest.TestCase):
         self.assertFalse(model.has_capability("extra"))
         self.assertIsNone(model.optional.frozen_state)
 
+    def test_unavailable_optional_delivery_stays_shape_only_during_and_after_run(self):
+        model = OptionalWrapper()
+        model.obs = TwoStepObserver(name="required")
+        model.optional = TwoStepObserver(
+            name="optional_channels",
+            qscheme=QScheme.PER_CHANNEL_ASYMM,
+            channel_axis=0,
+        )
+        prepared_fixture(model)
+        calls = 0
+
+        def callback(prepared, sample):
+            nonlocal calls
+            calls += 1
+            prepared(sample)
+            if calls == 2:
+                prepared._fq(torch.full((2, 1), 99.0), prepared.optional)
+                self.assertEqual(prepared.optional.step_observations, 0)
+                self.assertIsNone(prepared.optional.active_collection_step)
+
+        report = calibrate(
+            model, data_factory=lambda: [torch.ones(2, 1)], forward_fn=callback
+        )
+        optional = model.optional
+        self.assertEqual(report.runtime_passes, 2)
+        site = next(site for site in report.sites if site.observer == "optional")
+        self.assertEqual(site.status, "unavailable")
+        self.assertEqual([step.observations for step in site.steps], [0, 0])
+        self.assertEqual(optional.events, [("begin", "range")])
+        self.assertFalse(optional.collection_complete)
+        self.assertEqual(optional._completed_collection_steps, 0)
+        self.assertEqual(optional.updates, 0)
+        for deliver in (
+            optional.collect,
+            lambda x: optional.observe(Observation(x, {})),
+            lambda x: model._fq(x, optional),
+        ):
+            deliver(torch.full((2, 3), -1000.0))
+            with self.assertRaisesRegex(RuntimeError, "channel|extent|shape"):
+                deliver(torch.ones(3, 1))
+        self.assertEqual(optional.updates, 0)
+        self.assertEqual(optional.step_observations, 0)
+        self.assertTrue(torch.isposinf(optional.min_val).all())
+        self.assertTrue(torch.isneginf(optional.max_val).all())
+        with self.assertRaisesRegex(RuntimeError, "unfinished|unavailable|incomplete"):
+            optional.validate_collection_ready()
+        with self.assertRaises(RuntimeError):
+            optional.validate_statistics_ready()
+        convert(model)
+        self.assertFalse(model.has_capability("extra"))
+        self.assertIsNone(optional.frozen_state)
+
+    def test_runner_completion_allows_shape_only_delivery_without_manual_shortcut(self):
+        first = CountingObserver(name="first")
+        later = TwoStepObserver(name="later")
+        model = prepared_fixture(
+            nn.Sequential(RuntimeWrapper(first), RuntimeWrapper(later))
+        )
+        factory = Mock(side_effect=[[torch.tensor([1.0])], [torch.tensor([100.0])]])
+        report = calibrate(model, data_factory=factory, forward_fn=run_sample)
+        for deliver in (
+            first.collect,
+            lambda x: first.observe(Observation(x, {})),
+            lambda x: model[0](x),
+        ):
+            deliver(torch.tensor([-1000.0]))
+        self.assertEqual(first.updates, 1)
+        self.assertEqual(first.step_observations, 1)
+        self.assertEqual(first.min_val.item(), 1.0)
+        self.assertEqual(first.max_val.item(), 1.0)
+        self.assertEqual(later.updates, 2)
+        self.assertEqual(later.max_val.item(), 200.0)
+        self.assertEqual(report.sites[0].steps[0].observations, 1)
+
+        manual = CountingObserver(name="manual")
+        manual.begin_step("statistics")
+        manual.collect(torch.tensor([1.0]))
+        manual.end_step("statistics")
+        with self.assertRaisesRegex(RuntimeError, "active collection step|begin_step"):
+            manual.collect(torch.tensor([100.0]))
+
+    def test_deepcopy_inside_callback_retains_independent_live_collection(self):
+        model = prepared_fixture(RuntimeWrapper(TwoStepObserver(name="copied_live")))
+        copies: list[RuntimeWrapper] = []
+
+        def callback(prepared, sample):
+            prepared(sample)
+            if copies:
+                return
+            copied = copy.deepcopy(prepared)
+            copies.append(copied)
+            self.assertIsNot(copied.obs, prepared.obs)
+            self.assertEqual(copied.obs.active_collection_step.name, "range")
+            self.assertEqual(copied.obs.step_observations, 1)
+            self.assertEqual(copied.obs.events, prepared.obs.events)
+            for observer in (prepared.obs, copied.obs):
+                self.assertNotIn("observe", observer.__dict__)
+                self.assertNotIn("observe_shape_only", observer.__dict__)
+            copied(torch.tensor([1000.0]))
+            self.assertEqual(copied.obs.updates, 2)
+            self.assertEqual(copied.obs.step_observations, 2)
+            self.assertEqual(copied.obs.max_val.item(), 1000.0)
+            self.assertEqual(prepared.obs.updates, 1)
+            self.assertEqual(prepared.obs.step_observations, 1)
+            self.assertEqual(prepared.obs.max_val.item(), 2.0)
+            # A copy has no ownership or diagnostic binding to the outer run.
+            copy_report = calibrate(
+                copied,
+                data_factory=lambda: [torch.tensor([500.0])],
+                forward_fn=run_sample,
+            )
+            self.assertEqual(copy_report.runtime_passes, 2)
+            self.assertEqual(copied.obs.min_val.item(), 500.0)
+            self.assertEqual(prepared.obs.max_val.item(), 2.0)
+
+        report = calibrate(
+            model,
+            data_factory=lambda: [torch.tensor([-1.0, 2.0])],
+            forward_fn=callback,
+        )
+        self.assertEqual(model.obs.updates, 2)
+        self.assertEqual(model.obs.step_observations, 1)
+        self.assertEqual(model.obs.max_val.item(), 2.0)
+        self.assertEqual([s.observations for s in report.sites[0].steps], [1, 1])
+        self.assertEqual(copies[0].obs.max_val.item(), 500.0)
+        for prepared in (model, copies[0]):
+            self.assertNotIn("observe", prepared.obs.__dict__)
+            self.assertNotIn("observe_shape_only", prepared.obs.__dict__)
+            quantized = convert(prepared, inplace=False)
+            self.assertIsNone(prepared.obs.frozen_state)
+            self.assertIsNotNone(quantized.obs.frozen_state)
+
+    def test_overlapping_runs_reject_before_mutation_and_release_ownership(self):
+        for distinct_root in (False, True):
+            with self.subTest(distinct_root=distinct_root):
+                shared = RuntimeWrapper(TwoStepObserver(name="shared_owner"))
+                outer = prepared_fixture(nn.Sequential(shared))
+                inner = (
+                    prepared_fixture(nn.Sequential(shared)) if distinct_root else outer
+                )
+                rejected = []
+
+                def callback(prepared, sample):
+                    prepared(sample)
+                    observer = shared.obs
+                    before = (
+                        observer.min_val.clone(),
+                        observer.max_val.clone(),
+                        observer.step_observations,
+                        observer.active_collection_step,
+                        list(observer.events),
+                        getattr(inner, "_tico_calibration_failed", None),
+                        observer._requires_recalibration,
+                    )
+                    with self.assertRaisesRegex(
+                        RuntimeError, "overlap|active.*run|already.*calibrat"
+                    ):
+                        calibrate(inner, data_factory=list, forward_fn=run_sample)
+                    rejected.append(True)
+                    self.assertTrue(torch.equal(observer.min_val, before[0]))
+                    self.assertTrue(torch.equal(observer.max_val, before[1]))
+                    self.assertEqual(observer.step_observations, before[2])
+                    self.assertEqual(observer.active_collection_step, before[3])
+                    self.assertEqual(observer.events, before[4])
+                    self.assertEqual(
+                        getattr(inner, "_tico_calibration_failed", None), before[5]
+                    )
+                    self.assertEqual(observer._requires_recalibration, before[6])
+
+                report = calibrate(
+                    outer,
+                    data_factory=lambda: [torch.tensor([-1.0, 2.0])],
+                    forward_fn=callback,
+                )
+                self.assertEqual(len(rejected), 2)
+                self.assertEqual(report.runtime_passes, 2)
+                self.assertEqual(shared.obs.updates, 2)
+                self.assertTrue(shared.obs.collection_complete)
+                self.assertFalse(outer._tico_calibration_failed)
+                # A fresh run through either root succeeds after the outer exit.
+                calibrate(
+                    inner,
+                    data_factory=lambda: [torch.tensor([7.0])],
+                    forward_fn=run_sample,
+                )
+                self.assertEqual(shared.obs.updates, 2)
+                self.assertEqual(shared.obs.min_val.item(), 7.0)
+
     def test_conditional_unvisited_subtree_is_unavailable(self):
         model = prepared_fixture(ConditionalRoot())
         calibrate(
@@ -1102,6 +1290,71 @@ class TestCalibration(unittest.TestCase):
         self.assertIs(model._mode, Mode.CALIB)
         self.assertIs(quantized._mode, Mode.QUANT)
         self.assertFalse(hasattr(quantized, "tico_quantizer"))
+
+    def test_failure_after_completion_overrides_settlement_until_reset(self):
+        for recovery in ("runner", "manual"):
+            with self.subTest(recovery=recovery):
+                first = CountingObserver(name="already_complete")
+                later = TwoStepObserver(name="later_failure")
+                model = prepared_fixture(
+                    nn.Sequential(RuntimeWrapper(first), RuntimeWrapper(later))
+                )
+                calls = 0
+
+                def fail_second_pass(prepared, sample):
+                    nonlocal calls
+                    calls += 1
+                    if calls == 2:
+                        self.assertTrue(first.collection_complete)
+                        raise ValueError("failure after another observer completed")
+                    prepared(sample)
+
+                with self.assertRaisesRegex(RuntimeError, "another observer completed"):
+                    calibrate(
+                        model,
+                        data_factory=lambda: [torch.tensor([99.0])],
+                        forward_fn=fail_second_pass,
+                    )
+                for deliver in (
+                    first.collect,
+                    first.observe_shape_only,
+                    lambda x: first.observe(Observation(x, {})),
+                    lambda x: model[0](x),
+                ):
+                    with self.assertRaisesRegex(RuntimeError, "fresh|reset|recalibrat"):
+                        deliver(torch.tensor([-1000.0]))
+                self.assertEqual(first.updates, 1)
+                self.assertEqual(first.step_observations, 1)
+                self.assertEqual(first.min_val.item(), 99.0)
+                with self.assertRaises(RuntimeError):
+                    convert(model)
+                if recovery == "runner":
+                    calibrate(
+                        model,
+                        data_factory=lambda: [torch.tensor([-2.0, 3.0])],
+                        forward_fn=run_sample,
+                    )
+                    first.collect(torch.tensor([1000.0]))
+                else:
+                    enable_calibration(model)
+                    for wrapper in model:
+                        for step in wrapper.obs.collection_steps():
+                            wrapper.obs.begin_step(step)
+                            wrapper(torch.tensor([-2.0, 3.0]))
+                            wrapper.obs.end_step(step)
+                    # Reset removed runner settlement; manual completion still
+                    # rejects direct numerical delivery without a new step.
+                    with self.assertRaisesRegex(
+                        RuntimeError, "active collection step|begin_step"
+                    ):
+                        first.collect(torch.tensor([1000.0]))
+                self.assertEqual(first.updates, 1)
+                self.assertEqual(first.min_val.item(), -2.0)
+                self.assertEqual(first.max_val.item(), 3.0)
+                self.assertEqual(later.updates, 2)
+                converted = convert(model, inplace=False)
+                self.assertIsNone(first.frozen_state)
+                self.assertIsNotNone(converted[0].obs.frozen_state)
 
 
 if __name__ == "__main__":

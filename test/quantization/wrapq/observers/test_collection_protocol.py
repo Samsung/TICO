@@ -531,6 +531,196 @@ class TestCollectionCheckpoint(unittest.TestCase):
             restored.derive_candidate()
 
 
+class TestCollectionSettlement(unittest.TestCase):
+    def test_complete_requires_real_progress_and_statistics(self):
+        observer = MinMaxObserver(name="settled")
+        with self.assertRaisesRegex(ObserverNotReadyError, "not completed"):
+            observer.settle_collection("complete")
+        observer.begin_step("statistics")
+        with self.assertRaisesRegex(ObserverNotReadyError, "not completed"):
+            observer.settle_collection("complete")
+        observer.end_step("statistics")
+        with self.assertRaisesRegex(ObserverNotReadyError, "calibration statistics"):
+            observer.settle_collection("complete")
+        self.assertTrue(observer.collection_complete)
+        with self.assertRaisesRegex(RuntimeError, "active collection step"):
+            observer.collect(torch.ones(2))
+
+    def test_runner_settlement_allows_shape_delivery_but_manual_completion_rejects(
+        self,
+    ):
+        manual = MinMaxObserver(name="manual")
+        finish_step(manual, "statistics", torch.tensor([-1.0, 2.0]))
+        with self.assertRaisesRegex(RuntimeError, "active collection step"):
+            manual.observe(Observation(torch.tensor([-100.0, 100.0]), {}))
+        settled = copy.deepcopy(manual)
+        settled.settle_collection("complete")
+        for deliver in (
+            settled.collect,
+            lambda x: settled.observe(Observation(x, {})),
+            settled.observe_shape_only,
+        ):
+            deliver(torch.tensor([[-100.0, 100.0]]))
+        self.assertEqual(settled.min_val.item(), -1.0)
+        self.assertEqual(settled.max_val.item(), 2.0)
+        self.assertEqual(settled.step_observations, 1)
+        self.assertEqual(settled._observed_shape, (1, 2))
+        with self.assertRaisesRegex(RuntimeError, "reset.*collection cycle"):
+            settled.begin_step("statistics")
+
+    def test_unavailable_abandons_without_success_and_remains_unready(self):
+        observer = PlannedObserver((CollectionStep("range"), CollectionStep("refine")))
+        finish_step(observer, "range", torch.tensor([-1.0, 2.0]))
+        observer.begin_step("refine")
+        before = list(observer.events)
+        observer.settle_collection("unavailable")
+        self.assertIsNone(observer.active_collection_step)
+        self.assertEqual(observer._completed_collection_steps, 1)
+        self.assertFalse(observer.collection_complete)
+        self.assertEqual(observer.events, before)
+        observer.collect(torch.tensor([-100.0, 100.0]))
+        observer.observe(Observation(torch.tensor([[-300.0, 300.0]]), {}))
+        self.assertEqual(observer.events, before)
+        self.assertEqual(observer.min_val.item(), -1.0)
+        self.assertEqual(observer.max_val.item(), 2.0)
+        self.assertEqual(observer.step_observations, 0)
+        self.assertEqual(observer._observed_shape, (1, 2))
+        with self.assertRaisesRegex(ObserverNotReadyError, "unavailable"):
+            observer.derive_candidate()
+        with self.assertRaisesRegex(RuntimeError, "reset.*collection cycle"):
+            observer.begin_step("refine")
+
+    def test_invalidation_precedes_settled_shape_delivery_and_reset_clears_it(self):
+        for outcome in ("complete", "unavailable", "skipped"):
+            with self.subTest(outcome=outcome):
+                observer = MinMaxObserver(name="failed")
+                if outcome == "complete":
+                    finish_step(observer, "statistics", torch.tensor([-1.0, 2.0]))
+                elif outcome == "skipped":
+                    observer.disable_fake_quant()
+                observer.settle_collection(outcome)
+                observer.invalidate_collection()
+                for deliver in (
+                    observer.collect,
+                    lambda x: observer.observe(Observation(x, {})),
+                    observer.observe_shape_only,
+                ):
+                    with self.assertRaisesRegex(
+                        ObserverNotReadyError, "reset and recalibrate"
+                    ):
+                        deliver(torch.ones(2))
+                with self.assertRaisesRegex(
+                    ObserverNotReadyError, "reset and recalibrate"
+                ):
+                    observer.derive_candidate()
+                observer.reset()
+                self.assertTrue(observer.enabled)
+                self.assertEqual(observer.fake_quant_enabled, outcome != "skipped")
+                observer.collect(torch.tensor([-3.0, 4.0]))
+                self.assertEqual(observer.step_observations, 1)
+                self.assertEqual(observer.max_val.item(), 4.0)
+
+    def test_skipped_policies_suppress_enabled_collection_and_preserve_valid_state(
+        self,
+    ):
+        bypass = MinMaxObserver(name="bypass")
+        bypass.disable_fake_quant()
+        disabled = MinMaxObserver(name="disabled")
+        disabled.collect(torch.tensor([-1.0, 2.0]))
+        disabled.enabled = False
+        for observer in (
+            bypass,
+            disabled,
+            IdentityObserver(name="identity"),
+            MXObserver(name="mx"),
+        ):
+            with self.subTest(observer=observer.name):
+                # Stateless MX and bypass remain collection-enabled.
+                before_count = observer.step_observations
+                observer.settle_collection("skipped")
+                observer.collect(torch.tensor([-100.0, 100.0]))
+                self.assertEqual(observer.step_observations, before_count)
+                self.assertEqual(observer._observed_shape, (2,))
+                observer.validate_collection_ready()
+                observer.derive_candidate()
+        self.assertTrue(torch.isposinf(bypass.min_val))
+        self.assertEqual(disabled.min_val.item(), -1.0)
+        self.assertEqual(disabled.max_val.item(), 2.0)
+        invalid = MinMaxObserver(name="invalid")
+        invalid.collect(torch.ones(2))
+        with self.assertRaisesRegex(RuntimeError, "enabled numerical collection"):
+            invalid.settle_collection("skipped")
+        invalid.reset()
+        invalid.enabled = False
+        with self.assertRaisesRegex(ObserverNotReadyError, "calibration statistics"):
+            invalid.settle_collection("skipped")
+
+    def test_abandoning_failed_completed_work_preserves_failure_until_reset(self):
+        observer = MinMaxObserver(name="failed_complete")
+        finish_step(observer, "statistics", torch.tensor([-1.0, 2.0]))
+        observer.settle_collection("complete")
+        observer.invalidate_collection()
+        observer.enabled = False
+        observer.settle_collection("unavailable")
+        self.assertFalse(observer.collection_complete)
+        self.assertEqual(observer._completed_collection_steps, 1)
+        self.assertEqual(observer.step_observations, 1)
+        with self.assertRaisesRegex(ObserverNotReadyError, "reset and recalibrate"):
+            observer.collect(torch.ones(2))
+        with self.assertRaisesRegex(ObserverNotReadyError, "reset and recalibrate"):
+            observer.derive_candidate()
+        observer.disable_fake_quant()
+        self.assertTrue(observer.needs_no_data_collection_reset)
+        observer.reset_no_data_collection()
+        observer.settle_collection("skipped")
+        self.assertFalse(observer.enabled)
+        self.assertFalse(observer.fake_quant_enabled)
+        self.assertEqual(observer.derive_candidate().kind, "bypass")
+
+    def test_default_unavailable_without_snapshot_can_recover_as_bypass(self):
+        observer = MinMaxObserver(name="unvisited_disabled")
+        observer.enabled = False
+        observer.settle_collection("unavailable")
+        self.assertIsNone(observer._collection_plan_snapshot)
+        with self.assertRaisesRegex(ObserverNotReadyError, "unavailable"):
+            observer.derive_candidate()
+        observer.disable_fake_quant()
+        self.assertTrue(observer.needs_no_data_collection_reset)
+        observer.reset_no_data_collection()
+        self.assertFalse(observer.needs_no_data_collection_reset)
+        self.assertFalse(observer.enabled)
+        self.assertFalse(observer.fake_quant_enabled)
+        observer.settle_collection("skipped")
+        observer.collect(torch.ones(2))
+        self.assertEqual(observer.step_observations, 0)
+        self.assertEqual(observer.derive_candidate().kind, "bypass")
+
+    def test_unavailable_checkpoint_requires_reset_and_deepcopy_preserves_settlement(
+        self,
+    ):
+        observer = MinMaxObserver(name="unavailable")
+        observer.settle_collection("unavailable")
+        copied = copy.deepcopy(observer)
+        copied.collect(torch.tensor([-100.0, 100.0]))
+        self.assertIsNone(observer._observed_shape)
+        self.assertEqual(copied._observed_shape, (2,))
+        self.assertEqual(copied.step_observations, 0)
+        state_dict_copy = MinMaxObserver(name="unavailable")
+        state_dict_copy.load_state_dict(copy.deepcopy(observer.state_dict()))
+        stream = io.BytesIO()
+        torch.save(observer, stream)
+        stream.seek(0)
+        module_copy = torch.load(stream, weights_only=False)
+        for restored in (state_dict_copy, module_copy):
+            with self.assertRaisesRegex(ObserverNotReadyError, "reset and recalibrate"):
+                restored.collect(torch.ones(2))
+            with self.assertRaisesRegex(ObserverNotReadyError, "reset and recalibrate"):
+                restored.derive_candidate()
+            restored.reset()
+            restored.collect(torch.tensor([-1.0, 2.0]))
+            self.assertEqual(restored.step_observations, 1)
+
+
 class TestLegacyCollectionAdapter(unittest.TestCase):
     def test_collect_and_observe_each_update_statistics_once(self):
         observer = EMAObserver(name="activation", momentum=0.5)

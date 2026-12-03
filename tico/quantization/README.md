@@ -130,7 +130,13 @@ two-, and three-step runtime plans need three data passes, even when every local
 step has a different name. Resolvable static tensors collect directly and do not
 consume a data pass. A static-only run calls neither callback nor factory.
 Completing collection leaves final qparam derivation and atomic installation to
-`convert()`.
+`convert()`. Runner-completed, skipped and unavailable observers subsequently
+receive shape-only delivery through both direct observer calls and model calls,
+including after `calibrate()` returns. Their numerical statistics and counts stay
+unchanged. Unavailable optional work stays incomplete and unready; conversion
+may exclude its capability. A fresh cycle or explicit reset clears settlement.
+See the [observer settlement contract](./wrapq/README.md#calibration-runner) for
+manual completion, authoritative imports and no-data policy recovery.
 
 For every replay, the factory and callback must reproduce equivalent inputs,
 order, preprocessing, and sample-local execution state. In particular, create or
@@ -153,7 +159,16 @@ The returned `CalibrationReport` contains metadata only:
 A report is not a checkpoint or proof that qparams have frozen. Failures raise
 with site, step and pass context where applicable. Temporary runner state is
 cleaned up; required partial collection blocks conversion. This does not promise
-rollback of arbitrary observer statistics or callback side effects.
+rollback of arbitrary observer statistics or callback side effects. Failure
+invalidation also applies to observers that completed earlier in the same run;
+settlement cannot bypass recovery requirements.
+
+Nested calibration rejects overlapping observers before changing their state,
+even when different root containers share an owning wrapper. A caught rejection
+leaves the outer run usable; ownership is released on success or failure. An
+in-memory `deepcopy()` during a callback retains independent live statistics and
+progress without active runner ownership or scoped diagnostics. Checkpoint
+restoration retains its existing reset/recalibration requirements.
 
 The runner requires a fixed, declared observer/source inventory. Lazy sites such
 as decomposed Conv3D are unsupported and retain their manual workflow. Steps

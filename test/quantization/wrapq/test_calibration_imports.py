@@ -558,6 +558,81 @@ class TestCalibrationImports(unittest.TestCase):
         self.assertTrue(torch.equal(imported._cached_scale, torch.tensor([0.125, 0.5])))
         self.assertIsNotNone(required.frozen_state)
 
+    def test_skipped_policies_suppress_numerical_delivery_during_and_after_run(self):
+        required = MinMaxObserver(name="required")
+        identity = IdentityObserver(name="identity")
+        mx = MXObserver(name="mx", axis=-1)
+        bypass = MinMaxObserver(name="enabled_bypass")
+        disabled_valid = MinMaxObserver(name="disabled_valid")
+        model = prepared_import_sites(required, identity, mx, bypass, disabled_valid)
+        bypass.disable_fake_quant()
+        disabled_valid.collect(torch.tensor([-3.0, 4.0]))
+        disabled_valid.enabled = False
+        skipped = (identity, mx, bypass, disabled_valid)
+        counts = [observer.step_observations for observer in skipped]
+        flags = [
+            (observer.enabled, observer.fake_quant_enabled) for observer in skipped
+        ]
+        bounds = [
+            (observer.min_val.clone(), observer.max_val.clone())
+            for observer in (bypass, disabled_valid)
+        ]
+
+        report = calibrate(
+            model,
+            data_factory=lambda: [torch.tensor([99.0, 100.0])],
+            forward_fn=lambda m, x: m(x),
+        )
+        self.assertEqual(report.runtime_passes, 1)
+        self.assertEqual(
+            [site.status for site in report.sites], ["complete"] + ["skipped"] * 4
+        )
+        self.assertEqual([observer.step_observations for observer in skipped], counts)
+        for observer in skipped:
+            observer.collect(torch.tensor([-1000.0, 1000.0]))
+            observer.observe(Observation(torch.tensor([-2000.0, 2000.0]), {}))
+            model._fq(torch.tensor([-3000.0, 3000.0]), observer)
+        self.assertEqual([observer.step_observations for observer in skipped], counts)
+        self.assertEqual([(o.enabled, o.fake_quant_enabled) for o in skipped], flags)
+        for observer, (lower, upper) in zip((bypass, disabled_valid), bounds):
+            self.assertTrue(torch.equal(observer.min_val, lower))
+            self.assertTrue(torch.equal(observer.max_val, upper))
+        converted = convert(model, inplace=False)
+        self.assertEqual(
+            [observer.require_frozen().kind for observer in converted.sites],
+            ["affine", "identity", "mx", "bypass", "affine"],
+        )
+
+    def test_frozen_import_post_run_shape_checks_preserve_exact_state_and_counts(self):
+        estimated = MinMaxObserver(name="estimated")
+        imported = MinMaxObserver(
+            name="frozen_channels", qscheme=QScheme.PER_CHANNEL_ASYMM, channel_axis=0
+        )
+        model = prepared_import_sites(estimated, imported)
+        imported.observe_shape((2, 3))
+        imported.disable_fake_quant()
+        imported.load_qparams(torch.tensor([0.125, 0.5]), torch.tensor([3, 9]))
+        before = copy.deepcopy(imported.state_dict())
+        count = imported.step_observations
+        calibrate(
+            model,
+            data_factory=lambda: [torch.ones(2, 3)],
+            forward_fn=lambda m, x: m(x),
+        )
+        for deliver in (
+            imported.collect,
+            imported.observe_shape_only,
+            lambda x: imported.observe(Observation(x, {})),
+            lambda x: model._fq(x, imported),
+        ):
+            deliver(torch.empty(2, 0))
+            deliver(torch.ones(2, 7))
+            for shape in ((3, 0), (2, 3, 1)):
+                with self.assertRaisesRegex(RuntimeError, "channel|extent|shape"):
+                    deliver(torch.empty(shape))
+        self.assertEqual(imported.step_observations, count)
+        self.assert_state_equal(before, imported.state_dict())
+
     def test_fully_authoritative_extension_needs_no_source_declarations(self):
         observer = MinMaxObserver(name="source_free_import")
         model = SourceFreeImportSites(observer)

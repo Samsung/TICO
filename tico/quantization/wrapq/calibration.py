@@ -16,6 +16,7 @@
 
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterable, Optional
+from weakref import WeakSet
 
 import torch
 from torch import nn
@@ -35,6 +36,9 @@ from tico.quantization.wrapq.wrappers.quant_module_base import (
 )
 
 Source = RuntimeObservationSource | StaticObservationSource
+
+# Ownership is scoped to a live run, outside observer state so copies remain free.
+_active_observers: WeakSet[ObserverBase] = WeakSet()
 
 
 @dataclass(frozen=True)
@@ -326,12 +330,12 @@ def _end(item, pass_index=None):
         item.steps.append(
             StepReport(item.plan[item.index].name, "unavailable", pass_index, 0)
         )
-        # Intentionally leave this optional step active and incomplete.
+        observer.settle_collection("unavailable")
         return
     try:
         observer.end_step(item.plan[item.index])
         if item.index + 1 == len(item.plan):
-            observer.validate_statistics_ready()
+            observer.settle_collection("complete")
     except Exception as exc:
         raise RuntimeError(
             f"Calibration {item.context(pass_index)}: end/readiness failed: {exc}"
@@ -358,6 +362,14 @@ def run_calibration(
     """
     if not callable(data_factory) or not callable(forward_fn):
         raise TypeError("data_factory and forward_fn must be callable.")
+    if any(
+        observer in _active_observers
+        for observer in prepared.modules()
+        if isinstance(observer, ObserverBase)
+    ):
+        raise RuntimeError(
+            "calibrate() cannot overlap an active run owning the same observers."
+        )
     work = _preflight(prepared)
     initial_signature = _signature(prepared)
     initial_structure = _structure_signature(prepared)
@@ -370,62 +382,19 @@ def run_calibration(
     passes: list[PassReport] = []
     previous_count = None
     iterator = sample = iterable = None
-    # Method interception adds qualified diagnostics to actual observer delivery
-    # (observer hooks do not go through nn.Module.forward hooks).
-    backups = []
     pass_index = None
-    setattr(prepared, "_tico_calibration_failed", True)
+    _active_observers.update(w.observer for w in work)
     try:
+        setattr(prepared, "_tico_calibration_failed", True)
         for item in no_data_resets:
             item.observer.reset_no_data_collection()
         for item in participating:
             item.observer.start_collection_cycle()
         for item in work:
-            observer = item.observer
-            for method_name in ("observe", "observe_shape_only"):
-                previous = observer.__dict__.get(method_name)
-                had_own = method_name in observer.__dict__
-                method = getattr(observer, method_name)
-
-                def guarded(
-                    *args,
-                    _method=method,
-                    _method_name=method_name,
-                    _item=item,
-                    **kwargs,
-                ):
-                    try:
-                        payload: Any = (
-                            args[0]
-                            if args
-                            else kwargs.get(
-                                "observation" if _method_name == "observe" else "x"
-                            )
-                        )
-                        if (
-                            _item.observer.authoritative_collection
-                            and _item.observer.channel_axis is not None
-                        ):
-                            tensor = (
-                                payload.tensor if _method_name == "observe" else payload
-                            )
-                            # Runner delivery validates current semantic shape even
-                            # for frozen imports, without replacing their metadata.
-                            _item.observer.observe_shape(tensor.shape)
-                        if (
-                            _method_name == "observe"
-                            and _item.status != "pending"
-                            and not _item.observer.authoritative_collection
-                        ):
-                            return _item.observer.observe_shape_only(payload.tensor)
-                        return _method(*args, **kwargs)
-                    except Exception as exc:
-                        raise RuntimeError(
-                            f"Calibration {_item.context(pass_index)}: observation failed: {exc}"
-                        ) from exc
-
-                backups.append((observer, method_name, had_own, previous))
-                setattr(observer, method_name, guarded)
+            if item.status == "skipped":
+                item.observer.settle_collection("skipped")
+            elif item.status == "unavailable":
+                item.observer.settle_collection("unavailable")
         # Imported static per-channel grids may need extent, but no statistics.
         for item in work:
             if item.observer.authoritative_collection:
@@ -482,9 +451,7 @@ def run_calibration(
                         "empty/exhausted calibration iterable while runtime observations are required"
                     )
             except Exception as exc:
-                contexts = "; ".join(
-                    w.context(pass_index) for w in active + pending_shapes
-                )
+                contexts = "; ".join(w.context(pass_index) for w in work)
                 raise RuntimeError(
                     f"Calibration runtime pass {pass_index}, {contexts}: {exc}"
                 ) from exc
@@ -513,6 +480,7 @@ def run_calibration(
                         f"Calibration {item.context(pass_index)}: {exc}"
                     ) from exc
                 item.status, item.reason = "unavailable", str(exc)
+                item.observer.settle_collection("unavailable")
         setattr(prepared, "_tico_calibration_failed", False)
         return CalibrationReport(
             tuple(passes),
@@ -549,9 +517,5 @@ def run_calibration(
             item.observer.invalidate_collection()
         raise
     finally:
-        for observer, name, had_own, previous in reversed(backups):
-            if had_own:
-                setattr(observer, name, previous)
-            else:
-                delattr(observer, name)
+        _active_observers.difference_update(w.observer for w in work)
         iterator = iterable = sample = None

@@ -15,7 +15,7 @@
 from abc import ABC, abstractmethod
 from copy import deepcopy
 from dataclasses import dataclass, replace
-from typing import Any, Mapping, Optional, Tuple
+from typing import Any, Literal, Mapping, Optional, Tuple
 
 import torch
 import torch.nn as nn
@@ -103,6 +103,8 @@ class ObserverBase(nn.Module, ABC):
     """
 
     _collection_plan_snapshot: Optional[tuple[CollectionStep, ...]]
+    _active_collection_step: Optional[CollectionStep]
+    _collection_settlement: Optional[Literal["complete", "unavailable", "skipped"]]
 
     STATE_VERSION = 1
 
@@ -192,6 +194,7 @@ class ObserverBase(nn.Module, ABC):
             and type(self).collection_steps is ObserverBase.collection_steps
             and (
                 self._requires_recalibration
+                or self._collection_settlement == "unavailable"
                 or (
                     self._collection_plan_snapshot is not None
                     and not self.collection_complete
@@ -214,6 +217,41 @@ class ObserverBase(nn.Module, ABC):
         self.reset()
         self.enabled, self.fake_quant_enabled = enabled, fake_quant
 
+    def settle_collection(
+        self, outcome: Literal["complete", "unavailable", "skipped"]
+    ) -> None:
+        """Settle runner-owned work, allowing only shape delivery until reset.
+
+        Completion validates actual plan progress and statistics. Unavailability
+        abandons the active step without its success hook or advancing progress,
+        and remains unready. Skipping requires already-valid no-data or disabled
+        state. Frozen and locked imported state retains its authoritative rules.
+        """
+        self._check_collection_hook()
+        if outcome not in ("complete", "unavailable", "skipped"):
+            raise ValueError(f"Unknown collection settlement {outcome!r}.")
+        if self.authoritative_collection:
+            return
+        if outcome == "unavailable":
+            # Preserve any failed-cycle marker: abandonment is not recovery.
+            self._active_collection_step = None
+        else:
+            if self._requires_recalibration:
+                raise ObserverNotReadyError(
+                    f"Observer {self.name!r}: reset and recalibrate before settling collection."
+                )
+            if outcome == "skipped" and self.collection_required and self.enabled:
+                raise RuntimeError(
+                    f"Observer {self.name!r}: enabled numerical collection cannot be skipped."
+                )
+            if outcome == "complete" and not self.collection_complete:
+                raise ObserverNotReadyError(
+                    f"Observer {self.name!r}: collection plan has not completed."
+                )
+            self.validate_collection_ready()
+            self.validate_statistics_ready()
+        self._collection_settlement = outcome
+
     def invalidate_collection(self) -> None:
         """Block conversion after a failed runner cycle until a fresh reset."""
         self._requires_recalibration = True
@@ -224,11 +262,12 @@ class ObserverBase(nn.Module, ABC):
         return self._step_observations
 
     def _reset_collection_progress(self) -> None:
-        self._active_collection_step: Optional[CollectionStep] = None
+        self._active_collection_step = None
         self._completed_collection_steps = 0
         self._collection_plan_snapshot = None
         self._collection_hook_running = False
         self._step_observations = 0
+        self._collection_settlement = None
 
     @property
     def active_collection_step(self) -> Optional[CollectionStep]:
@@ -243,7 +282,8 @@ class ObserverBase(nn.Module, ABC):
         sites collect, without enabling fake quantization or changing modes.
         """
         return (
-            self._collection_plan_snapshot is not None
+            self._collection_settlement != "unavailable"
+            and self._collection_plan_snapshot is not None
             and self._active_collection_step is None
             and self._completed_collection_steps == len(self._collection_plan())
         )
@@ -302,7 +342,11 @@ class ObserverBase(nn.Module, ABC):
         """
         self._check_collection_hook()
         declared = self._resolve_step(step)
-        if self._frozen or self._requires_recalibration:
+        if (
+            self._frozen
+            or self._requires_recalibration
+            or self._collection_settlement is not None
+        ):
             raise RuntimeError(
                 f"Observer {self.name!r}: reset before beginning a new collection cycle."
             )
@@ -368,12 +412,18 @@ class ObserverBase(nn.Module, ABC):
             self._provenance == "imported" and getattr(self, "_qparams_locked", False)
         ):
             return
-        if not self._explicit_collection():
+        if not self._explicit_collection() and self._collection_settlement is None:
             return
         if self._requires_recalibration:
             raise ObserverNotReadyError(
                 f"Observer {self.name!r}: restored statistics require a fresh calibration cycle; reset and recalibrate."
             )
+        if self._collection_settlement == "unavailable":
+            raise ObserverNotReadyError(
+                f"Observer {self.name!r}: collection is unavailable; reset and recalibrate."
+            )
+        if not self._explicit_collection():
+            return
         plan = self._collection_plan()
         if self._active_collection_step is not None:
             raise ObserverNotReadyError(
@@ -494,14 +544,18 @@ class ObserverBase(nn.Module, ABC):
     def _accept_collection_tensor(self, x: torch.Tensor) -> bool:
         """Apply shared input gates before numerical or shape-only collection.
 
-        Empty inputs supply no statistics. Only pending imported per-channel
-        grids observe their shape here, preserving their semantic extent check.
+        Authoritative per-channel grids validate every delivery shape, including
+        empty inputs. Other empty inputs retain their existing no-data behavior.
         """
         if self._requires_recalibration:
             raise ObserverNotReadyError(
                 f"Observer {self.name!r}: restored statistics require a fresh calibration cycle; reset and recalibrate."
             )
-        if self._frozen:
+        if self.authoritative_collection:
+            # Validate current deliveries even when frozen collection returns
+            # early. observe_shape preserves frozen metadata and imported grids.
+            if self.channel_axis is not None:
+                self.observe_shape(x.shape)
             return False
         if x.numel() == 0:
             if self._provenance == "imported" and self.channel_axis is not None:
@@ -512,8 +566,8 @@ class ObserverBase(nn.Module, ABC):
     def observe_shape_only(self, x: torch.Tensor) -> None:
         """Observe semantic shape without numerical updates or step context.
 
-        Completed observers use this path while other sites still collect.
-        Restored, frozen and empty inputs follow the ordinary collection gates.
+        Runner-settled observers use this path while other sites still collect.
+        Restored, authoritative and empty inputs follow the ordinary gates.
         This method does not change collection progress or require an active step.
         """
         if self._accept_collection_tensor(x):
@@ -522,16 +576,17 @@ class ObserverBase(nn.Module, ABC):
     def observe(self, observation: Observation) -> None:
         """Observe shape and update statistics exactly once when enabled.
 
-        Frozen/empty/disabled behavior matches legacy collection. Imported locks
-        suppress numerical updates while retaining shape validation. Explicit
+        Authoritative and settled state suppresses numerical updates while
+        retaining shape validation. Other empty/disabled behavior is unchanged. Explicit
         plans require an active step. The payload is borrowed for this call;
         this gate does not copy, detach, or retain tensor/context references.
         """
         x = observation.tensor
         if not self._accept_collection_tensor(x):
             return
-        # Keep shape observation independent of numerical collection.
-        if not self.enabled:
+        # Only explicit runner settlement permits post-completion observation;
+        # direct observation after manual completion remains a protocol error.
+        if self._collection_settlement is not None or not self.enabled:
             self.observe_shape(x.shape)
             return
         if self._explicit_collection() and self._active_collection_step is None:
@@ -703,6 +758,7 @@ class ObserverBase(nn.Module, ABC):
         explicit_collection = (
             type(self).collection_steps is not ObserverBase.collection_steps
             or state.get("_collection_plan_snapshot") is not None
+            or state.get("_collection_settlement") == "unavailable"
         )
         super().__setstate__(state)
         self._restore_collection_status(explicit_collection)
@@ -741,7 +797,10 @@ class ObserverBase(nn.Module, ABC):
             "enabled": self.enabled,
             "fake_quant_enabled": self.fake_quant_enabled,
             "requires_recalibration": self._requires_recalibration,
-            "explicit_collection": self._explicit_collection(),
+            "explicit_collection": (
+                self._explicit_collection()
+                or self._collection_settlement == "unavailable"
+            ),
         }
 
     def set_extra_state(self, state) -> None:

@@ -70,7 +70,9 @@ single step. The caller uses `begin_step(step)`, `observe(observation)`, and
 `end_step(step)`, where a boundary accepts either the declared step or its name.
 Only one step may be active. The base enforces order and rejects unknown steps,
 skipped or repeated transitions, mismatched endings, and observations outside an
-active step. A failed hook does not mark its step complete. Reset clears progress
+active step. Direct observation after explicit manual completion also rejects;
+completing a plan does not itself authorize further direct delivery. A failed hook
+does not mark its step complete. Reset clears progress and runner settlement
 along with the existing observer state; it retains the existing collection and
 fake-quantization flag policy.
 
@@ -128,8 +130,10 @@ Completing a collection plan leaves calibration computation unchanged. Wrappers
 skip further numerical delivery to completed observers while other sites collect;
 shape-only delivery continues to validate per-channel rank and extent without
 requiring the completed step's context. Compatible non-channel dimensions may
-still change. Empty inputs and frozen observers retain their existing gates.
-`collection_complete` exposes that state without enabling fake quantization. Conversion
+still change. Empty inputs retain their existing no-statistics behavior. Authoritative
+per-channel observers, including frozen imports, validate current rank and channel
+extent without replacing frozen shape metadata or updating numerical statistics.
+`collection_complete` exposes completion without enabling fake quantization. Conversion
 checks required explicit plans without advancing them, then uses the existing
 pure `derive_candidate()`, validation, and transactional installation path.
 An unfinished or active required step blocks conversion with a diagnostic;
@@ -144,7 +148,10 @@ require reset/recalibration after state-dict or whole-module checkpoint restorat
 restored statistics alone cannot prove completion. Saving leaves the live cycle
 unchanged. Implicit legacy restoration, valid frozen checkpoints, and compatible
 locked imports retain their existing rules. In-memory copies used by
-`convert(..., inplace=False)` retain the live collection progress.
+`convert(..., inplace=False)` retain independent live collection progress. A
+`deepcopy()` made inside a runner callback also owns independent statistics and
+counters; deliveries to the copy cannot change the original runner report. Copies
+do not inherit active runner ownership or scoped diagnostics.
 
 ### Calibration runner
 
@@ -159,8 +166,28 @@ containers, transparent wrappers and shared registrations. Lifecycle boundaries
 run once per observer, while all declared observation sites retain their delivery
 multiplicity. Required work, optional groups, conditional subtrees and borrowed
 frozen dependencies keep their existing ownership semantics. Unvisited required
-work fails; unvisited optional work remains unavailable. Optional status never
-suppresses an invalid declaration or a raised collection error.
+work fails; unvisited optional work remains unavailable. Its active step is
+abandoned without a successful end hook or an increment to completed-step count.
+It remains incomplete and unready, so conversion may exclude its optional
+capability. Optional status never suppresses an invalid declaration or a raised
+collection error.
+
+The runner records delivery policy explicitly through
+`ObserverBase.settle_collection(outcome)`, independently of its scheduling and
+report records:
+
+| Outcome | Observer transition |
+|---|---|
+| `complete` | Requires an actually completed plan and validated readiness; later deliveries are shape-only. |
+| `unavailable` | Abandons the current attempt without completing it; later deliveries are shape-only and readiness remains false until reset or a fresh cycle. |
+| `skipped` | Preserves validated no-data or disabled-valid state and suppresses numerical delivery, including for enabled bypass, Identity and MX policies. |
+
+Settlement applies to `collect()`, `observe()` and wrapper delivery during later
+passes and after the runner returns. These paths perform the applicable shape
+checks without changing statistics or observation counts. Authoritative frozen
+and locked imports retain their existing state and validation rules rather than
+being rewritten as settled ordinary work. Explicit manual completion retains its
+direct-observation error; only runner settlement enables this shape-only policy.
 
 Every call preflights plans, execution requirements and reproducible source
 coverage before resetting participating unlocked statistics and step progress.
@@ -172,15 +199,26 @@ imports. It does not call `enable_calibration()`, rerun all preparation hooks, o
 append to prior manual/runner statistics. Unfrozen, explicitly unlocked imports
 with collection enabled are freshly estimated; disabled collection is never
 reactivated implicitly. A failed attempt leaves required work incomplete; retry restarts the
-whole fresh cycle. If a failed default-plan observer is changed to a no-data
-bypass policy before retry, the runner discards its obsolete statistics and
-collection lifecycle after preflight, without scheduling collection or changing
-its enable flags. Already-ready skips, authoritative imports and explicitly
+whole fresh cycle. Failure invalidation takes precedence over settlement,
+including for observers that completed before another site failed: shape-only
+delivery cannot bypass the failed-cycle checks. A normal observer reset clears
+settlement while preserving its collection and fake-quantization flags. If an
+incomplete or failed default-plan observer is changed to a no-data bypass policy
+before retry, the runner discards its obsolete statistics and collection
+lifecycle after preflight, without scheduling collection or changing its enable
+flags. This also recovers disabled optional unavailable state that never acquired
+a collection-plan snapshot. Already-ready skips, authoritative imports and explicitly
 overridden collection plans retain their existing rules. An explicit successful
 `enable_calibration()` reset can also restart the legacy manual workflow after
 failure. No transactional rollback of
 observer or callback side effects is promised, and checkpoint restoration still
 follows the rules above.
+
+Nested runs that overlap any owned observer reject before resetting state or
+changing failure markers. This includes distinct root containers sharing an
+owning wrapper. A callback may catch that rejection and continue the outer run;
+ownership is released on every exit so subsequent runs can proceed. This guard
+does not provide general concurrent model execution support.
 
 Each round advances compatible next runtime steps together without grouping by
 step name. A model with independent one-, two-, and three-step observers needs
