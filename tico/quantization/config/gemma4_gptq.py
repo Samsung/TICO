@@ -121,6 +121,16 @@ class Gemma4GPTQConfig(GPTQConfig):
         """
         super().validate()
 
+        # The stage-walking Gemma4 quantizer runs its own vendored GPTQ
+        # implementation and never forwards the stabilizer knobs to
+        # configure()/fasterquant(), so a non-default value would be silently
+        # ignored. Reject instead of silently ignoring.
+        self._reject_stabilizer_knobs(
+            "Gemma4 GPTQ",
+            "Stabilizer options are only applied by the classic GPTQConfig "
+            "quantizer.",
+        )
+
         if self.model_type != "gemma4":
             raise ValueError(f"model_type must be 'gemma4'. got {self.model_type!r}")
 

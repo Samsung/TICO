@@ -192,6 +192,16 @@ class Qwen3VLGPTQConfig(GPTQConfig):
         """
         super().validate()
 
+        # The stage-walking Qwen3-VL quantizer runs its own vendored GPTQ
+        # implementation and never forwards the stabilizer knobs to
+        # configure()/fasterquant(), so a non-default value would be silently
+        # ignored. Reject instead of silently ignoring.
+        self._reject_stabilizer_knobs(
+            "Qwen3-VL GPTQ",
+            "Stabilizer options are only applied by the classic GPTQConfig "
+            "quantizer.",
+        )
+
         for dtype_field in ("hessian_dtype", "inp_dtype"):
             dtype_value = getattr(self, dtype_field)
             if not isinstance(dtype_value, torch.dtype):

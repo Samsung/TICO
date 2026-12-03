@@ -150,6 +150,26 @@ class GPTQConfig(BaseConfig):
                     f"None. got {self.actorder_precision}"
                 )
 
+    def _reject_stabilizer_knobs(self, quantizer_label: str, guidance: str) -> None:
+        """Reject non-default stabilizer knobs unsupported by this config.
+
+        ``mse_tolerance`` and ``actorder_precision`` are only applied by the
+        classic ``GPTQConfig``/``GPTQQuantizer`` path. Subclasses whose
+        quantizer drops these fields must call this from ``validate()`` so an
+        explicitly set option fails loudly instead of being silently ignored.
+        """
+        if self.mse_tolerance != 0.0:
+            raise ValueError(
+                f"mse_tolerance is not supported by the {quantizer_label} "
+                f"quantizer. got {self.mse_tolerance}. {guidance}"
+            )
+        if self.actorder_precision is not None:
+            raise ValueError(
+                f"actorder_precision is not supported by the "
+                f"{quantizer_label} quantizer. got {self.actorder_precision}. "
+                f"{guidance}"
+            )
+
 
 @dataclass
 class UniversalGPTQConfig(GPTQConfig):
@@ -257,18 +277,9 @@ class UniversalGPTQConfig(GPTQConfig):
         # the default factory instantiates the classic GPTQ class that does
         # support them. Reject instead of silently ignoring; remove this guard
         # once GPTQProtocol carries the parameters through.
-        if self.mse_tolerance != 0.0:
-            raise ValueError(
-                f"mse_tolerance is not supported by the universal GPTQ "
-                f"quantizer. got {self.mse_tolerance}. "
-                f"Use GPTQConfig for the classic quantizer."
-            )
-        if self.actorder_precision is not None:
-            raise ValueError(
-                f"actorder_precision is not supported by the universal GPTQ "
-                f"quantizer. got {self.actorder_precision}. "
-                f"Use GPTQConfig for the classic quantizer."
-            )
+        self._reject_stabilizer_knobs(
+            "universal GPTQ", "Use GPTQConfig for the classic quantizer."
+        )
 
         if not isinstance(self.gptq_v2_alpha, (int, float)):
             raise TypeError(

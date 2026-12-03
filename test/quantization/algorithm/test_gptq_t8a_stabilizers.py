@@ -35,7 +35,9 @@ from tico.quantization import convert, prepare
 from tico.quantization.algorithm.gptq import quant as quant_module
 from tico.quantization.algorithm.gptq.gptq import _bucket_actorder_diag, GPTQ
 from tico.quantization.algorithm.gptq.quant import quantize, Quantizer
+from tico.quantization.config.gemma4_gptq import Gemma4GPTQConfig
 from tico.quantization.config.gptq import GPTQConfig, UniversalGPTQConfig
+from tico.quantization.config.qwen3_vl_gptq import Qwen3VLGPTQConfig
 from tico.quantization.recipes.utils import filter_dataclass_kwargs
 
 
@@ -112,6 +114,18 @@ class TestGPTQStabilizerConfig(unittest.TestCase):
             UniversalGPTQConfig(mse_tolerance=1e-5).validate()
         with self.assertRaises(ValueError):
             UniversalGPTQConfig(actorder_precision=1e-3).validate()
+
+    def test_model_family_configs_reject_knobs(self):
+        # Gemma4/Qwen3-VL inherit the knobs from GPTQConfig but their
+        # stage-walking quantizers run a vendored GPTQ implementation that
+        # never forwards them, so both configs must reject non-default values
+        # instead of silently ignoring them.
+        for config_cls in (Gemma4GPTQConfig, Qwen3VLGPTQConfig):
+            config_cls().validate()
+            with self.assertRaises(ValueError):
+                config_cls(mse_tolerance=1e-5).validate()
+            with self.assertRaises(ValueError):
+                config_cls(actorder_precision=1e-3).validate()
 
     def test_mse_tolerance_range(self):
         GPTQConfig(mse_tolerance=0.0).validate()
