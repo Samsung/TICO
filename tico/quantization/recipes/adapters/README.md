@@ -306,6 +306,14 @@ scheduling configuration is required. See the
 [public runner contract](../../README.md#calibration-runner) for static-only work,
 retry and finalization behavior.
 
+For example, selecting `observer: dataset_mse` in an affine spec needs no
+adapter branch: its `range` and `candidate_error` steps use the same connected
+sample execution on two runtime passes. Compatible static sources are collected
+directly per local step. The observer selects fixed candidates and accumulates
+SSE; the adapter continues to call `calibrate()` once for the complete run,
+and `convert()` freezes the result. See
+[Dataset MSE calibration](../../wrapq/README.md#dataset-mse-calibration).
+
 ## PTQ config construction
 
 `build_ptq_config` should translate config values into the concrete TICO PTQ

@@ -13,6 +13,7 @@ registration rules live in the [quantization overview](../README.md).
 - [Quantization flow](#2-quantization-flow)
 - [Observer collection steps](#observer-collection-steps)
 - [Calibration runner](#calibration-runner)
+- [Dataset MSE calibration](#dataset-mse-calibration)
 - [Observation sources](#observation-sources)
 - [Wrapper design](#3-wrapper-design)
 - [LLaMA attention and cache](#llama-attention-and-cache)
@@ -279,8 +280,115 @@ PTQ's compatible GPTQ-imported grids remain supported. Gradient-dependent steps,
 new runtime context production and changing observer inventories are unsupported.
 The decomposed Conv3D wrapper uses lazy sites and rejects runner use; its legacy
 manual path remains available. Built-in PTQ recipes use the adapter integration
-described above. Dataset MSE, OCTAV, matmul-aware objectives and gradient execution
-remain separate work.
+described above. Dataset MSE uses this protocol as described below. OCTAV,
+matmul/output-reconstruction objectives, gradient-aware calibration, adaptive
+alternating search and activation replay caches remain future work.
+
+### Dataset MSE calibration
+
+`DatasetMSEObserver` is an opt-in affine observer selected as `dataset_mse` in
+recipes. Existing `MSEObserver` and `observer: mse` keep their batch-local search,
+defaults and checkpoint contract. The policies differ when observations span
+several batches:
+
+| Observer | Search and multi-batch objective |
+|---|---|
+| `mse` | Searches each batch separately, then takes the interval union of selected clipping bounds. The union is not a dataset-wide MSE optimum. |
+| `dataset_mse` | Builds candidates once from the whole calibration range, then selects the candidate with minimum accumulated squared error over all observed elements, independently per channel. |
+
+Dataset MSE declares two collection steps with no context or gradient
+requirements:
+
+1. `range` accumulates raw min/max over all observations and creates the fixed
+   candidate set only at the end of the step.
+2. `candidate_error` evaluates those same candidates over replayed observations.
+   It accumulates `SSE[c, k] += sum((x[c] - fake_quant(x[c], k)) ** 2)` and element
+   counts per channel. Each element has equal weight, including across uneven
+   batches, prefill/decode calls and repeated observations. Summing batch mean
+   errors with equal batch weights would optimize a different objective.
+
+Candidate 0 preserves the raw dataset MinMax bounds. The remaining `num_grid`
+proposals use the first scale search of `MSEObserver`: zero-anchor the complete
+range and shrink its guarded base scale by `j / num_grid` for
+`j = 1, ..., num_grid`. Symmetric proposals use zero-point zero; asymmetric
+proposals derive and clamp their zero-points from the proposal scale and the
+complete range. Bounds are converted to their storage dtype/device before
+deriving the effective affine grid, including the affine scale floor and
+near-degenerate-range rules. Candidate 0 is kept separately because the
+`alpha = 1` proposal need not reproduce MinMax for constant or tiny ranges.
+
+The second step never changes ranges, bounds, grids or candidate order. The
+first candidate wins exact ties, preserving MinMax on a tie. Selected bounds
+are kept exactly as evaluated; converting a winning scale/zero-point back into
+new bounds could change its grid. Collection finishes the winning statistics
+without installing qparams. `convert()` derives and validates all required
+observers before transactional freezing through the normal affine path.
+
+Supported settings are per-tensor/per-channel and symmetric/asymmetric affine
+schemes; wrapper/backend restrictions on activation granularity still apply.
+The public search settings are:
+
+| Setting | Meaning |
+|---|---|
+| `num_grid=80` | Number of scale proposals in addition to MinMax; integer at least 2. No alternating or zero-point-neighborhood refinement is performed. |
+| `search_chunk_size=1048576` | Positive integer budget for candidate-error tensor elements. Row, channel and candidate chunks respect it even when channels × candidates exceeds the budget. It changes memory use and reduction order, not the objective. |
+
+The observer retains only range, candidate bounds/grids, SSE, counts and selected
+bounds, with state proportional to channels × candidates. It retains no
+activation tensors, context, autograd graphs or replay cache. Squared errors and
+sums use FP64 accumulation, including for FP16/BF16 inputs, while candidate
+evaluation follows the stored affine grid and actual fake-quantization policy.
+Batch/chunk splits can introduce small floating-point reduction differences;
+bitwise equality is not promised. Non-finite inputs or invalid accumulated error
+fail with a diagnostic rather than dropping elements or selecting a default.
+
+Use the shared runner so runtime activations receive the two replay passes:
+
+```python
+from tico.quantization import prepare, calibrate, convert
+from tico.quantization.config import PTQConfig, affine
+from tico.quantization.wrapq.dtypes import DType
+from tico.quantization.wrapq.observers.dataset_mse import DatasetMSEObserver
+
+ptq_config = PTQConfig(
+    activation=affine(
+        DType.int(16),
+        observer=DatasetMSEObserver,
+        num_grid=80,
+        search_chunk_size=1 << 20,
+    ),
+)
+prepared = prepare(model.eval(), ptq_config)
+report = calibrate(
+    prepared,
+    data_factory=make_calibration_data,
+    forward_fn=run_calibration_sample,
+)
+quantized = convert(prepared)
+```
+
+The factory and callback must replay equivalent samples and model execution,
+including fresh sample-local caches. Built-in recipe adapters already supply
+this replay; selecting the observer adds no calibration phase settings. Runtime
+activations normally require two passes. Compatible static sources are observed
+directly once in each local step without a model forward; a static-only run
+does not call the dataset factory or forward callback. Independent single-pass
+observers can share the first runtime pass and then stop numerical collection.
+Locked imported qparams retain precedence and shape validation.
+
+This search minimizes calibration SSE over its finite candidate set, not over
+all possible affine grids. Its error is no worse than candidate 0 on the same
+calibration data with the same fake-quantization policy; downstream task quality
+requires separate evaluation. Range-only or incomplete error collection cannot
+freeze a required observer, and no-data required observers cannot manufacture
+valid qparams. Reset clears all algorithm state for a new cycle. Frozen
+checkpoints and compatible locked imports retain the existing restore contract.
+Active or completed-but-unfrozen explicit checkpoints require reset and full
+recalibration; they cannot resume a pass. In-memory deepcopy used by
+`convert(..., inplace=False)` preserves live collection state.
+
+For an opt-in YAML example, see the
+[recipe observer reference](../examples/configs/README.md#observer-selection-observer).
 
 ### Observation sources
 
