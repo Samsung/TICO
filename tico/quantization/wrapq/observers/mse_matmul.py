@@ -74,18 +74,79 @@ class _MatMulObserverBase(DatasetMSEObserver):
         return result
 
     def _flat_chunks(self, tensor):
-        if tensor.is_contiguous():
+        if tensor.numel() <= self.search_chunk_size:
+            yield tensor
+        elif tensor.ndim <= 1 or tensor.is_contiguous():
             flat = tensor.view(-1)
             for start in range(0, tensor.numel(), self.search_chunk_size):
                 yield flat[start : start + self.search_chunk_size]
         else:
-            for start in range(0, tensor.numel(), self.search_chunk_size):
-                indices = torch.arange(
-                    start,
-                    min(start + self.search_chunk_size, tensor.numel()),
-                    device=tensor.device,
-                )
-                yield tensor[torch.unravel_index(indices, tensor.shape)]
+            # Borrow strided slices rather than allocating rank * chunk index
+            # matrices (or a complete contiguous copy) for validation.
+            block = max(1, self.search_chunk_size // math.prod(tensor.shape[1:]))
+            for index in range(0, tensor.shape[0], block):
+                if block == 1:
+                    yield from self._flat_chunks(tensor[index])
+                else:
+                    yield from self._flat_chunks(tensor[index : index + block])
+
+    def _counterpart(self, tensor):
+        # Reuse a small FP64 operand for this observation only. Large operands
+        # stay borrowed; _matrix_error converts their bounded slices on demand.
+        return tensor.double() if tensor.numel() <= self.search_chunk_size else tensor
+
+    def _matrix_error(self, values, counterparts, candidate):
+        """Sum ||E @ C.T||² for [rows,K] values and [replicas,N,K] C.
+
+        When one contracted row fits, cache full-contraction residual slabs
+        outside every counterpart/output tile and GQA replica. Otherwise retain
+        one output tile and accumulate all contraction chunks before squaring.
+        Every newly allocated numerical tensor has at most search_chunk_size
+        elements; this bounds individual buffers, not their combined footprint.
+        """
+        budget = self.search_chunk_size
+        rows, contraction = values.shape
+        columns = counterparts.shape[1]
+        total = values.new_zeros((), dtype=torch.float64)
+        if contraction <= budget:
+            row_block = min(rows, budget // contraction)
+            column_block = min(columns, budget // max(contraction, row_block))
+            for row in range(0, rows, row_block):
+                error = self._residual(values[row : row + row_block], candidate)
+                for counterpart in counterparts:
+                    for column in range(0, columns, column_block):
+                        operand = counterpart[column : column + column_block].double()
+                        reconstructed = error @ operand.T
+                        total += reconstructed.square().sum()
+            return total
+
+        # Even a single full-contraction residual row cannot fit. Bounded
+        # output tiles require rescoring residual chunks for other tiles; do
+        # not retain a list of chunks that would bypass the memory budget.
+        row_block = min(rows, math.isqrt(budget))
+        column_block = min(columns, math.isqrt(budget))
+        contraction_block = budget // max(row_block, column_block)
+        for row in range(0, rows, row_block):
+            for counterpart in counterparts:
+                for column in range(0, columns, column_block):
+                    reconstructed = values.new_zeros(
+                        (
+                            min(row_block, rows - row),
+                            min(column_block, columns - column),
+                        ),
+                        dtype=torch.float64,
+                    )
+                    for start in range(0, contraction, contraction_block):
+                        end = min(start + contraction_block, contraction)
+                        error = self._residual(
+                            values[row : row + row_block, start:end], candidate
+                        )
+                        operand = counterpart[
+                            column : column + column_block, start:end
+                        ].double()
+                        reconstructed += error @ operand.T
+                    total += reconstructed.square().sum()
+        return total
 
     def _validate_operand(self, tensor, x, label):
         if not isinstance(tensor, torch.Tensor) or not tensor.is_floating_point():
@@ -163,36 +224,21 @@ class MSEMatMulObserver(_MatMulObserverBase):
             )
 
     def _accumulate_matmul(self, x, payload):
-        weight = payload.weight
-        outputs, contraction = weight.shape
-        output_block = max(1, min(outputs, math.isqrt(self.search_chunk_size)))
-        contraction_block = max(1, self.search_chunk_size // output_block)
-        # Enumerate logical rows without making a full copy for noncontiguous X.
-        rows = math.prod(x.shape[:-1])
-        contiguous_rows = x.view(-1, contraction) if x.is_contiguous() else None
+        counterpart = self._counterpart(payload.weight).unsqueeze(0)
         for candidate in range(self.candidate_scale.shape[1]):
-            for row in range(rows):
-                if contiguous_rows is not None:
-                    values = contiguous_rows[row]
-                elif x.ndim == 1:
-                    values = x
-                else:
-                    index = torch.unravel_index(
-                        torch.tensor(row, device=x.device), x.shape[:-1]
-                    )
-                    values = x[index]
-                for out_start in range(0, outputs, output_block):
-                    out_end = min(out_start + output_block, outputs)
-                    reconstructed = torch.zeros(
-                        out_end - out_start, dtype=torch.float64, device=x.device
-                    )
-                    for start in range(0, contraction, contraction_block):
-                        end = min(start + contraction_block, contraction)
-                        error = self._residual(values[start:end], candidate)
-                        reconstructed += (
-                            weight[out_start:out_end, start:end].double() @ error
-                        )
-                    self.candidate_sse[0, candidate] += reconstructed.square().sum()
+            for values in self._matrices(x):
+                self.candidate_sse[0, candidate] += self._matrix_error(
+                    values, counterpart, candidate
+                )
+
+    def _matrices(self, x):
+        # Flatten only view-safe storage. For other layouts, borrow matrices
+        # from the leading dimensions instead of copying the whole activation.
+        if x.is_contiguous() or x.ndim <= 2:
+            yield x.view(-1, x.shape[-1])
+        else:
+            for index in range(x.shape[0]):
+                yield from self._matrices(x[index])
 
 
 class MSEBatchedMatMulObserver(_MatMulObserverBase):
@@ -252,53 +298,21 @@ class MSEBatchedMatMulObserver(_MatMulObserverBase):
             )
 
     def _accumulate_matmul(self, x, payload):
-        for candidate in range(self.candidate_scale.shape[1]):
-            for batch in range(x.shape[0]):
-                for head in range(x.shape[1]):
-                    values = x[batch, head]
-                    for replica in range(payload.kv_rep):
-                        query_head = head * payload.kv_rep + replica
-                        if isinstance(payload, AttentionKeyContext):
-                            self._key_error(
-                                values, payload.query[batch, query_head], candidate
-                            )
-                        else:
-                            self._value_error(
-                                values,
-                                payload.probabilities[batch, query_head],
-                                candidate,
-                            )
-
-    def _key_error(self, values, query, candidate):
-        query_block = max(1, min(query.shape[0], math.isqrt(self.search_chunk_size)))
-        contraction_block = max(1, self.search_chunk_size // query_block)
-        for token in range(values.shape[0]):
-            for query_start in range(0, query.shape[0], query_block):
-                query_end = min(query_start + query_block, query.shape[0])
-                reconstructed = torch.zeros(
-                    query_end - query_start, dtype=torch.float64, device=values.device
+        is_key = isinstance(payload, AttentionKeyContext)
+        operand = payload.query if is_key else payload.probabilities
+        for batch in range(x.shape[0]):
+            for head in range(x.shape[1]):
+                values = x[batch, head]
+                # ||P @ E_V||_F == ||E_V.T @ P.T||_F. Per-tensor fake
+                # quantization is elementwise, so strided V.T tiles use the
+                # exact same affine grid and output dtype as V tiles.
+                if not is_key:
+                    values = values.T
+                first = head * payload.kv_rep
+                counterparts = self._counterpart(
+                    operand[batch, first : first + payload.kv_rep]
                 )
-                for start in range(0, values.shape[1], contraction_block):
-                    end = min(start + contraction_block, values.shape[1])
-                    error = self._residual(values[token, start:end], candidate)
-                    reconstructed += (
-                        query[query_start:query_end, start:end].double() @ error
+                for candidate in range(self.candidate_scale.shape[1]):
+                    self.candidate_sse[0, candidate] += self._matrix_error(
+                        values, counterparts, candidate
                     )
-                self.candidate_sse[0, candidate] += reconstructed.square().sum()
-
-    def _value_error(self, values, probabilities, candidate):
-        value_block = max(1, min(values.shape[1], math.isqrt(self.search_chunk_size)))
-        contraction_block = max(1, self.search_chunk_size // value_block)
-        for query in range(probabilities.shape[0]):
-            for value_start in range(0, values.shape[1], value_block):
-                value_end = min(value_start + value_block, values.shape[1])
-                reconstructed = torch.zeros(
-                    value_end - value_start, dtype=torch.float64, device=values.device
-                )
-                for start in range(0, values.shape[0], contraction_block):
-                    end = min(start + contraction_block, values.shape[0])
-                    error = self._residual(
-                        values[start:end, value_start:value_end], candidate
-                    )
-                    reconstructed += probabilities[query, start:end].double() @ error
-                self.candidate_sse[0, candidate] += reconstructed.square().sum()

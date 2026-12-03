@@ -524,14 +524,27 @@ quantization locations. `new_k/new_v` retain their separate storage grids.
 Linear output/weight, storage K/V, RoPE and masks are unsupported matmul sites.
 Gemma and Qwen attention context producers are outside this feature's scope.
 
-Candidate SSE accumulates in FP64. Candidate, output, and contraction work is
-blocked according to `search_chunk_size`; partial contraction outputs are added
-before squaring, preserving cross terms. A single scalar/output tile is the
-minimum working unit. Persistent statistics are O(candidates), independent of
-dataset size, and no Tkv-by-Tkv Gram is constructed. Counterparts are borrowed
-only for the current observation: no activation, Q/P, autograd graph, whole model
-or Gram cache is retained. Context creation is gated by the active step and is
-skipped for completed observers, bypass, imported locks and quantized inference.
+Reconstruction arithmetic and accumulated SSE use FP64. Scoring multiplies
+matrix tiles containing multiple activation and counterpart rows. When the
+contracted width fits `search_chunk_size`, each full-width residual row block is
+fake-quantized once per candidate and reused across every output/query tile and
+GQA replica. A Linear weight or per-batch/KV-head counterpart group that fits the
+budget is converted to FP64 once for the current observation; larger operands
+are converted in bounded slices. If even one full-width residual row exceeds
+the budget, output and contraction axes are tiled, and partial residuals may be
+recomputed for different output tiles. Partial contraction outputs are always
+added before squaring, preserving cross terms. Changing the budget can change
+FP64 reduction order, but does not change the reconstruction objective.
+
+`search_chunk_size` limits the element count of each newly allocated scoring
+work tensor. Borrowed inputs and existing candidate/statistic buffers are
+excluded. Multiple work tensors can coexist, so this is neither a byte limit nor
+a total peak-memory guarantee. Persistent statistics are O(candidates),
+independent of dataset size, and no Tkv-by-Tkv Gram is constructed. Counterparts
+and residual reuse are local to the current observation: no activation, Q/P,
+autograd graph, whole model or Gram cache is retained. Context creation is gated
+by the active step and is skipped for completed observers, bypass, imported
+locks and quantized inference.
 
 Use normal baseline observers and apply overrides only to the supported sites;
 see the executable [Python and recipe examples](../examples/configs/README.md#matmul-aware-calibration).
