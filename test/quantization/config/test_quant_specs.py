@@ -28,6 +28,7 @@ from tico.quantization.wrapq.observers.ema import EMAObserver
 from tico.quantization.wrapq.observers.identity import IdentityObserver
 from tico.quantization.wrapq.observers.minmax import MinMaxObserver
 from tico.quantization.wrapq.observers.mse import MSEObserver
+from tico.quantization.wrapq.observers.mse_octav import MSEOCTAVObserver
 from tico.quantization.wrapq.observers.mx import MXObserver
 from tico.quantization.wrapq.observers.percentile import PercentileObserver
 from tico.quantization.wrapq.qscheme import QScheme
@@ -427,3 +428,58 @@ pipeline:
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestOCTAVSelection(unittest.TestCase):
+    def test_recipe_and_nested_selection(self):
+        spec = quant_spec_from_config(yaml.safe_load("""
+kind: affine
+dtype: int8
+observer: mse_octav
+num_bins: 64
+max_iters: 200
+tolerance: 0.00001
+histogram_chunk_size: 31
+"""))
+        assert spec is not None
+        config = PTQConfig(overrides={"block.act_in": spec})
+        wrapper = DummyWrapper(config.child("block"))
+        self.assertIsInstance(wrapper.obs_act_in, MSEOCTAVObserver)
+        self.assertEqual(wrapper.obs_act_in.num_bins, 64)
+        self.assertEqual(wrapper.obs_act_in.histogram_chunk_size, 31)
+        self.assertEqual(wrapper.obs_act_in.qscheme, QScheme.PER_TENSOR_SYMM)
+        self.assertIsInstance(wrapper.obs_act_out, MinMaxObserver)
+
+    def test_automatic_mask_policy_preserves_grid_policy(self):
+        config = build_llm_ptq_config(
+            model_type="llama",
+            num_hidden_layers=1,
+            activation=affine(DType.int(16), observer=MSEOCTAVObserver, num_bins=32),
+        )
+        wrapper = DummyWrapper(config)
+        for name in ("attn_mask", "attention_mask", "causal_mask"):
+            with self.subTest(name=name):
+                observer = wrapper._make_obs(name)
+                self.assertIsInstance(observer, MinMaxObserver)
+                self.assertEqual(observer.dtype, DType.int(16))
+                self.assertEqual(observer.qscheme, QScheme.PER_TENSOR_SYMM)
+        self.assertIsInstance(wrapper.obs_act_in, MSEOCTAVObserver)
+        with self.assertRaisesRegex(ValueError, "attention mask"):
+            wrapper.qcfg.set_override(
+                "attn_mask", affine(DType.int(8), observer=MSEOCTAVObserver)
+            )
+            wrapper._make_obs("attn_mask")
+
+    def test_selector_and_algorithm_options_validation(self):
+        config = PTQConfig(
+            overrides={"act_in": {"observer": "MSE_OCTAV", "num_bins": 64}}
+        )
+        self.assertIsInstance(DummyWrapper(config).obs_act_in, MSEOCTAVObserver)
+        with self.assertRaisesRegex(TypeError, "alternating_search"):
+            DummyWrapper(
+                PTQConfig(
+                    activation=affine(
+                        DType.int(8), observer=MSEOCTAVObserver, alternating_search=True
+                    )
+                )
+            )

@@ -23,6 +23,7 @@ from tico.quantization.wrapq.observers.ema import EMAObserver
 from tico.quantization.wrapq.observers.identity import IdentityObserver
 from tico.quantization.wrapq.observers.minmax import MinMaxObserver
 from tico.quantization.wrapq.observers.mse import MSEObserver
+from tico.quantization.wrapq.observers.mse_octav import MSEOCTAVObserver
 from tico.quantization.wrapq.observers.mx import MXObserver
 from tico.quantization.wrapq.observers.percentile import PercentileObserver
 from tico.quantization.wrapq.qscheme import QScheme
@@ -33,6 +34,7 @@ _AFFINE_OBSERVER_REGISTRY = {
     "ema": EMAObserver,
     "mse": MSEObserver,
     "dataset_mse": DatasetMSEObserver,
+    "mse_octav": MSEOCTAVObserver,
     "percentile": PercentileObserver,
 }
 
@@ -42,7 +44,7 @@ def _resolve_affine_observer(name: str) -> type[ObserverBase]:
 
     Args:
         name: Observer name such as ``"minmax"``, ``"ema"``, ``"mse"``,
-            ``"dataset_mse"``, or ``"percentile"`` (case-insensitive).
+            ``"dataset_mse"``, ``"mse_octav"``, or ``"percentile"`` (case-insensitive).
 
     Returns:
         The observer class registered under *name*.

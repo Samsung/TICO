@@ -280,9 +280,10 @@ PTQ's compatible GPTQ-imported grids remain supported. Gradient-dependent steps,
 new runtime context production and changing observer inventories are unsupported.
 The decomposed Conv3D wrapper uses lazy sites and rejects runner use; its legacy
 manual path remains available. Built-in PTQ recipes use the adapter integration
-described above. Dataset MSE uses this protocol as described below. OCTAV,
-matmul/output-reconstruction objectives, gradient-aware calibration, adaptive
-alternating search and activation replay caches remain future work.
+described above. Dataset MSE and dataset-wide OCTAV use this protocol as
+described below. Matmul/output-reconstruction objectives, gradient-aware
+calibration, adaptive alternating search and activation replay caches remain
+separate features.
 
 ### Dataset MSE calibration
 
@@ -396,6 +397,85 @@ recalibration; they cannot resume a pass. In-memory deepcopy used by
 
 For an opt-in YAML example, see the
 [recipe observer reference](../examples/configs/README.md#observer-selection-observer).
+
+### Dataset-wide OCTAV calibration
+
+`MSEOCTAVObserver`, selected as `mse_octav`, is an opt-in affine observer. It
+uses two declared steps: `range` fixes the dataset-wide histogram edges, then
+`histogram` replays the observations into those fixed bins and selects clipping
+bounds from the accumulated statistics. Solver iterations use only those small
+statistics; they never open a third data pass. Static-only sources use the
+ordinary static path and never open the dataset. Single-step observers and
+`dataset_mse` may share the same public `calibrate()` call.
+
+```python
+from tico.quantization import prepare, calibrate, convert
+from tico.quantization.config import PTQConfig, affine
+from tico.quantization.wrapq.dtypes import DType
+from tico.quantization.wrapq.observers.mse_octav import MSEOCTAVObserver
+
+config = PTQConfig(
+    activation=affine(DType.int(8), observer=MSEOCTAVObserver, num_bins=2048),
+)
+prepared = prepare(model.eval(), config)
+report = calibrate(prepared, data_factory=make_calibration_data,
+                   forward_fn=run_calibration_sample)
+quantized = convert(prepared)
+```
+
+The observer supports symmetric/asymmetric per-tensor affine policies and the
+existing per-channel weight policies with an explicit `channel_axis`.
+Activation builders still produce per-tensor grids. Role-based builders keep
+attention masks on the existing safe observer; a global OCTAV activation policy
+is not a request to optimize the mask histogram.
+
+Histograms store INT64 counts and actual FP64 sample sums in each bin, plus a
+separate count for exactly zero samples. Bins are left inclusive and right
+exclusive, with the final right endpoint included. Histograms spanning both
+signs have an exact edge at zero and uniform bins within each sign, preventing
+opposite signs from cancelling into a zero conditional mean. During numerical solving a
+nonempty bin is represented by its conditional sample mean; a threshold inside
+a bin therefore classifies that bin's nonzero samples together at their mean.
+This is a histogram approximation of the OCTAV clipping/noise objective. It does
+not guarantee a global optimum of empirical round/clamp MSE. Exact zero mass is
+excluded from symmetric rounding-noise counts.
+
+The scalar iteration follows [Sakr et al., ICML 2022](https://proceedings.mlr.press/v162/sakr22a.html).
+The symmetric scalar iteration uses the actual affine step `scale = c / qmax`,
+so its uniform rounding-noise coefficient is `1 / (12 * qmax**2)`. The negative
+clipping endpoint is `qmin * scale`; signed integer dtypes have one additional
+negative code. Assuming a coefficient solely from bit width would miss these
+affine-grid details. The asymmetric extension is TICO's generalization of OCTAV,
+not the original paper's symmetric algorithm: the two clipping endpoints solve
+a coupled 2×2 system with noise coefficient
+`1 / (12 * (qmax - qmin)**2)` and enforce zero inclusion.
+
+Persistent memory is proportional to channels × bins and independent of dataset
+size. `num_bins` defaults to `2**min(bits + 2, 12)`, and overrides must be
+integers from 2 through 65536, including for INT16.
+`histogram_chunk_size=65536` is a positive integer limiting temporary observation
+blocks. Histogram accumulation and solver arithmetic use FP64 from
+the start, and counts use INT64. Small state follows the observation device;
+no activation, counterpart tensor, autograd graph, model, or replay cache is
+retained. Non-finite data and second-pass values outside the frozen range raise
+errors; bins are neither resized nor silently saturated during replay.
+
+`max_iters=100` (positive integer) and `tolerance=1e-6` (finite, strictly
+between zero and one) control numerical convergence. Tolerance is relative to
+the largest absolute occupied-bin mean after normalization. Scalar fixed-point
+steps use a monotone bracket safeguard; the asymmetric solver accepts stable
+active-set 2×2 solutions or uses coordinate brackets when the system is singular
+or unstable. Exhausted iterations raise a convergence error. Degenerate inputs and
+solver safeguards are deterministic, so constant inputs cannot alternate between
+zero and nonzero clipping solely because the iteration limit changes parity.
+General numerical failures raise diagnostics instead of silently substituting
+MinMax. Clipping selection leaves qparam installation to the existing
+`_statistics_bounds()` → candidate derivation → transactional `convert()` path.
+Repeated derivation does not alter the histogram. Algorithm settings participate
+in policy validation; changing them requires reset and recalibration. Incomplete
+collection blocks conversion. Frozen checkpoints and locked imports preserve the
+normal affine contract; unfrozen explicit checkpoints require reset and a full
+new calibration cycle rather than resuming an intermediate step.
 
 ### Observation sources
 

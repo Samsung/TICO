@@ -505,6 +505,7 @@ Supported observer names (case-insensitive):
 | `minmax` | `MinMaxObserver` (default) | — |
 | `ema` | `EMAObserver` | `momentum` (float, 0–1, default 0.9) |
 | `mse` | `MSEObserver` | `num_grid` (default 80), `num_zp_grid` (default 41), `alternating_search` (default true), `max_alternating_iters` (default 4), `search_chunk_size` (default 1048576) |
+| `mse_octav` | `MSEOCTAVObserver` | `num_bins` (bounded dtype-dependent default), `max_iters` (default 100), `tolerance` (default 1e-6), `histogram_chunk_size` (default 65536) |
 | `dataset_mse` | `DatasetMSEObserver` | `num_grid` (integer ≥ 2, default 80), `search_chunk_size` (positive integer, default 1048576) |
 | `percentile` | `PercentileObserver` | `percentile` (float, default 99.99), `lower_percentile`, `upper_percentile`, `max_samples` (int, default 131072), `samples_per_batch` (int, default 4096), `seed` (int, default 0) |
 
@@ -549,6 +550,28 @@ inputs when calibrating the KV-cache paths.
 
 The `observer` field is only valid for `kind: affine` specs. Using it with
 `kind: mx` or `kind: no_quant` raises `ValueError`.
+
+Dataset OCTAV uses the same affine selector and override parser:
+
+```yaml
+pipeline:
+  - name: ptq
+    activation:
+      kind: affine
+      dtype: int8
+      observer: mse_octav
+      num_bins: 2048
+      max_iters: 100
+      tolerance: 0.000001
+      histogram_chunk_size: 65536
+```
+
+This runs two dataset passes (`range`, `histogram`), or no data pass for
+static-only sources. Automatic mask roles (`attn_mask`, `attention_mask`,
+`causal_mask`) use MinMax with the selected dtype/qscheme; explicitly assigning
+OCTAV to a mask is rejected. Existing `mse` and `dataset_mse` policies are
+unchanged. See [Dataset OCTAV](../../wrapq/README.md#dataset-wide-octav-calibration)
+for histogram approximation, solver and checkpoint policies.
 
 Quantization-spec overrides use **replacement semantics, not partial-update
 semantics.** An override defines a new quantization spec and does not inherit
