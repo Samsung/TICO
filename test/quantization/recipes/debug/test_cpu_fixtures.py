@@ -22,6 +22,7 @@ from pathlib import Path
 import torch
 from tico.quantization import convert, prepare
 from tico.quantization.config import affine
+from tico.quantization.recipes.config import load_recipe_config
 from tico.quantization.recipes.debug.cpu_fixtures import (
     fixture_context,
     qwen_batch,
@@ -30,6 +31,7 @@ from tico.quantization.recipes.debug.cpu_fixtures import (
 from tico.quantization.recipes.debug.cpu_validation import _command
 from tico.quantization.wrapq.dtypes import DType
 from tico.quantization.wrapq.observers.affine_base import AffineObserverBase
+from tico.quantization.wrapq.observers.dataset_mse import DatasetMSEObserver
 from tico.quantization.wrapq.observers.ema import EMAObserver
 from tico.quantization.wrapq.observers.minmax import MinMaxObserver
 
@@ -252,6 +254,114 @@ class TestCPUFixtures(unittest.TestCase):
                 for sample, original in zip(ctx.calibration_inputs, original_inputs):
                     torch.testing.assert_close(sample, original, rtol=0, atol=0)
                 convert(prepared)
+
+    def test_llama_dataset_mse_yaml_replays_connected_prefill_decode_and_freezes(self):
+        ctx = fixture_context("llama")
+        original_inputs = [sample.clone() for sample in ctx.calibration_inputs]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "dataset_mse.yaml"
+            path.write_text(
+                "pipeline:\n"
+                "  - name: ptq\n"
+                "    activation:\n"
+                "      kind: affine\n"
+                "      dtype: int16\n"
+                "      observer: dataset_mse\n"
+                "      num_grid: 4\n"
+                "      search_chunk_size: 127\n"
+                "    decode_calibration_steps: 2\n",
+                encoding="utf-8",
+            )
+            parsed = load_recipe_config(path)
+        stage = dict(ctx.cfg["pipeline"][0], **parsed["pipeline"][0])
+        ctx.cfg["pipeline"] = [stage]
+        original_config = copy.deepcopy(ctx.cfg)
+        prepared = prepare(ctx.model, ctx.adapter.build_ptq_config(ctx, stage))
+        observers = [
+            obs for obs in prepared.modules() if isinstance(obs, DatasetMSEObserver)
+        ]
+        self.assertTrue(observers)
+        self.assertTrue(
+            all(obs.num_grid == 4 and obs.search_chunk_size == 127 for obs in observers)
+        )
+        calls, outputs, candidates = [], [], []
+
+        def record(_module, args, kwargs):
+            ids = kwargs.get("input_ids", args[0] if args else None)
+            calls.append((ids.clone(), kwargs.get("past_key_values")))
+            step = observers[0].active_collection_step
+            assert step is not None
+            if step.name == "candidate_error":
+                candidates.append(
+                    [
+                        tuple(
+                            getattr(obs, key).clone()
+                            for key in (
+                                "candidate_min",
+                                "candidate_max",
+                                "candidate_scale",
+                                "candidate_zp",
+                            )
+                        )
+                        for obs in observers
+                    ]
+                )
+
+        def record_output(_module, _args, output):
+            outputs.append((output.past_key_values, output.logits.detach().clone()))
+
+        before = prepared.register_forward_pre_hook(record, with_kwargs=True)
+        after = prepared.register_forward_hook(record_output)
+        try:
+            report = ctx.adapter.calibrate_prepared_model(ctx, prepared, stage)
+        finally:
+            before.remove()
+            after.remove()
+        self.assertEqual(report.runtime_passes, 2)
+        self.assertEqual([(p.items, p.calls) for p in report.passes], [(2, 2), (2, 2)])
+        self.assertEqual(len(calls), 12)
+        for offset in (0, 3, 6, 9):
+            torch.testing.assert_close(
+                torch.cat([ids for ids, _cache in calls[offset : offset + 3]], -1),
+                original_inputs[(offset // 3) % 2],
+                rtol=0,
+                atol=0,
+            )
+            self.assertIsNone(calls[offset][1])
+            for index in (1, 2):
+                self.assertIs(calls[offset + index][1], outputs[offset + index - 1][0])
+        for index in range(6):
+            torch.testing.assert_close(
+                outputs[index][1], outputs[index + 6][1], rtol=0, atol=0
+            )
+        self.assertEqual(len(candidates), 6)
+        for snapshot in candidates:
+            for obs, values in zip(observers, snapshot):
+                for key, value in zip(
+                    (
+                        "candidate_min",
+                        "candidate_max",
+                        "candidate_scale",
+                        "candidate_zp",
+                    ),
+                    values,
+                ):
+                    torch.testing.assert_close(getattr(obs, key), value, rtol=0, atol=0)
+        completed = [obs for obs in observers if obs.collection_complete]
+        self.assertTrue(completed)
+        for obs in completed:
+            self.assertIsNone(obs.frozen_state)
+            self.assertTrue(torch.isfinite(obs.candidate_sse).all())
+            self.assertTrue((obs.element_count > 0).all())
+        convert(prepared)
+        for obs in completed:
+            scale = obs.require_frozen().scale
+            assert scale is not None
+            self.assertTrue(torch.isfinite(scale).all())
+            self.assertFalse(obs.enabled)
+        self.assertEqual(ctx.cfg, original_config)
+        for sample, original in zip(ctx.calibration_inputs, original_inputs):
+            torch.testing.assert_close(sample, original, rtol=0, atol=0)
 
     def test_llama_rejects_negative_decode_calibration_before_execution(self):
         ctx = fixture_context("llama")

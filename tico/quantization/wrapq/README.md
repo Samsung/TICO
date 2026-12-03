@@ -13,6 +13,8 @@ registration rules live in the [quantization overview](../README.md).
 - [Quantization flow](#2-quantization-flow)
 - [Observer collection steps](#observer-collection-steps)
 - [Calibration runner](#calibration-runner)
+- [Dataset MSE calibration](#dataset-mse-calibration)
+- [Matmul-aware calibration](#matmul-aware-calibration)
 - [Observation sources](#observation-sources)
 - [Wrapper design](#3-wrapper-design)
 - [LLaMA attention and cache](#llama-attention-and-cache)
@@ -275,12 +277,282 @@ collection and block conversion; restoring valid declarations permits a fresh
 retry.
 
 The initial runner supports the WrapQ/PTQ prepared path, not `GPTQQuantizer`.
-PTQ's compatible GPTQ-imported grids remain supported. Gradient-dependent steps,
-new runtime context production and changing observer inventories are unsupported.
+PTQ's compatible GPTQ-imported grids remain supported. Gradient-dependent steps
+and changing observer inventories are unsupported.
 The decomposed Conv3D wrapper uses lazy sites and rejects runner use; its legacy
 manual path remains available. Built-in PTQ recipes use the adapter integration
-described above. Dataset MSE, OCTAV, matmul-aware objectives and gradient execution
-remain separate work.
+described above. Dataset MSE and dataset-wide OCTAV use this protocol as
+described below, as do the supported typed matmul contexts. Gradient-aware
+calibration, adaptive alternating search and activation replay caches remain
+separate features.
+
+### Dataset MSE calibration
+
+`DatasetMSEObserver` is an opt-in affine observer selected as `dataset_mse` in
+recipes. Existing `MSEObserver` and `observer: mse` keep their batch-local search,
+defaults and checkpoint contract. The policies differ when observations span
+several batches:
+
+| Observer | Search and multi-batch objective |
+|---|---|
+| `mse` | Searches each batch separately, then takes the interval union of selected clipping bounds. The union is not a dataset-wide MSE optimum. |
+| `dataset_mse` | Builds candidates once from the whole calibration range, then selects the candidate with minimum accumulated squared error over all observed elements, independently per channel. |
+
+Dataset MSE declares two collection steps with no context or gradient
+requirements:
+
+1. `range` accumulates raw min/max over all observations and creates the fixed
+   candidate set only at the end of the step.
+2. `candidate_error` evaluates those same candidates over replayed observations.
+   It accumulates `SSE[c, k] += sum((x[c] - fake_quant(x[c], k)) ** 2)` and element
+   counts per channel. Each element has equal weight, including across uneven
+   batches, prefill/decode calls and repeated observations. Summing batch mean
+   errors with equal batch weights would optimize a different objective.
+
+Candidate 0 preserves the raw dataset MinMax bounds. The remaining `num_grid`
+proposals use the first scale search of `MSEObserver`: zero-anchor the complete
+range and shrink its guarded base scale by `j / num_grid` for
+`j = 1, ..., num_grid`. Symmetric proposals use zero-point zero; asymmetric
+proposals derive and clamp their zero-points from the proposal scale and the
+complete range. Bounds are converted to their storage dtype/device before
+deriving the effective affine grid, including the affine scale floor and
+near-degenerate-range rules. Candidate 0 is kept separately because the
+`alpha = 1` proposal need not reproduce MinMax for constant or tiny ranges.
+
+The second step never changes ranges, bounds, grids or candidate order. The
+first candidate wins exact ties, preserving MinMax on a tie. Selected bounds
+are kept exactly as evaluated; converting a winning scale/zero-point back into
+new bounds could change its grid. Collection finishes the winning statistics
+without installing qparams. `convert()` derives and validates all required
+observers before transactional freezing through the normal affine path.
+
+Supported settings are per-tensor/per-channel and symmetric/asymmetric affine
+schemes; wrapper/backend restrictions on activation granularity still apply.
+The public search settings are:
+
+| Setting | Meaning |
+|---|---|
+| `num_grid=80` | Number of scale proposals in addition to MinMax; integer at least 2. No alternating or zero-point-neighborhood refinement is performed. |
+| `search_chunk_size=1048576` | Positive integer budget for candidate-error tensor elements. Row, channel and candidate chunks respect it even when channels × candidates exceeds the budget. It changes memory use and reduction order, not the objective. |
+
+The observer retains only range, candidate bounds/grids, SSE, counts and selected
+bounds, with state proportional to channels × candidates. It retains no
+activation tensors, context, autograd graphs or replay cache. Squared errors and
+sums use FP64 accumulation, including for FP16/BF16 inputs, while candidate
+evaluation follows the stored affine grid and actual fake-quantization policy.
+Batch/chunk splits can introduce small floating-point reduction differences;
+bitwise equality is not promised. Non-finite inputs or invalid accumulated error
+fail with a diagnostic rather than dropping elements or selecting a default.
+
+At numerical observation entry, range and search buffers follow the observation's
+device without changing their storage dtypes. This also supports preparing a model
+that is already on CUDA: no second model device move is needed. Fixed grids and
+FP64 SSE stay together during scoring, avoiding explicit device transfers inside
+the candidate/row loops. A later observation on another device moves the small
+state at entry while preserving accumulated statistics.
+
+Use the shared runner so runtime activations receive the two replay passes:
+
+```python
+from tico.quantization import prepare, calibrate, convert
+from tico.quantization.config import PTQConfig, affine
+from tico.quantization.wrapq.dtypes import DType
+from tico.quantization.wrapq.observers.dataset_mse import DatasetMSEObserver
+
+ptq_config = PTQConfig(
+    activation=affine(
+        DType.int(16),
+        observer=DatasetMSEObserver,
+        num_grid=80,
+        search_chunk_size=1 << 20,
+    ),
+)
+prepared = prepare(model.eval(), ptq_config)
+report = calibrate(
+    prepared,
+    data_factory=make_calibration_data,
+    forward_fn=run_calibration_sample,
+)
+quantized = convert(prepared)
+```
+
+The factory and callback must replay equivalent samples and model execution,
+including fresh sample-local caches. Built-in recipe adapters already supply
+this replay; selecting the observer adds no calibration phase settings. Runtime
+activations normally require two passes. Compatible static sources are observed
+directly once in each local step without a model forward; a static-only run
+does not call the dataset factory or forward callback. Independent single-pass
+observers can share the first runtime pass and then stop numerical collection.
+Locked imported qparams retain precedence and shape validation.
+
+This search minimizes calibration SSE over its finite candidate set, not over
+all possible affine grids. Its error is no worse than candidate 0 on the same
+calibration data with the same fake-quantization policy; downstream task quality
+requires separate evaluation. Range-only or incomplete error collection cannot
+freeze a required observer, and no-data required observers cannot manufacture
+valid qparams. Reset clears all algorithm state for a new cycle. Frozen
+checkpoints and compatible locked imports retain the existing restore contract.
+Active or completed-but-unfrozen explicit checkpoints require reset and full
+recalibration; they cannot resume a pass. In-memory deepcopy used by
+`convert(..., inplace=False)` preserves live collection state.
+
+For an opt-in YAML example, see the
+[recipe observer reference](../examples/configs/README.md#observer-selection-observer).
+
+### Dataset-wide OCTAV calibration
+
+`MSEOCTAVObserver`, selected as `mse_octav`, is an opt-in affine observer. It
+uses two declared steps: `range` fixes the dataset-wide histogram edges, then
+`histogram` replays the observations into those fixed bins and selects clipping
+bounds from the accumulated statistics. Solver iterations use only those small
+statistics; they never open a third data pass. Static-only sources use the
+ordinary static path and never open the dataset. Single-step observers and
+`dataset_mse` may share the same public `calibrate()` call.
+
+```python
+from tico.quantization import prepare, calibrate, convert
+from tico.quantization.config import PTQConfig, affine
+from tico.quantization.wrapq.dtypes import DType
+from tico.quantization.wrapq.observers.mse_octav import MSEOCTAVObserver
+
+config = PTQConfig(
+    activation=affine(DType.int(8), observer=MSEOCTAVObserver, num_bins=2048),
+)
+prepared = prepare(model.eval(), config)
+report = calibrate(prepared, data_factory=make_calibration_data,
+                   forward_fn=run_calibration_sample)
+quantized = convert(prepared)
+```
+
+The observer supports symmetric/asymmetric per-tensor affine policies and the
+existing per-channel weight policies with an explicit `channel_axis`.
+Activation builders still produce per-tensor grids. Role-based builders keep
+attention masks on the existing safe observer; a global OCTAV activation policy
+is not a request to optimize the mask histogram.
+
+Histograms store INT64 counts and actual FP64 sample sums in each bin, plus a
+separate count for exactly zero samples. Bins are left inclusive and right
+exclusive, with the final right endpoint included. Histograms spanning both
+signs have an exact edge at zero and uniform bins within each sign, preventing
+opposite signs from cancelling into a zero conditional mean. During numerical solving a
+nonempty bin is represented by its conditional sample mean; a threshold inside
+a bin therefore classifies that bin's nonzero samples together at their mean.
+This is a histogram approximation of the OCTAV clipping/noise objective. It does
+not guarantee a global optimum of empirical round/clamp MSE. Exact zero mass is
+excluded from symmetric rounding-noise counts.
+
+The scalar iteration follows [Sakr et al., ICML 2022](https://proceedings.mlr.press/v162/sakr22a.html).
+The symmetric scalar iteration uses the actual affine step `scale = c / qmax`,
+so its uniform rounding-noise coefficient is `1 / (12 * qmax**2)`. The negative
+clipping endpoint is `qmin * scale`; signed integer dtypes have one additional
+negative code. Assuming a coefficient solely from bit width would miss these
+affine-grid details. The asymmetric extension is TICO's generalization of OCTAV,
+not the original paper's symmetric algorithm: the two clipping endpoints solve
+a coupled 2×2 system with noise coefficient
+`1 / (12 * (qmax - qmin)**2)` and enforce zero inclusion.
+
+Persistent memory is proportional to channels × bins and independent of dataset
+size. `num_bins` defaults to `2**min(bits + 2, 12)`, and overrides must be
+integers from 2 through 65536, including for INT16.
+`histogram_chunk_size=65536` is a positive integer limiting temporary observation
+blocks. Histogram accumulation and solver arithmetic use FP64 from
+the start, and counts use INT64. Small state follows the observation device;
+no activation, counterpart tensor, autograd graph, model, or replay cache is
+retained. Non-finite data and second-pass values outside the frozen range raise
+errors; bins are neither resized nor silently saturated during replay.
+
+`max_iters=100` (positive integer) and `tolerance=1e-6` (finite, strictly
+between zero and one) control numerical convergence. Tolerance is relative to
+the largest absolute occupied-bin mean after normalization. Scalar fixed-point
+steps use a monotone bracket safeguard; the asymmetric solver accepts stable
+active-set 2×2 solutions or uses coordinate brackets when the system is singular
+or unstable. Exhausted iterations raise a convergence error. Degenerate inputs and
+solver safeguards are deterministic, so constant inputs cannot alternate between
+zero and nonzero clipping solely because the iteration limit changes parity.
+General numerical failures raise diagnostics instead of silently substituting
+MinMax. Clipping selection leaves qparam installation to the existing
+`_statistics_bounds()` → candidate derivation → transactional `convert()` path.
+Repeated derivation does not alter the histogram. Algorithm settings participate
+in policy validation; changing them requires reset and recalibration. Incomplete
+collection blocks conversion. Frozen checkpoints and locked imports preserve the
+normal affine contract; unfrozen explicit checkpoints require reset and a full
+new calibration cycle rather than resuming an intermediate step.
+
+### Matmul-aware calibration
+
+`MSEMatMulObserver` (`mse_matmul`) and `MSEBatchedMatMulObserver`
+(`mse_batched_matmul`) reuse Dataset MSE's fixed, dataset-wide affine candidates.
+The `range` step freezes the candidate grids, including the existing MinMax grid.
+The `candidate_error` replay sums output reconstruction SSE for every candidate;
+the minimum total wins, with the first candidate (MinMax) retained on exact ties.
+They support per-tensor symmetric/asymmetric activation grids. `num_grid` and
+`search_chunk_size` have the same validation and defaults as Dataset MSE.
+
+| Wrapper site | Selector | Borrowed counterpart | Reconstruction loss |
+|---|---|---|---|
+| `QuantLinear.act_in` | `mse_matmul` | Current `module.weight[O,K]` | `sum((E @ W.T)**2)` for `X[...,K]` |
+| Llama `present_key` | `mse_batched_matmul` | Corresponding post-RoPE query | Sum of `Q @ E_K.T` SSE over batches, KV heads and their query heads |
+| Llama `present_value` | `mse_batched_matmul` | Corresponding attention probabilities | Sum of `P @ E_V` SSE over batches, KV heads and their query heads |
+
+Here `E = X - Q_candidate(X)` uses the actual affine fake-quantization kernel,
+including rounding, clamp, zero point and output dtype. The direct matmuls keep
+all cross terms, rather than reducing the loss to diagonal element weights.
+Key reconstruction measures the local QK product; it does not directly optimize
+error through the complete softmax operation. One per-tensor scale/zero point is
+selected even though the loss covers multiple heads. A zero or rank-deficient
+counterpart remains valid and gives deterministic ties.
+
+The frozen payload classes in [`matmul_context.py`](observers/matmul_context.py)
+make operand orientation explicit. `LinearInputContext(weight)` is carried under
+`linear_matmul`. `AttentionKeyContext(query, kv_rep)` and
+`AttentionValueContext(probabilities, kv_rep)` use `attention_matmul` with
+canonical K/V `[B,Hkv,Tkv,D]`, Q `[B,Hkv*kv_rep,Tq,D]`, and
+P `[B,Hkv*kv_rep,Tq,Tkv]`. `kv_rep` must be a positive integer; batch and head
+mapping must match exactly. Implicit counterpart broadcasting is unsupported.
+Decode `Tq=1<Tkv` is supported. Missing or mismatched payloads, ranks,
+contraction extents, devices and non-finite operands raise diagnostics. Sources
+advertise only the context kinds actually supplied; unsupported sites fail
+preflight before reset or replay.
+
+Both Llama layouts support prefill and connected decode. The unrolled layout
+collects one canonical `[B,1,Tkv,D]` operand per KV head, pairing all of its query
+heads at once. K collection uses post-RoPE Q. V collection waits until the actual
+P is available with every past-plus-current `Tkv` column. Only an active
+context-requiring calibration step changes collection timing. Ordinary observers
+keep their collection multiplicity and quantized execution keeps its existing
+quantization locations. `new_k/new_v` retain their separate storage grids.
+Linear output/weight, storage K/V, RoPE and masks are unsupported matmul sites.
+Gemma and Qwen attention context producers are outside this feature's scope.
+
+Reconstruction arithmetic and accumulated SSE use FP64. Scoring multiplies
+matrix tiles containing multiple activation and counterpart rows. When the
+contracted width fits `search_chunk_size`, each full-width residual row block is
+fake-quantized once per candidate and reused across every output/query tile and
+GQA replica. A Linear weight or per-batch/KV-head counterpart group that fits the
+budget is converted to FP64 once for the current observation; larger operands
+are converted in bounded slices. If even one full-width residual row exceeds
+the budget, output and contraction axes are tiled, and partial residuals may be
+recomputed for different output tiles. Partial contraction outputs are always
+added before squaring, preserving cross terms. Changing the budget can change
+FP64 reduction order, but does not change the reconstruction objective.
+
+`search_chunk_size` limits the element count of each newly allocated scoring
+work tensor. Borrowed inputs and existing candidate/statistic buffers are
+excluded. Multiple work tensors can coexist, so this is neither a byte limit nor
+a total peak-memory guarantee. Persistent statistics are O(candidates),
+independent of dataset size, and no Tkv-by-Tkv Gram is constructed. Counterparts
+and residual reuse are local to the current observation: no activation, Q/P,
+autograd graph, whole model or Gram cache is retained. Context creation is gated
+by the active step and is skipped for completed observers, bypass, imported
+locks and quantized inference.
+
+Use normal baseline observers and apply overrides only to the supported sites;
+see the executable [Python and recipe examples](../examples/configs/README.md#matmul-aware-calibration).
+Automatic mask roles retain MinMax with the selected dtype/qscheme; direct
+matmul mask overrides reject. Conversion, retry, imported qparams, reset and
+checkpoint contracts are the same as Dataset MSE: unfinished collection cannot
+convert; unfrozen explicit checkpoints require fresh calibration, while frozen
+checkpoints and locked GPTQ grids retain their normal affine behavior.
 
 ### Observation sources
 

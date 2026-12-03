@@ -173,7 +173,10 @@ restoration retains its existing reset/recalibration requirements.
 The runner requires a fixed, declared observer/source inventory. Lazy sites such
 as decomposed Conv3D are unsupported and retain their manual workflow. Steps
 requiring gradients or context absent from their actual source delivery path
-reject before collection. Runtime context producers and new calibration algorithms remain separate work.
+reject before collection. Dataset-wide observers such as `dataset_mse` and `mse_octav` declare their
+additional passes through this same protocol; see the
+[WrapQ observer guide](./wrapq/README.md#dataset-wide-octav-calibration) for OCTAV
+selection, supported policies, and numerical approximations.
 Built-in PTQ recipes use this runner through their adapters; see
 [recipe calibration](./recipes/README.md#built-in-ptq-calibration) for replay
 ownership and model-specific behavior.

@@ -504,7 +504,42 @@ Supported observer names (case-insensitive):
 |---|---|---|
 | `minmax` | `MinMaxObserver` (default) | — |
 | `ema` | `EMAObserver` | `momentum` (float, 0–1, default 0.9) |
+| `mse` | `MSEObserver` | `num_grid` (default 80), `num_zp_grid` (default 41), `alternating_search` (default true), `max_alternating_iters` (default 4), `search_chunk_size` (default 1048576) |
+| `mse_matmul` | `MSEMatMulObserver` | `num_grid`, `search_chunk_size` (Dataset MSE defaults); Linear `act_in` only |
+| `mse_batched_matmul` | `MSEBatchedMatMulObserver` | Same kwargs; Llama compute `present_key` / `present_value` only |
+| `mse_octav` | `MSEOCTAVObserver` | `num_bins` (bounded dtype-dependent default), `max_iters` (default 100), `tolerance` (default 1e-6), `histogram_chunk_size` (default 65536) |
+| `dataset_mse` | `DatasetMSEObserver` | `num_grid` (integer ≥ 2, default 80), `search_chunk_size` (positive integer, default 1048576) |
 | `percentile` | `PercentileObserver` | `percentile` (float, default 99.99), `lower_percentile`, `upper_percentile`, `max_samples` (int, default 131072), `samples_per_batch` (int, default 4096), `seed` (int, default 0) |
+
+Dataset MSE is opt-in; existing presets and `mse` retain their behavior:
+
+```yaml
+pipeline:
+  - name: ptq
+    activation:
+      kind: affine
+      dtype: int16
+      observer: dataset_mse
+      num_grid: 80
+      search_chunk_size: 1048576
+```
+
+With `int16` and an omitted qscheme, activation inference selects per-tensor
+symmetric quantization. Python uses
+`affine(DType.int(16), observer=DatasetMSEObserver, num_grid=80)` with the class
+imported from `tico.quantization.wrapq.observers.dataset_mse`. Observer path
+overrides use the same name and kwargs through the existing resolver.
+
+`mse` searches each batch and unions the selected clipping bounds. `dataset_mse`
+first collects the whole range, then replays the same calibration execution to
+sum every element's squared error for a fixed candidate set. It normally needs
+two runtime passes; static-only sources need no model forward or dataset pass.
+Built-in adapters own sample-local prefill/decode/cache state and the runner
+owns replay scheduling. Final qparams freeze in `convert()`. No new stage or
+phase fields are needed. `dataset_mse` does not accept legacy MSE alternating
+search settings. See [Dataset MSE calibration](../../wrapq/README.md#dataset-mse-calibration)
+for candidate policy, FP64 accumulation, memory budget, finite-search limits and
+the reset/recalibrate requirement for unfrozen explicit checkpoints.
 
 `PercentileObserver` supports per-tensor quantization only. When using
 explicit `lower_percentile`/`upper_percentile`, the qscheme must be asymmetric.
@@ -517,6 +552,94 @@ inputs when calibrating the KV-cache paths.
 
 The `observer` field is only valid for `kind: affine` specs. Using it with
 `kind: mx` or `kind: no_quant` raises `ValueError`.
+
+Dataset OCTAV uses the same affine selector and override parser:
+
+```yaml
+pipeline:
+  - name: ptq
+    activation:
+      kind: affine
+      dtype: int8
+      observer: mse_octav
+      num_bins: 2048
+      max_iters: 100
+      tolerance: 0.000001
+      histogram_chunk_size: 65536
+```
+
+This runs two dataset passes (`range`, `histogram`), or no data pass for
+static-only sources. Automatic mask roles (`attn_mask`, `attention_mask`,
+`causal_mask`) use MinMax with the selected dtype/qscheme; explicitly assigning
+OCTAV to a mask is rejected. Existing `mse` and `dataset_mse` policies are
+unchanged. See [Dataset OCTAV](../../wrapq/README.md#dataset-wide-octav-calibration)
+for histogram approximation, solver and checkpoint policies.
+
+#### Matmul-aware calibration
+
+Matmul-aware calibration uses per-site overrides while the normal activation
+policy continues to cover outputs, storage grids, RoPE and masks. The runnable
+[`llama_matmul_ptq_only.yaml`](./llama_matmul_ptq_only.yaml) preset uses existing
+named specs and selectors to target decoder Linear inputs and Llama attention
+compute operands on CPU, including connected prefill/decode. It uses the normal
+model/dataset loaders; the synthetic CPU tests require no remote downloads.
+For a single layer the equivalent PTQ stage fragment is:
+
+```yaml
+pipeline:
+  - name: ptq
+    activation: int16
+    linear_weight: uint8
+    decode_calibration_steps: 2
+    raw_overrides:
+      model.layers.0.self_attn.q_proj.act_in:
+        kind: affine
+        dtype: int8
+        observer: mse_matmul
+        num_grid: 8
+      model.layers.0.self_attn.present_key:
+        kind: affine
+        dtype: int8
+        observer: mse_batched_matmul
+        num_grid: 8
+      model.layers.0.self_attn.present_value:
+        kind: affine
+        dtype: int8
+        observer: mse_batched_matmul
+        num_grid: 8
+```
+
+A complete synthetic Python example for Linear inputs is:
+
+```python
+import torch
+from torch import nn
+from tico.quantization import prepare, calibrate, convert
+from tico.quantization.config import PTQConfig, affine
+from tico.quantization.wrapq.dtypes import DType
+from tico.quantization.wrapq.observers.mse_matmul import MSEMatMulObserver
+
+torch.manual_seed(0)
+model = nn.Linear(4, 2, bias=False).eval()
+config = PTQConfig(activation=affine(DType.int(8)))
+config.set_override("act_in", affine(
+    DType.int(8), observer=MSEMatMulObserver, num_grid=8,
+))
+samples = [torch.randn(2, 4), torch.randn(3, 4)]
+prepared = prepare(model, config)
+report = calibrate(prepared, data_factory=lambda: iter(samples),
+                   forward_fn=lambda module, sample: module(sample))
+assert report.runtime_passes == 2
+quantized = convert(prepared)
+```
+
+These selectors require the public `calibrate()` two-pass workflow. A global
+matmul-aware activation policy also selects unsupported sites and is rejected
+by source preflight. Automatic mask roles retain MinMax with the selected
+dtype/qscheme; explicit matmul-aware mask overrides reject. Both observers
+require per-tensor qparams. See the [WrapQ contract](../../wrapq/README.md#matmul-aware-calibration)
+for the output reconstruction objectives, typed borrowed context, supported
+layouts, memory policy and limitations.
 
 Quantization-spec overrides use **replacement semantics, not partial-update
 semantics.** An override defines a new quantization spec and does not inherit
