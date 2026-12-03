@@ -465,6 +465,45 @@ class TestActorderPrecision(unittest.TestCase):
         self.assertEqual(perm_a.tolist(), [0, 2, 1])
         self.assertNotEqual(perm_a.tolist(), perm_b.tolist())
 
+    def test_bucket_helper_scale_ref_ignores_synthetic_patch_values(self):
+        # Dead columns are patched to diag == 1 before bucketing. With the
+        # default (implicit) scale reference the synthetic 1 dominates the
+        # grid and collapses live columns 4x apart into one bucket...
+        patched = torch.tensor([1e-4, 4e-4, 1.0])
+        default_grid = _bucket_actorder_diag(patched, 1e-3)
+        self.assertEqual(default_grid[0].item(), default_grid[1].item())
+        # ...while measuring the grid on the live (pre-patch) values keeps
+        # them in distinct buckets and leaves the dead-column key untouched.
+        live = torch.tensor([1e-4, 4e-4])
+        bucketed = _bucket_actorder_diag(patched, 1e-3, scale_ref=live)
+        self.assertGreater(bucketed[1].item(), bucketed[0].item())
+        self.assertAlmostEqual(bucketed[2].item(), 1.0, delta=1e-5)
+        # An empty reference (all columns dead) leaves the diagonal unchanged.
+        self.assertTrue(
+            torch.equal(
+                _bucket_actorder_diag(patched, 1e-3, scale_ref=torch.tensor([])),
+                patched,
+            )
+        )
+
+    def test_bucketed_sort_bucket_scale_excludes_dead_column_patch(self):
+        # Regression (reviewer example): live columns 1e-4 vs 4e-4 (4x apart)
+        # plus dead columns patched to 1. The bucket size must be measured on
+        # the live diagonal (4e-4 * 1e-3 = 4e-7), so the live columns keep
+        # their relative order instead of collapsing into one grid bucket.
+        diag = [1e-4, 4e-4, 0.0, 0.0]
+        perm, recorded = self._run_fasterquant_and_spy_argsort(
+            diag, actorder_precision=1e-3
+        )
+        # Dead columns (patched to 1) sort first in index order; live columns
+        # follow in descending original order (4e-4 before 1e-4). Without the
+        # pre-patch scale reference the live pair ties at bucket 0 and the
+        # stable sort yields [2, 3, 0, 1].
+        self.assertEqual(perm.tolist(), [2, 3, 1, 0])
+        perm_call = [c for c in recorded if c[1].get("descending") is True][0]
+        keys = perm_call[0][0]
+        self.assertGreater(keys[1].item(), keys[0].item())
+
 
 class TestManifestAndPlumbing(unittest.TestCase):
     def setUp(self):
