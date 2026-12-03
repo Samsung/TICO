@@ -122,10 +122,10 @@ class Gemma4GPTQConfig(GPTQConfig):
         super().validate()
 
         # The stage-walking Gemma4 quantizer runs its own vendored GPTQ
-        # implementation and never forwards the stabilizer knobs to
-        # configure()/fasterquant(), so a non-default value would be silently
-        # ignored. Reject instead of silently ignoring.
-        self._reject_stabilizer_knobs(
+        # implementation and never forwards the stabilizer knobs or
+        # chunk_size to configure()/fasterquant(), so a non-default value
+        # would be silently ignored. Reject instead of silently ignoring.
+        self._reject_unsupported_knobs(
             "Gemma4 GPTQ",
             "Stabilizer options are only applied by the classic GPTQConfig "
             "quantizer.",

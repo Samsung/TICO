@@ -94,6 +94,16 @@ class GPTQConfig(BaseConfig):
     # 1e-5 is the recommended opt-in setting.
     mse_tolerance: float = 0.0
 
+    # Number of grid points processed simultaneously in the batched
+    # iterate_GPTQ grid search used by mse="mse_for_gptq"/"smse_for_gptq".
+    # Larger values are faster on GPU at the cost of memory (peak extra
+    # ~ chunk_size x rows x cols x 2 float tensors); 1 is closest to the
+    # original sequential grid search. The winner selection is unchanged by
+    # this knob. Applies only to the classic GPTQConfig path;
+    # `UniversalGPTQConfig`, `Gemma4GPTQConfig`, and `Qwen3VLGPTQConfig`
+    # reject non-default values.
+    chunk_size: int = 64
+
     # GPTQ.fasterquant params (algorithm hyperparams)
     percdamp: float = 0.01
     groupsize: int = -1
@@ -139,6 +149,10 @@ class GPTQConfig(BaseConfig):
             raise ValueError(
                 f"mse_tolerance must be in [0, 1). got {self.mse_tolerance}"
             )
+        if isinstance(self.chunk_size, bool) or not isinstance(self.chunk_size, int):
+            raise TypeError(f"chunk_size must be int. got {type(self.chunk_size)}")
+        if self.chunk_size <= 0:
+            raise ValueError(f"chunk_size must be positive. got {self.chunk_size}")
         if self.actorder_precision is not None:
             # `<= 0.0` alone lets NaN and +inf through; +inf additionally
             # turns the bucketing grid into NaN sort keys even for a finite
@@ -151,13 +165,14 @@ class GPTQConfig(BaseConfig):
                     f"None. got {self.actorder_precision}"
                 )
 
-    def _reject_stabilizer_knobs(self, quantizer_label: str, guidance: str) -> None:
-        """Reject non-default stabilizer knobs unsupported by this config.
+    def _reject_unsupported_knobs(self, quantizer_label: str, guidance: str) -> None:
+        """Reject non-default knobs unsupported by this config.
 
-        ``mse_tolerance`` and ``actorder_precision`` are only applied by the
-        classic ``GPTQConfig``/``GPTQQuantizer`` path. Subclasses whose
-        quantizer drops these fields must call this from ``validate()`` so an
-        explicitly set option fails loudly instead of being silently ignored.
+        ``mse_tolerance``, ``actorder_precision`` and ``chunk_size`` are only
+        applied by the classic ``GPTQConfig``/``GPTQQuantizer`` path.
+        Subclasses whose quantizer drops these fields must call this from
+        ``validate()`` so an explicitly set option fails loudly instead of
+        being silently ignored.
         """
         if self.mse_tolerance != 0.0:
             raise ValueError(
@@ -169,6 +184,11 @@ class GPTQConfig(BaseConfig):
                 f"actorder_precision is not supported by the "
                 f"{quantizer_label} quantizer. got {self.actorder_precision}. "
                 f"{guidance}"
+            )
+        if self.chunk_size != 64:
+            raise ValueError(
+                f"chunk_size is not supported by the {quantizer_label} "
+                f"quantizer. got {self.chunk_size}. {guidance}"
             )
 
 
@@ -272,13 +292,14 @@ class UniversalGPTQConfig(GPTQConfig):
         # First validate parent class
         super().validate()
 
-        # The universal executor drops both stabilizer knobs before they can
-        # reach the GPTQ implementation (GPTQProtocol has no parameters for
-        # them), so a non-default value would be silently ignored even though
-        # the default factory instantiates the classic GPTQ class that does
-        # support them. Reject instead of silently ignoring; remove this guard
-        # once GPTQProtocol carries the parameters through.
-        self._reject_stabilizer_knobs(
+        # The universal executor drops these knobs before they can reach the GPTQ
+        # implementation (its quantizer.configure() call forwards neither the
+        # stabilizer knobs nor chunk_size, and GPTQProtocol has no parameters
+        # for them), so a non-default value would be silently ignored even
+        # though the default factory instantiates the classic GPTQ class that
+        # does support them. Reject instead of silently ignoring; remove this
+        # guard once GPTQProtocol carries the parameters through.
+        self._reject_unsupported_knobs(
             "universal GPTQ", "Use GPTQConfig for the classic quantizer."
         )
 

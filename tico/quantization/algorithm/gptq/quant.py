@@ -21,7 +21,9 @@
 import torch
 import torch.nn as nn
 
-from tico.quantization.algorithm.fpi_gptq.util import iterate_GPTQ
+from tico.quantization.algorithm.fpi_gptq.util import (
+    iterate_GPTQ_batched,
+)
 
 
 def quantize(x, scale, zero, maxq):
@@ -40,6 +42,9 @@ class Quantizer(nn.Module):
         # Default preserves the strict `err < best` grid-search comparison;
         # configure() may raise it to make the winner noise-robust.
         self.mse_tolerance = 0.0
+        # Default matches configure(); only the batched GPTQ-adjusted grid
+        # search (mse="mse_for_gptq"/"smse_for_gptq") reads this knob.
+        self.chunk_size = 64
 
     def configure(
         self,
@@ -53,6 +58,7 @@ class Quantizer(nn.Module):
         trits=False,
         sensitivity=None,
         mse_tolerance=0.0,
+        chunk_size=64,
     ):
         self.maxq = torch.tensor(2**bits - 1)
         self.perchannel = perchannel
@@ -63,6 +69,10 @@ class Quantizer(nn.Module):
         self.maxshrink = maxshrink
         self.sensitivity = sensitivity
         self.mse_tolerance = mse_tolerance
+        # Number of grid points processed simultaneously by the batched
+        # iterate_GPTQ grid search (mse_for_gptq / smse_for_gptq).  Larger
+        # values improve GPU utilisation at the cost of memory.
+        self.chunk_size = chunk_size
         if trits:
             self.maxq = torch.tensor(-1)
 
@@ -298,6 +308,15 @@ class Quantizer(nn.Module):
     def _optimize_gptq_adjusted(self, x, Hinv, sensitivity, xmin, xmax):
         """Optimize scale and zero using GPTQ-aware MSE/SMSE grid search.
 
+        All grid points share the same ``x`` and ``Hinv`` — only ``scale``
+        and ``zero`` differ — so the whole grid is evaluated by a single
+        :func:`iterate_GPTQ_batched` call (grid processed in chunks of
+        ``self.chunk_size``), replacing the original per-grid-point
+        :func:`iterate_GPTQ` loop.  The per-grid errors are then reduced in
+        grid order through ``_update_best_params``, which keeps the winner
+        selection — including the ``mse_tolerance`` semantics and the
+        first-wins tie-breaking — identical to the sequential grid search.
+
         Args:
             x: Prepared tensor
             Hinv: Inverse Hessian matrix
@@ -306,28 +325,56 @@ class Quantizer(nn.Module):
             xmax: Maximum values per channel
         """
         num_of_iters = 15
+        dev = x.device
+        n_grid = int(self.maxshrink * self.grid)
+        if n_grid <= 0:
+            return
 
-        def compute_error(x, scale1, zero1):
-            q, pre_q = iterate_GPTQ(
-                scale1.unsqueeze(1),
-                zero1.unsqueeze(1),
-                self.maxq,
-                x,
-                Hinv,
-                max_num_of_iters=num_of_iters,
-            )
-            if sensitivity is not None:
-                assert self.mse == "smse_for_gptq"
-                err = ((q - x) ** 2) * sensitivity.to(q.device)
-            else:
-                assert self.mse == "mse_for_gptq"
-                err = ((q - pre_q) / torch.diag(Hinv)) ** 2
+        # Build the exact grid sequence of _grid_search:
+        # p = 1 - i / self.grid, scale1/zero1 = _compute_shrink_params(p, ...).
+        scale_rows = []
+        zero_rows = []
+        for i in range(n_grid):
+            p = 1 - i / self.grid
+            scale1, zero1 = self._compute_shrink_params(p, xmin, xmax)
+            scale_rows.append(scale1)
+            zero_rows.append(zero1)
+        scale_all = torch.stack(scale_rows)  # [n_grid, channels]
+        zero_all = torch.stack(zero_rows)  # [n_grid, channels]
 
-            err = err
-            err = torch.sum(err, 1)
-            return err
+        # Batched GPTQ iteration over the whole grid.
+        # Returns: q_all, pre_q_all of shape [n_grid, channels, columns].
+        q_all, pre_q_all = iterate_GPTQ_batched(
+            scale_all.unsqueeze(2),  # [n_grid, channels, 1]
+            zero_all.unsqueeze(2),  # [n_grid, channels, 1]
+            self.maxq,
+            x,
+            Hinv,
+            max_num_of_iters=num_of_iters,
+            chunk_size=self.chunk_size,
+        )
 
-        self._grid_search(x, xmin, xmax, compute_error)
+        # Per-grid-point, per-channel error: [n_grid, channels].  Same
+        # formulas as the original sequential compute_error.
+        if sensitivity is not None:
+            assert self.mse == "smse_for_gptq"
+            err = ((q_all - x.unsqueeze(0)) ** 2) * sensitivity.to(q_all.device)
+            err_all = torch.sum(err, 2)
+        else:
+            assert self.mse == "mse_for_gptq"
+            err = ((q_all - pre_q_all) / torch.diag(Hinv)) ** 2
+            err_all = torch.sum(err, 2)
+
+        # In-order reduction: iterate grid points in the original order so
+        # that the tolerance-aware winner selection of _update_best_params
+        # (including ties) matches the sequential path exactly.
+        best = torch.full([x.shape[0]], float("inf"), device=dev)
+        for i in range(n_grid):
+            best = self._update_best_params(best, err_all[i], scale_all[i], zero_all[i])
+
+        del q_all, pre_q_all, err, err_all, scale_all, zero_all, best
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
 
     def quantize(self, x):
         if self.ready():
