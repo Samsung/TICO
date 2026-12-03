@@ -85,10 +85,11 @@ class GPTQConfig(BaseConfig):
     # Relative tolerance for the MSE grid-search winner. A candidate
     # scale/zero replaces the incumbent only if its error is relatively
     # better by more than this margin (`err < best * (1 - mse_tolerance)`).
-    # Grid points that are within float noise of each other (e.g. due to
-    # batch-size-dependent Hessian rounding) then keep the first winner
-    # instead of letting noise flip the result, making runs reproducible
-    # across batch sizes/devices and keeping the GPTQ cache stable.
+    # This reduces sensitivity to small numerical perturbations during
+    # winner selection, but does not guarantee identical selected candidates,
+    # quantization parameters, or quantized weights across runs, batch sizes,
+    # or devices: candidates near the replacement threshold may still change
+    # the selection outcome.
     # Default 0.0 reproduces the strict `err < best` comparison exactly;
     # 1e-5 is the recommended opt-in setting.
     mse_tolerance: float = 0.0

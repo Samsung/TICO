@@ -215,10 +215,10 @@ class Quantizer(nn.Module):
             Updated best error values
         """
         if self.mse_tolerance > 0.0:
-            # Relative tolerance: a candidate only wins if it beats the
-            # current best by more than mse_tolerance (relatively). This
-            # prevents tiny float noise (e.g. from batch-size-dependent
-            # Hessian rounding) from flipping the winning scale/zero.
+            # Require more than mse_tolerance relative improvement over the
+            # incumbent. This reduces sensitivity to numerical perturbations,
+            # but candidates near the replacement threshold may still change
+            # the selected scale/zero.
             tmp = err < best * (1.0 - self.mse_tolerance)
         else:
             tmp = err < best
