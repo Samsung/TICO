@@ -18,6 +18,7 @@ from typing import Any, cast, Mapping, Optional, Type
 from tico.quantization.config.utils import auto_qscheme_for, dtype_is_unsigned
 from tico.quantization.wrapq.dtypes import DType
 from tico.quantization.wrapq.observers.base import ObserverBase
+from tico.quantization.wrapq.observers.dataset_mse import DatasetMSEObserver
 from tico.quantization.wrapq.observers.ema import EMAObserver
 from tico.quantization.wrapq.observers.identity import IdentityObserver
 from tico.quantization.wrapq.observers.minmax import MinMaxObserver
@@ -31,6 +32,7 @@ _AFFINE_OBSERVER_REGISTRY = {
     "minmax": MinMaxObserver,
     "ema": EMAObserver,
     "mse": MSEObserver,
+    "dataset_mse": DatasetMSEObserver,
     "percentile": PercentileObserver,
 }
 
@@ -39,8 +41,8 @@ def _resolve_affine_observer(name: str) -> type[ObserverBase]:
     """Resolve an affine observer name to its class.
 
     Args:
-        name: Observer name such as ``"minmax"``, ``"ema"``, ``"mse"``, or
-            ``"percentile"`` (case-insensitive).
+        name: Observer name such as ``"minmax"``, ``"ema"``, ``"mse"``,
+            ``"dataset_mse"``, or ``"percentile"`` (case-insensitive).
 
     Returns:
         The observer class registered under *name*.

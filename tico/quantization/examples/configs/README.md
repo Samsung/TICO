@@ -504,7 +504,39 @@ Supported observer names (case-insensitive):
 |---|---|---|
 | `minmax` | `MinMaxObserver` (default) | — |
 | `ema` | `EMAObserver` | `momentum` (float, 0–1, default 0.9) |
+| `mse` | `MSEObserver` | `num_grid` (default 80), `num_zp_grid` (default 41), `alternating_search` (default true), `max_alternating_iters` (default 4), `search_chunk_size` (default 1048576) |
+| `dataset_mse` | `DatasetMSEObserver` | `num_grid` (integer ≥ 2, default 80), `search_chunk_size` (positive integer, default 1048576) |
 | `percentile` | `PercentileObserver` | `percentile` (float, default 99.99), `lower_percentile`, `upper_percentile`, `max_samples` (int, default 131072), `samples_per_batch` (int, default 4096), `seed` (int, default 0) |
+
+Dataset MSE is opt-in; existing presets and `mse` retain their behavior:
+
+```yaml
+pipeline:
+  - name: ptq
+    activation:
+      kind: affine
+      dtype: int16
+      observer: dataset_mse
+      num_grid: 80
+      search_chunk_size: 1048576
+```
+
+With `int16` and an omitted qscheme, activation inference selects per-tensor
+symmetric quantization. Python uses
+`affine(DType.int(16), observer=DatasetMSEObserver, num_grid=80)` with the class
+imported from `tico.quantization.wrapq.observers.dataset_mse`. Observer path
+overrides use the same name and kwargs through the existing resolver.
+
+`mse` searches each batch and unions the selected clipping bounds. `dataset_mse`
+first collects the whole range, then replays the same calibration execution to
+sum every element's squared error for a fixed candidate set. It normally needs
+two runtime passes; static-only sources need no model forward or dataset pass.
+Built-in adapters own sample-local prefill/decode/cache state and the runner
+owns replay scheduling. Final qparams freeze in `convert()`. No new stage or
+phase fields are needed. `dataset_mse` does not accept legacy MSE alternating
+search settings. See [Dataset MSE calibration](../../wrapq/README.md#dataset-mse-calibration)
+for candidate policy, FP64 accumulation, memory budget, finite-search limits and
+the reset/recalibrate requirement for unfrozen explicit checkpoints.
 
 `PercentileObserver` supports per-tensor quantization only. When using
 explicit `lower_percentile`/`upper_percentile`, the qscheme must be asymmetric.
