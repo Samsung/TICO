@@ -21,6 +21,7 @@ except ModuleNotFoundError:
 
 install_optional_dependency_stubs()
 
+import copy
 import json
 import os
 import tempfile
@@ -33,6 +34,7 @@ from unittest.mock import patch
 import torch
 
 from tico.quantization import convert, prepare
+from tico.quantization.config import no_quant, PTQConfig
 from tico.quantization.recipes.adapters import get_adapter
 from tico.quantization.recipes.adapters.gemma4_assistant import (
     _load_causal_lm,
@@ -42,6 +44,8 @@ from tico.quantization.recipes.adapters.gemma4_assistant import (
 from tico.quantization.recipes.config import load_recipe_config
 from tico.quantization.recipes.context import RecipeContext
 from tico.quantization.wrapq.dtypes import DType
+from tico.quantization.wrapq.observers.base import CollectionStep
+from tico.quantization.wrapq.observers.minmax import MinMaxObserver
 from tico.quantization.wrapq.wrappers.gemma4_assistant.static_inputs import (
     GEMMA4_ASSISTANT_CORE_INPUT_NAMES,
     GEMMA4_ASSISTANT_CORE_OUTPUT_NAMES,
@@ -113,6 +117,24 @@ class _RecordingAutoClass:
         if self.error is not None:
             raise self.error
         return self.result
+
+
+class _TwoStepAssistantRange(MinMaxObserver):
+    def collection_steps(self):
+        return (CollectionStep("range"), CollectionStep("refine"))
+
+
+class TestGemma4AssistantStaticCalibration(unittest.TestCase):
+    def test_static_only_does_not_load_target_or_require_draft_calls(self):
+        adapter = Gemma4AssistantAdapter()
+        prepared = prepare(torch.nn.Linear(2, 2), PTQConfig(activation=no_quant()))
+        ctx = RecipeContext(cfg={}, adapter=adapter, model=prepared)
+        ctx.tokenizer = types.SimpleNamespace(pad_token_id=0)
+        with patch.object(adapter, "_load_target_model") as load_target:
+            report = adapter.calibrate_prepared_model(ctx, prepared, {})
+        self.assertEqual(report.runtime_passes, 0)
+        load_target.assert_not_called()
+        convert(prepared)
 
 
 class TestGemma4AssistantCausalLMLoader(unittest.TestCase):
@@ -380,6 +402,190 @@ class TestGemma4AssistantAdapterWithTinyModel(unittest.TestCase):
             if hasattr(obs, "has_qparams") and not obs.has_qparams
         ]
         self.assertEqual(missing, [])
+
+    def _runner_ctx(self, *, two_steps=False, evaluation=False):
+        qcfg = self.adapter.build_ptq_config(
+            RecipeContext(cfg={}, adapter=self.adapter, model=self.fp_model),
+            {"activation": "int16", "linear_weight": "uint8"},
+        )
+        prepared = prepare(self.fp_model, qcfg)
+        if two_steps:
+            module = prepared.wrapped.pre_projection.wrapped
+            old = module.obs_act_in
+            module.obs_act_in = _TwoStepAssistantRange(
+                name=old.name,
+                dtype=old.dtype,
+                qscheme=old.qscheme,
+                channel_axis=old.channel_axis,
+            )
+        ctx = RecipeContext(
+            cfg={
+                "calibration": {
+                    "max_new_tokens": 4,
+                    "num_assistant_tokens": 2,
+                    "max_assistant_calls": 3,
+                },
+                "runtime": {"show_progress": False},
+                "evaluation": {"enabled": evaluation},
+            },
+            adapter=self.adapter,
+            model=prepared,
+            calibration_inputs=[
+                {
+                    "input_ids": torch.tensor([[0, token]]),
+                    "attention_mask": torch.tensor([[0, 1]]),
+                }
+                for token in (5, 6, 7)
+            ],
+        )
+        ctx.tokenizer = types.SimpleNamespace(pad_token_id=0, eos_token_id=1)
+        return ctx, prepared
+
+    def test_runner_replays_generation_with_aggregate_cap_and_rng(self):
+        ctx, prepared = self._runner_ctx(two_steps=True, evaluation=True)
+        sample = _make_sample(prepared.wrapped)
+        original_config = prepared.wrapped.generation_config
+        config_before = copy.deepcopy(original_config.to_dict())
+        original_hooks = len(prepared.wrapped._forward_hooks)
+        records = []
+        configs = []
+        rng_states = []
+
+        class Target:
+            def generate(self, *, input_ids, assistant_model, **kwargs):
+                # A genuine wrapped assistant forward, reached indirectly from
+                # the target's generation entrypoint. Sampling is pass-local.
+                value = torch.rand_like(sample["inputs_embeds"])
+                records.append((input_ids.clone(), value.clone()))
+                rng_states.append(torch.get_rng_state())
+                configs.append(assistant_model.generation_config.num_assistant_tokens)
+                assistant_model.generation_config.num_assistant_tokens += 1
+                for _ in range(2):
+                    assistant_model(**{**sample, "inputs_embeds": value})
+                return input_ids
+
+        target = Target()
+        ctx.artifacts["gemma4_assistant_target_model"] = target
+        with patch.object(
+            self.adapter, "_load_target_model", return_value=target
+        ) as load:
+            report = self.adapter.calibrate_prepared_model(ctx, prepared, {})
+        self.assertEqual(report.runtime_passes, 2)
+        self.assertEqual([p.calls for p in report.passes], [2, 2])
+        self.assertEqual([p.items for p in report.passes], [2, 2])
+        self.assertEqual(configs, [2, 3, 2, 3])
+        self.assertTrue(torch.equal(torch.get_rng_state(), rng_states[1]))
+        self.assertEqual([ids[0, -1].item() for ids, _ in records], [5, 6, 5, 6])
+        self.assertTrue(torch.equal(records[0][1], records[2][1]))
+        self.assertTrue(torch.equal(records[1][1], records[3][1]))
+        self.assertFalse(torch.equal(records[0][1], records[1][1]))
+        # Two draft forwards per prompt: callback count is intentionally four
+        # while the model is called eight times across both passes.
+        input_site = next(
+            s
+            for s in report.sites
+            if s.observer.endswith("pre_projection.wrapped.obs_act_in")
+        )
+        self.assertEqual([step.observations for step in input_site.steps], [4, 4])
+        one_step_site = next(
+            s
+            for s in report.sites
+            if s.observer.endswith("pre_projection.wrapped.obs_act_out")
+        )
+        self.assertEqual([step.observations for step in one_step_site.steps], [4])
+        load.assert_called_once()
+        self.assertIs(ctx.artifacts["gemma4_assistant_target_model"], target)
+        self.assertIs(prepared.wrapped.generation_config, original_config)
+        self.assertEqual(original_config.to_dict(), config_before)
+        self.assertEqual(len(prepared.wrapped._forward_hooks), original_hooks)
+        convert(prepared)
+
+    def test_runner_single_pass_matches_raw_statistics_and_frozen_grids(self):
+        ctx, prepared = self._runner_ctx()
+        qcfg = self.adapter.build_ptq_config(
+            RecipeContext(cfg={}, adapter=self.adapter, model=self.fp_model),
+            {"activation": "int16", "linear_weight": "uint8"},
+        )
+        manual = prepare(copy.deepcopy(self.fp_model), qcfg)
+        sample = _make_sample(prepared.wrapped)
+        calls = []
+
+        class Target:
+            def generate(self, *, input_ids, assistant_model, **kwargs):
+                calls.append(input_ids.clone())
+                for _ in range(2):
+                    assistant_model(**sample)
+                return input_ids
+
+        with patch.object(self.adapter, "_load_target_model", return_value=Target()):
+            self.adapter.forward_calibration(
+                ctx, manual, ctx.calibration_inputs, desc="manual"
+            )
+            report = self.adapter.calibrate_prepared_model(ctx, prepared, {})
+        self.assertEqual(report.runtime_passes, 1)
+        self.assertEqual(report.passes[0].calls, 2)
+        self.assertEqual([ids[0, -1].item() for ids in calls], [5, 6, 5, 6])
+        manual_observers = dict(manual.wrapped.named_observers())
+        runner_observers = dict(prepared.wrapped.named_observers())
+        self.assertEqual(manual_observers.keys(), runner_observers.keys())
+        for name, actual in runner_observers.items():
+            reference = manual_observers[name]
+            if hasattr(actual, "min_val"):
+                self.assertTrue(torch.equal(actual.min_val, reference.min_val), name)
+                self.assertTrue(torch.equal(actual.max_val, reference.max_val), name)
+        convert(manual)
+        convert(prepared)
+        for name, actual in runner_observers.items():
+            actual_state = actual.frozen_state
+            reference_state = manual_observers[name].frozen_state
+            self.assertEqual(actual.dtype, manual_observers[name].dtype, name)
+            self.assertEqual(actual_state.policy, reference_state.policy, name)
+            for field in ("scale", "zero_point"):
+                actual_value = getattr(actual_state, field)
+                reference_value = getattr(reference_state, field)
+                if actual_value is not None:
+                    self.assertTrue(torch.equal(actual_value, reference_value), name)
+                else:
+                    self.assertIsNone(reference_value, name)
+
+    def test_runner_failure_cleans_resources_and_allows_fresh_retry(self):
+        ctx, prepared = self._runner_ctx(two_steps=True)
+        sample = _make_sample(prepared.wrapped)
+        original_config = prepared.wrapped.generation_config
+        original_hooks = len(prepared.wrapped._forward_hooks)
+
+        class Target:
+            fail = True
+
+            def generate(self, *, input_ids, assistant_model, **kwargs):
+                assistant_model(**sample)
+                if self.fail:
+                    raise ValueError("synthetic generation failure")
+                return input_ids
+
+        target = Target()
+        with patch.object(self.adapter, "_load_target_model", return_value=target):
+            ctx.artifacts["gemma4_assistant_target_model"] = target
+            with self.assertRaisesRegex(RuntimeError, "synthetic generation failure"):
+                self.adapter.calibrate_prepared_model(ctx, prepared, {})
+            self.assertEqual(len(prepared.wrapped._forward_hooks), original_hooks)
+            self.assertIs(prepared.wrapped.generation_config, original_config)
+            self.assertNotIn("gemma4_assistant_target_model", ctx.artifacts)
+            target.fail = False
+            ctx.artifacts["gemma4_assistant_target_model"] = target
+            report = self.adapter.calibrate_prepared_model(ctx, prepared, {})
+        self.assertEqual([p.calls for p in report.passes], [3, 3])
+        self.assertNotIn("gemma4_assistant_target_model", ctx.artifacts)
+        self.assertEqual(len(prepared.wrapped._forward_hooks), original_hooks)
+        convert(prepared)
+
+    def test_runner_runtime_pass_without_draft_calls_is_error(self):
+        ctx, prepared = self._runner_ctx()
+        target = types.SimpleNamespace(generate=lambda **kwargs: None)
+        with patch.object(self.adapter, "_load_target_model", return_value=target):
+            with self.assertRaisesRegex(RuntimeError, "no assistant draft calls"):
+                self.adapter.calibrate_prepared_model(ctx, prepared, {})
+        self.assertEqual(len(prepared.wrapped._forward_hooks), 0)
 
     def test_export_dispatches_sparse_head_and_manifest(self):
         cfg: dict = {

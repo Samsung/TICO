@@ -14,6 +14,7 @@
 
 """Real, download-free CPU coverage of the Qwen adapter/PTQ cache lifecycle."""
 
+import copy
 import unittest
 
 import tico
@@ -22,11 +23,12 @@ import torch
 
 from tico.circle import CircleDocument
 from tico.circle.runtime import CircleReferenceRuntime
-from tico.quantization import prepare
+from tico.quantization import convert, prepare
 from tico.quantization.recipes.debug.cpu_fixtures import fixture_context, qwen_batch
 from tico.quantization.recipes.stages.ptq import PTQStage
 from tico.quantization.wrapq.mode import Mode
 from tico.quantization.wrapq.observers.affine_base import AffineObserverBase
+from tico.quantization.wrapq.observers.base import CollectionStep
 from tico.quantization.wrapq.observers.identity import IdentityObserver
 from tico.quantization.wrapq.observers.minmax import MinMaxObserver
 from tico.quantization.wrapq.wrappers.qwen_vl.quant_text_attention import (
@@ -395,13 +397,126 @@ class TestQwenCacheCoverageCPU(unittest.TestCase):
                 ctx, prepared, {"decode_calibration_steps": -1}
             )
         ctx.calibration_inputs = [{"input_ids": torch.tensor([[5, 120, 121, 124]])}]
-        with self.assertRaisesRegex(ValueError, "trailing text"):
+        with self.assertRaisesRegex(RuntimeError, "trailing text") as error:
             ctx.adapter.calibrate_prepared_model(
                 ctx, prepared, {"decode_calibration_steps": 1}
             )
+        self.assertIsInstance(error.exception.__cause__, ValueError)
         ctx.calibration_inputs = [{"input_ids": torch.arange(9).unsqueeze(0)}]
-        with self.assertRaisesRegex(ValueError, "token budget"):
+        with self.assertRaisesRegex(RuntimeError, "token budget") as error:
             ctx.adapter.calibrate_prepared_model(ctx, prepared, stage)
+        self.assertIsInstance(error.exception.__cause__, ValueError)
+
+    def test_multistep_replays_multimodal_samples_and_connected_cache(self):
+        class CountingObserver(MinMaxObserver):
+            def reset(self):
+                super().reset()
+                self.updates = 0
+
+            def _update_stats(self, value):
+                self.updates += 1
+                super()._update_stats(value)
+
+        class TwoStepObserver(CountingObserver):
+            def collection_steps(self):
+                return (CollectionStep("range"), CollectionStep("refine"))
+
+        ctx = fixture_context("qwen3_vl")
+        stage = ctx.cfg["pipeline"][0]
+        original_inputs = copy.deepcopy(ctx.calibration_inputs)
+        original_config = copy.deepcopy(ctx.cfg)
+        prepared = prepare(ctx.model, ctx.adapter.build_ptq_config(ctx, stage))
+        layer = _attentions(prepared)[0]
+        for attribute, observer_type in (
+            ("obs_new_k", TwoStepObserver),
+            ("obs_new_v", CountingObserver),
+        ):
+            original = getattr(layer, attribute)
+            setattr(
+                layer,
+                attribute,
+                observer_type(
+                    name=original.name,
+                    dtype=original.dtype,
+                    qscheme=original.qscheme,
+                    channel_axis=original.channel_axis,
+                ),
+            )
+        owners = [m for m in prepared.modules() if hasattr(m, "rope_deltas")]
+        states = [(m, torch.tensor([[19]])) for m in owners]
+        for module, state in states:
+            module.rope_deltas = state
+        records = []
+        caches: list[object] = []
+
+        def record(_model, _args, kwargs):
+            cache = kwargs.get("past_key_values")
+            if cache is None:
+                for module, state in states:
+                    self.assertIs(module.rope_deltas, state)
+            else:
+                self.assertIs(cache, caches[-1])
+            records.append(
+                (
+                    {
+                        k: v.clone()
+                        for k, v in kwargs.items()
+                        if isinstance(v, torch.Tensor)
+                    },
+                    0 if cache is None else cache.get_seq_length(),
+                    kwargs["use_cache"],
+                )
+            )
+
+        def returned(_model, _args, output):
+            caches.append(output.past_key_values)
+
+        handles = [
+            prepared.register_forward_pre_hook(record, with_kwargs=True),
+            prepared.register_forward_hook(returned),
+        ]
+        try:
+            report = ctx.adapter.calibrate_prepared_model(ctx, prepared, stage)
+        finally:
+            for handle in handles:
+                handle.remove()
+        self.assertEqual(report.runtime_passes, 2)
+        self.assertEqual([(p.items, p.calls) for p in report.passes], [(2, 2), (2, 2)])
+        self.assertEqual(len(records), 12)
+        self.assertEqual(layer.obs_new_k.updates, 12)
+        self.assertEqual(layer.obs_new_v.updates, 6)
+        self.assertEqual([r[1] for r in records], [0, 6, 7, 0, 6, 7] * 2)
+        self.assertTrue(all(r[2] for r in records))
+        for index, sample in enumerate(ctx.calibration_inputs):
+            calls = records[index * 3 : index * 3 + 3]
+            self.assertTrue(
+                torch.equal(
+                    torch.cat([r[0]["input_ids"] for r in calls], -1),
+                    sample["input_ids"],
+                )
+            )
+            for decode in calls[1:]:
+                self.assertNotIn("pixel_values", decode[0])
+                self.assertNotIn("image_grid_thw", decode[0])
+            if "pixel_values" in sample:
+                self.assertTrue(
+                    torch.equal(calls[0][0]["pixel_values"], sample["pixel_values"])
+                )
+        for first, replay in zip(records[:6], records[6:]):
+            self.assertEqual(first[0].keys(), replay[0].keys())
+            for name in first[0]:
+                torch.testing.assert_close(
+                    first[0][name], replay[0][name], atol=0, rtol=0
+                )
+        for original, actual in zip(original_inputs, ctx.calibration_inputs):
+            self.assertEqual(original.keys(), actual.keys())
+            for name in original:
+                torch.testing.assert_close(original[name], actual[name], atol=0, rtol=0)
+        self.assertEqual(ctx.cfg, original_config)
+        for module, state in states:
+            self.assertIs(module.rope_deltas, state)
+        convert(prepared)
+        self.assertEqual(layer.obs_new_k.require_frozen().provenance, "calibrated")
 
     def test_calibration_restores_request_state_on_error(self):
         ctx = fixture_context("qwen3_vl")
@@ -433,6 +548,9 @@ class TestQwenCacheCoverageCPU(unittest.TestCase):
         for module, state, value in before:
             self.assertIs(module.rope_deltas, state)
             torch.testing.assert_close(module.rope_deltas, value, atol=0, rtol=0)
+        report = ctx.adapter.calibrate_prepared_model(ctx, prepared, stage)
+        self.assertEqual(report.runtime_passes, 1)
+        convert(prepared)
 
 
 if __name__ == "__main__":

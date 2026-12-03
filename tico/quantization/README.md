@@ -173,8 +173,10 @@ restoration retains its existing reset/recalibration requirements.
 The runner requires a fixed, declared observer/source inventory. Lazy sites such
 as decomposed Conv3D are unsupported and retain their manual workflow. Steps
 requiring gradients or context absent from their actual source delivery path
-reject before collection. Runtime context producers, recipe/stage/adapter
-migration, and new calibration algorithms remain separate work.
+reject before collection. Runtime context producers and new calibration algorithms remain separate work.
+Built-in PTQ recipes use this runner through their adapters; see
+[recipe calibration](./recipes/README.md#built-in-ptq-calibration) for replay
+ownership and model-specific behavior.
 
 The legacy workflow remains valid for the default single-step observers:
 

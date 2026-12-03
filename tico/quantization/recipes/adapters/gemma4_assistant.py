@@ -14,6 +14,7 @@
 
 """Recipe adapter for the Gemma4 assistant (MTP draft) family."""
 
+import copy
 import os
 from pathlib import Path
 from typing import Any, cast, Mapping, Protocol, Sequence
@@ -22,6 +23,7 @@ import torch
 import tqdm
 from transformers import AutoTokenizer
 
+from tico.quantization import calibrate, CalibrationReport
 from tico.quantization.config.gemma4_assistant_builders import (
     build_gemma4_assistant_ptq_config,
 )
@@ -398,17 +400,117 @@ class Gemma4AssistantAdapter(ModelAdapter):
         ctx: RecipeContext,
         prepared_model: torch.nn.Module,
         stage_cfg: Mapping[str, Any],
-    ) -> None:
-        """Calibrate a prepared PTQ assistant with real assisted decoding."""
-        try:
-            self.forward_calibration(
-                ctx,
-                prepared_model,
+    ) -> CalibrationReport:
+        """Run each prompt's complete assisted generation in the PTQ runner."""
+        prepared_model.eval()
+        calib = ctx.cfg.get("calibration", {})
+        max_calls = int(calib.get("max_assistant_calls", 384))
+        show_progress = bool(ctx.cfg.get("runtime", {}).get("show_progress", True))
+        pad_token_id = ctx.tokenizer.pad_token_id
+        if pad_token_id is None:
+            pad_token_id = ctx.tokenizer.eos_token_id
+
+        target = None
+        generation_adapter = None
+        original_generation_config = None
+        recorder = None
+        progress = None
+        initial_rng = first_pass_rng = None
+        initial_cuda_rng = first_pass_cuda_rng = None
+        # Only snapshot CUDA state when this recipe actually runs on CUDA.
+        cuda_device = ctx.device if ctx.device.type == "cuda" else None
+
+        def cleanup_pass():
+            nonlocal recorder, progress, generation_adapter
+            if recorder is not None:
+                recorder.remove()
+                recorder = None
+            if progress is not None:
+                progress.close()
+                progress = None
+            if generation_adapter is not None:
+                generation_adapter.assistant.generation_config = (
+                    original_generation_config
+                )
+                generation_adapter = None
+
+        def data_factory():
+            nonlocal target, progress, initial_rng, initial_cuda_rng
+            cleanup_pass()
+            if target is None:
+                target = self._load_target_model(ctx)
+            if initial_rng is None:
+                initial_rng = torch.get_rng_state()
+                if cuda_device is not None:
+                    initial_cuda_rng = torch.cuda.get_rng_state(cuda_device)
+            else:
+                torch.set_rng_state(initial_rng)
+                if initial_cuda_rng is not None:
+                    torch.cuda.set_rng_state(initial_cuda_rng, cuda_device)
+            progress = tqdm.tqdm(
                 ctx.calibration_inputs,
                 desc="Gemma4 assistant PTQ calibration",
+                disable=not show_progress,
+            )
+
+            def prompts():
+                nonlocal first_pass_rng, first_pass_cuda_rng
+                for prompt in progress:
+                    yield prompt
+                    # The cap is aggregate across completed prompts in this pass.
+                    if recorder is not None and recorder.calls >= max_calls:
+                        break
+                calls = recorder.calls if recorder is not None else 0
+                if calls == 0:
+                    raise RuntimeError(
+                        "Assisted-generation calibration produced no assistant draft "
+                        "calls. Check target_model configuration, prompt lengths, and "
+                        "max_new_tokens."
+                    )
+                if first_pass_rng is None:
+                    first_pass_rng = torch.get_rng_state()
+                    if cuda_device is not None:
+                        first_pass_cuda_rng = torch.cuda.get_rng_state(cuda_device)
+                print(f"[Info] Calibrated on {calls} assistant draft call(s).")
+
+            return prompts()
+
+        def forward_fn(prepared, prompt):
+            nonlocal generation_adapter, original_generation_config, recorder
+            if generation_adapter is None:
+                # Generation delegates directly to the quant module inside the
+                # runner-owned prepared root, as in the existing raw hook.
+                generation_adapter = Gemma4AssistantGenerationAdapter(prepared)
+                original_generation_config = generation_adapter.generation_config
+                generation_config = copy.deepcopy(original_generation_config)
+                generation_config.num_assistant_tokens = int(
+                    calib.get("num_assistant_tokens", 6)
+                )
+                generation_config.num_assistant_tokens_schedule = "constant"
+                generation_adapter.assistant.generation_config = generation_config
+                recorder = _AssistantCallRecorder(generation_adapter.assistant)
+            cast(_GreedyTokenGenerator, target).generate(
+                input_ids=prompt["input_ids"].to(ctx.device),
+                attention_mask=prompt["attention_mask"].to(ctx.device),
+                assistant_model=generation_adapter,
+                max_new_tokens=int(calib.get("max_new_tokens", 16)),
+                do_sample=False,
+                pad_token_id=pad_token_id,
+            )
+
+        try:
+            return calibrate(
+                prepared_model, data_factory=data_factory, forward_fn=forward_fn
             )
         finally:
+            # The runner does not promise to exhaust or close a failed iterable.
+            cleanup_pass()
+            if first_pass_rng is not None:
+                torch.set_rng_state(first_pass_rng)
+                if first_pass_cuda_rng is not None:
+                    torch.cuda.set_rng_state(first_pass_cuda_rng, ctx.device)
             if not ctx.cfg.get("evaluation", {}).get("enabled", False):
+                target = None
                 self._release_target_model(ctx)
 
     # --- PTQ config ----------------------------------------------------------

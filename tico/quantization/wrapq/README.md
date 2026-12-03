@@ -160,6 +160,9 @@ to [`calibration.py`](./calibration.py). Observers own local step transitions an
 statistics; they do not iterate datasets, execute models, or schedule each other.
 The [public guide](../README.md#calibration-runner) specifies callback signatures,
 replay responsibilities, report fields, and the runnable synthetic example.
+Built-in PTQ recipes provide replayable samples and model-specific execution
+through adapters; see the [recipe guide](../recipes/README.md#built-in-ptq-calibration).
+Observer scheduling remains here, and qparam finalization remains in `convert()`.
 
 The runner reuses the lifecycle ownership/capability inventory through plain
 containers, transparent wrappers and shared registrations. Lifecycle boundaries
@@ -275,8 +278,9 @@ The initial runner supports the WrapQ/PTQ prepared path, not `GPTQQuantizer`.
 PTQ's compatible GPTQ-imported grids remain supported. Gradient-dependent steps,
 new runtime context production and changing observer inventories are unsupported.
 The decomposed Conv3D wrapper uses lazy sites and rejects runner use; its legacy
-manual path remains available. Recipe/stage/adapter integration belongs to PR3;
-Dataset MSE, OCTAV, matmul-aware objectives and gradient execution are later work.
+manual path remains available. Built-in PTQ recipes use the adapter integration
+described above. Dataset MSE, OCTAV, matmul-aware objectives and gradient execution
+remain separate work.
 
 ### Observation sources
 

@@ -20,7 +20,7 @@ import torch
 import tqdm
 from transformers import AutoProcessor
 
-from tico.quantization import convert, prepare
+from tico.quantization import calibrate, CalibrationReport, convert, prepare
 from tico.quantization.config.gemma4_builders import build_gemma4_ptq_config
 from tico.quantization.config.gemma4_gptq import Gemma4GPTQConfig
 from tico.quantization.recipes.adapters.base import ModelAdapter
@@ -585,55 +585,65 @@ class Gemma4Adapter(ModelAdapter):
         ctx: RecipeContext,
         prepared_model: torch.nn.Module,
         stage_cfg: Mapping[str, Any],
-    ) -> None:
-        """Collect PTQ statistics with prefill and exactly D cached forwards."""
+    ) -> CalibrationReport:
+        """Collect PTQ statistics, replaying each connected prefill/decode sample."""
         decode_steps = self._ptq_decode_calibration_steps(ctx, stage_cfg)
-        if not decode_steps:
-            self.forward_calibration(
-                ctx,
-                prepared_model,
+        prepared_model.eval()
+        iterator = None
+
+        def data_factory():
+            nonlocal iterator
+            if iterator is not None:
+                iterator.close()
+            iterator = tqdm.tqdm(
                 ctx.calibration_inputs,
                 desc="Gemma4 PTQ calibration",
+                disable=not ctx.cfg.get("runtime", {}).get("show_progress", True),
             )
-            return
-        prepared_model.eval()
-        iterator = tqdm.tqdm(
-            ctx.calibration_inputs,
-            desc="Gemma4 PTQ calibration",
-            disable=not ctx.cfg.get("runtime", {}).get("show_progress", True),
-        )
-        with torch.no_grad():
-            for batch in iterator:
-                inputs, lengths, last = self._decode_calibration_inputs(
-                    ctx, move_to_device(batch, ctx.device), decode_steps, prepared_model
-                )
-                outputs = prepared_model(**inputs)
-                prefill_length = inputs["input_ids"].shape[1]
-                cache = self._calibration_cache(outputs, prefill_length)
-                rows = torch.arange(lengths.shape[0], device=lengths.device)
-                next_ids = outputs.logits[rows, last.squeeze(-1)].argmax(
-                    -1, keepdim=True
-                )
-                mask = inputs["attention_mask"]
-                # Decode only text IDs: the wrapper recomputes new-token PLE.
-                # Vision inputs and shared-KV scratch state belong to prefill/
-                # one forward respectively and must not cross these calls.
-                for step in range(decode_steps):
-                    mask = torch.cat((mask, torch.ones_like(mask[:, :1])), dim=-1)
-                    decode_inputs: dict[str, Any] = {
-                        "input_ids": next_ids,
-                        "attention_mask": mask,
-                        "position_ids": lengths + step,
-                        "past_key_values": cache,
-                        "use_cache": True,
-                        "return_dict": True,
-                    }
-                    for key in ("mm_token_type_ids", "token_type_ids"):
-                        if inputs.get(key) is not None:
-                            decode_inputs[key] = torch.zeros_like(inputs[key][:, :1])
-                    outputs = prepared_model(**decode_inputs)
-                    cache = self._calibration_cache(outputs, prefill_length + step + 1)
-                    next_ids = outputs.logits[:, -1].argmax(-1, keepdim=True)
+            return iter(iterator)
+
+        def forward_fn(prepared, batch):
+            batch = move_to_device(batch, ctx.device)
+            if not decode_steps:
+                # Retain the prefill-only input/cache policy from the raw hook.
+                prepared(**batch)
+                return
+            inputs, lengths, last = self._decode_calibration_inputs(
+                ctx, batch, decode_steps, prepared
+            )
+            outputs = prepared(**inputs)
+            prefill_length = inputs["input_ids"].shape[1]
+            cache = self._calibration_cache(outputs, prefill_length)
+            rows = torch.arange(lengths.shape[0], device=lengths.device)
+            next_ids = outputs.logits[rows, last.squeeze(-1)].argmax(-1, keepdim=True)
+            mask = inputs["attention_mask"]
+            # Decode only text IDs: the wrapper recomputes new-token PLE.
+            # Vision inputs and shared-KV scratch state belong to prefill/
+            # one forward respectively and must not cross these calls.
+            for step in range(decode_steps):
+                mask = torch.cat((mask, torch.ones_like(mask[:, :1])), dim=-1)
+                decode_inputs: dict[str, Any] = {
+                    "input_ids": next_ids,
+                    "attention_mask": mask,
+                    "position_ids": lengths + step,
+                    "past_key_values": cache,
+                    "use_cache": True,
+                    "return_dict": True,
+                }
+                for key in ("mm_token_type_ids", "token_type_ids"):
+                    if inputs.get(key) is not None:
+                        decode_inputs[key] = torch.zeros_like(inputs[key][:, :1])
+                outputs = prepared(**decode_inputs)
+                cache = self._calibration_cache(outputs, prefill_length + step + 1)
+                next_ids = outputs.logits[:, -1].argmax(-1, keepdim=True)
+
+        try:
+            return calibrate(
+                prepared_model, data_factory=data_factory, forward_fn=forward_fn
+            )
+        finally:
+            if iterator is not None:
+                iterator.close()
 
     def build_ptq_config(self, ctx: RecipeContext, stage_cfg: Mapping[str, Any]):
         """Build the Gemma4 E2B/E4B PTQConfig from recipe stage settings."""
