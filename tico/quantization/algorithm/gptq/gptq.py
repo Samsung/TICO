@@ -169,7 +169,12 @@ def _bucket_actorder_diag(
 
     Values closer than ``max(diag_H).abs() * actorder_precision`` collapse onto
     a common grid so that a subsequent stable sort resolves near-tied columns
-    by natural index instead of by float noise. If the grid is not strictly
+    by natural index instead of by float noise. This reduces sensitivity to
+    numerical perturbations; it does not guarantee identical permutations:
+    values close to a bucket boundary can still change buckets under tiny
+    perturbations, and the grid scale depends on ``max(diag_H).abs()``, so a
+    change in that maximum can re-order otherwise unchanged columns. If the
+    grid is not strictly
     positive (degenerate all-zero or non-finite diagonal), bucketing is
     undefined and the diagonal is returned unchanged, which keeps the stable
     sort deterministic. ``GPTQ.fasterquant`` patches dead columns to
@@ -381,8 +386,10 @@ class GPTQ:
                 # before sorting so that differences smaller than
                 # max(diag(H)) * actorder_precision are treated as noise, and
                 # sort stably so near-tied columns keep their natural index
-                # order. This makes the actorder permutation deterministic
-                # across batch sizes/devices.
+                # order. This reduces the sensitivity of the actorder
+                # permutation to numerical perturbations across batch
+                # sizes/devices without guaranteeing identical permutations
+                # (see _bucket_actorder_diag).
                 diag_H = _bucket_actorder_diag(diag_H, actorder_precision)
                 perm = torch.argsort(diag_H, descending=True, stable=True)
             else:

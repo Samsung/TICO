@@ -428,6 +428,31 @@ class TestActorderPrecision(unittest.TestCase):
             [0, 1, 2, 3],
         )
 
+    def test_bucketing_reduces_sensitivity_without_guaranteeing_identity(
+        self,
+    ):
+        # Documented limitation (reviewer example): bucketing is a
+        # sensitivity reduction, not a cross-run identity guarantee. Values
+        # near a bucket boundary can land in different buckets, and because
+        # the grid scale is max(diag) * precision, a tiny perturbation of the
+        # maximum alone can change the permutation of untouched columns.
+        precision = 1e-3
+        diag_a = torch.tensor([1.0, 0.5004999, 0.5005001])
+        diag_b = torch.tensor([1.000001, 0.5004999, 0.5005001])
+
+        perm_a = torch.argsort(
+            _bucket_actorder_diag(diag_a, precision), descending=True, stable=True
+        )
+        perm_b = torch.argsort(
+            _bucket_actorder_diag(diag_b, precision), descending=True, stable=True
+        )
+
+        # The max-perturbed grid merges the near-tie into one bucket (stable
+        # sort keeps index order), while the unperturbed grid splits it.
+        self.assertEqual(perm_b.tolist(), [0, 1, 2])
+        self.assertEqual(perm_a.tolist(), [0, 2, 1])
+        self.assertNotEqual(perm_a.tolist(), perm_b.tolist())
+
 
 class TestManifestAndPlumbing(unittest.TestCase):
     def setUp(self):

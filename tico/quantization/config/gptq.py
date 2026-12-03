@@ -102,9 +102,12 @@ class GPTQConfig(BaseConfig):
     # activation-ordering sort. When set, `diag(H)` values are rounded to a
     # grid of `max(diag(H)) * actorder_precision` and the columns are sorted
     # with a stable descending argsort, so near-tied columns are ordered by
-    # their natural index instead of by float noise. This makes the actorder
-    # permutation deterministic across batch sizes/devices. Default None
-    # keeps the exact previous sort. Inert unless `actorder` is enabled.
+    # their natural index instead of by float noise. This reduces the
+    # sensitivity of the actorder permutation to numerical perturbations
+    # across batch sizes/devices but does not guarantee identical
+    # permutations: values near a bucket boundary can still change buckets,
+    # and the grid depends on `max(diag(H))`. Default None keeps the exact
+    # previous sort. Inert unless `actorder` is enabled.
     actorder_precision: float | None = None
 
     # use this option to stabilize GPTQ for deep models
