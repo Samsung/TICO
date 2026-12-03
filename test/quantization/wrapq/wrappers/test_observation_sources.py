@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import copy
 import unittest
 from unittest.mock import patch
 
@@ -142,7 +143,7 @@ class TestObservationSources(unittest.TestCase):
                 self.assertIs(wrapper._mode, Mode.CALIB)
                 self.assertIsNone(observer.frozen_state)
 
-    def test_completed_shape_delivery_preserves_empty_and_frozen_gates(self):
+    def test_completed_shape_delivery_preserves_empty_gate(self):
         wrapper = self._completed_channel_wrapper()
         observer = wrapper.obs_act
         empty = torch.empty(3, 0)
@@ -150,17 +151,44 @@ class TestObservationSources(unittest.TestCase):
         self.assertIs(wrapper(empty, context={}), empty)
         self.assertEqual(observer.derive_candidate().observed_shape, (2, 2))
 
+    def test_frozen_shape_delivery_validates_without_changing_state(self):
+        wrapper = self._completed_channel_wrapper()
+        observer = wrapper.obs_act
         observer.compute_qparams()
-        frozen = observer.require_frozen()
-        incompatible = torch.zeros(3, 2)
-        self.assertIs(wrapper(incompatible, context={}), incompatible)
-        self.assertEqual(observer.require_frozen().observed_shape, (2, 2))
+        before = copy.deepcopy(observer.state_dict())
+        count = observer.step_observations
+
+        # Compatible non-channel dimensions may change, including to empty,
+        # without replacing the frozen shape or collecting numerical data.
+        for shape in ((2, 3), (2, 0)):
+            with self.subTest(shape=shape):
+                compatible = torch.full(shape, 100.0)
+                self.assertIs(wrapper(compatible, context={}), compatible)
+        # Authoritative per-channel delivery validates rank and channel extent
+        # before the frozen/empty early return.
+        for incompatible_shape in ((3, 2), (2, 2, 1), (3, 0), (2, 0, 1)):
+            with self.subTest(shape=incompatible_shape):
+                with self.assertRaisesRegex(RuntimeError, "act.*channel extent"):
+                    wrapper(torch.zeros(incompatible_shape), context={})
+
+        self.assertEqual(observer.step_observations, count)
+        self.assertTrue(observer.collection_complete)
+        self.assertIsNone(observer.active_collection_step)
+        self.assertIs(wrapper._mode, Mode.CALIB)
+        after = observer.state_dict()
+        before_metadata = before.pop("_extra_state")
+        after_metadata = after.pop("_extra_state")
         torch.testing.assert_close(
-            observer.require_frozen().scale, frozen.scale, rtol=0, atol=0
+            after_metadata.pop("clipping_bounds"),
+            before_metadata.pop("clipping_bounds"),
+            rtol=0,
+            atol=0,
         )
-        torch.testing.assert_close(
-            observer.require_frozen().zero_point, frozen.zero_point, rtol=0, atol=0
-        )
+        self.assertEqual(after_metadata, before_metadata)
+        self.assertEqual(after.keys(), before.keys())
+        for name, value in before.items():
+            self.assertEqual(after[name].dtype, value.dtype, name)
+            self.assertTrue(torch.equal(after[name], value), name)
 
     def test_declaration_resolves_live_parameter_without_registration_or_collection(
         self,
