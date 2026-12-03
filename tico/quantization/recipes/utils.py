@@ -89,7 +89,8 @@ def quant_spec_from_config(
       - scalar dtype/bit-width: affine spec, e.g. ``"int16"`` or ``4``.
       - mapping with ``kind: affine``: affine spec with ``dtype``, optional
         ``qscheme``, optional ``observer`` (``minmax`` | ``ema`` | ``mse`` |
-        ``dataset_mse`` | ``mse_octav`` | ``percentile``), and observer-specific keyword arguments.
+        ``dataset_mse`` | ``mse_octav`` | ``mse_matmul`` | ``mse_batched_matmul`` |
+        ``percentile``), and observer-specific keyword arguments.
       - mapping with ``kind: mx``: MX spec with ``elem_format`` and MX kwargs.
       - mapping with ``kind: no_quant``: disable quantization for the role.
 

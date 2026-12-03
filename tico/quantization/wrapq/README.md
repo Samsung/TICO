@@ -14,6 +14,7 @@ registration rules live in the [quantization overview](../README.md).
 - [Observer collection steps](#observer-collection-steps)
 - [Calibration runner](#calibration-runner)
 - [Dataset MSE calibration](#dataset-mse-calibration)
+- [Matmul-aware calibration](#matmul-aware-calibration)
 - [Observation sources](#observation-sources)
 - [Wrapper design](#3-wrapper-design)
 - [LLaMA attention and cache](#llama-attention-and-cache)
@@ -276,12 +277,12 @@ collection and block conversion; restoring valid declarations permits a fresh
 retry.
 
 The initial runner supports the WrapQ/PTQ prepared path, not `GPTQQuantizer`.
-PTQ's compatible GPTQ-imported grids remain supported. Gradient-dependent steps,
-new runtime context production and changing observer inventories are unsupported.
+PTQ's compatible GPTQ-imported grids remain supported. Gradient-dependent steps
+and changing observer inventories are unsupported.
 The decomposed Conv3D wrapper uses lazy sites and rejects runner use; its legacy
 manual path remains available. Built-in PTQ recipes use the adapter integration
 described above. Dataset MSE and dataset-wide OCTAV use this protocol as
-described below. Matmul/output-reconstruction objectives, gradient-aware
+described below, as do the supported typed matmul contexts. Gradient-aware
 calibration, adaptive alternating search and activation replay caches remain
 separate features.
 
@@ -476,6 +477,69 @@ in policy validation; changing them requires reset and recalibration. Incomplete
 collection blocks conversion. Frozen checkpoints and locked imports preserve the
 normal affine contract; unfrozen explicit checkpoints require reset and a full
 new calibration cycle rather than resuming an intermediate step.
+
+### Matmul-aware calibration
+
+`MSEMatMulObserver` (`mse_matmul`) and `MSEBatchedMatMulObserver`
+(`mse_batched_matmul`) reuse Dataset MSE's fixed, dataset-wide affine candidates.
+The `range` step freezes the candidate grids, including the existing MinMax grid.
+The `candidate_error` replay sums output reconstruction SSE for every candidate;
+the minimum total wins, with the first candidate (MinMax) retained on exact ties.
+They support per-tensor symmetric/asymmetric activation grids. `num_grid` and
+`search_chunk_size` have the same validation and defaults as Dataset MSE.
+
+| Wrapper site | Selector | Borrowed counterpart | Reconstruction loss |
+|---|---|---|---|
+| `QuantLinear.act_in` | `mse_matmul` | Current `module.weight[O,K]` | `sum((E @ W.T)**2)` for `X[...,K]` |
+| Llama `present_key` | `mse_batched_matmul` | Corresponding post-RoPE query | Sum of `Q @ E_K.T` SSE over batches, KV heads and their query heads |
+| Llama `present_value` | `mse_batched_matmul` | Corresponding attention probabilities | Sum of `P @ E_V` SSE over batches, KV heads and their query heads |
+
+Here `E = X - Q_candidate(X)` uses the actual affine fake-quantization kernel,
+including rounding, clamp, zero point and output dtype. The direct matmuls keep
+all cross terms, rather than reducing the loss to diagonal element weights.
+Key reconstruction measures the local QK product; it does not directly optimize
+error through the complete softmax operation. One per-tensor scale/zero point is
+selected even though the loss covers multiple heads. A zero or rank-deficient
+counterpart remains valid and gives deterministic ties.
+
+The frozen payload classes in [`matmul_context.py`](observers/matmul_context.py)
+make operand orientation explicit. `LinearInputContext(weight)` is carried under
+`linear_matmul`. `AttentionKeyContext(query, kv_rep)` and
+`AttentionValueContext(probabilities, kv_rep)` use `attention_matmul` with
+canonical K/V `[B,Hkv,Tkv,D]`, Q `[B,Hkv*kv_rep,Tq,D]`, and
+P `[B,Hkv*kv_rep,Tq,Tkv]`. `kv_rep` must be a positive integer; batch and head
+mapping must match exactly. Implicit counterpart broadcasting is unsupported.
+Decode `Tq=1<Tkv` is supported. Missing or mismatched payloads, ranks,
+contraction extents, devices and non-finite operands raise diagnostics. Sources
+advertise only the context kinds actually supplied; unsupported sites fail
+preflight before reset or replay.
+
+Both Llama layouts support prefill and connected decode. The unrolled layout
+collects one canonical `[B,1,Tkv,D]` operand per KV head, pairing all of its query
+heads at once. K collection uses post-RoPE Q. V collection waits until the actual
+P is available with every past-plus-current `Tkv` column. Only an active
+context-requiring calibration step changes collection timing. Ordinary observers
+keep their collection multiplicity and quantized execution keeps its existing
+quantization locations. `new_k/new_v` retain their separate storage grids.
+Linear output/weight, storage K/V, RoPE and masks are unsupported matmul sites.
+Gemma and Qwen attention context producers are outside this feature's scope.
+
+Candidate SSE accumulates in FP64. Candidate, output, and contraction work is
+blocked according to `search_chunk_size`; partial contraction outputs are added
+before squaring, preserving cross terms. A single scalar/output tile is the
+minimum working unit. Persistent statistics are O(candidates), independent of
+dataset size, and no Tkv-by-Tkv Gram is constructed. Counterparts are borrowed
+only for the current observation: no activation, Q/P, autograd graph, whole model
+or Gram cache is retained. Context creation is gated by the active step and is
+skipped for completed observers, bypass, imported locks and quantized inference.
+
+Use normal baseline observers and apply overrides only to the supported sites;
+see the executable [Python and recipe examples](../examples/configs/README.md#matmul-aware-calibration).
+Automatic mask roles retain MinMax with the selected dtype/qscheme; direct
+matmul mask overrides reject. Conversion, retry, imported qparams, reset and
+checkpoint contracts are the same as Dataset MSE: unfinished collection cannot
+convert; unfrozen explicit checkpoints require fresh calibration, while frozen
+checkpoints and locked GPTQ grids retain their normal affine behavior.
 
 ### Observation sources
 

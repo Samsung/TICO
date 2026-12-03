@@ -318,6 +318,23 @@ class QuantModuleBase(nn.Module, ABC):
         ):
             missing_keys.remove(prefix + "_extra_state")
 
+    def _requires_observation_context(self, obs: ObserverBase, key: str) -> bool:
+        """Whether this call must supply borrowed context to an active step.
+
+        Counterpart construction belongs to the wrapper that owns the arithmetic.
+        Settled, bypassed and authoritative grids need only the usual shape gate.
+        """
+        if (
+            self._mode is not Mode.CALIB
+            or not obs.enabled
+            or not obs.collection_required
+            or obs.authoritative_collection
+            or obs.collection_complete
+        ):
+            return False
+        step = obs.active_collection_step
+        return step is not None and key in step.required_context
+
     def _fq(
         self,
         x: torch.Tensor,
