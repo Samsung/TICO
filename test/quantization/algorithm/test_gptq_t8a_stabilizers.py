@@ -312,8 +312,15 @@ class TestMseTolerance(unittest.TestCase):
             chunk_size=64,
         ):
             n_grid = scale_all.shape[0]
+            base = calls["grid_points"]
             calls["grid_points"] += n_grid
-            err_vals = [errors[j] if j < len(errors) else 5.0 for j in range(n_grid)]
+            # The batched entry point is called once per caller-side chunk
+            # in ascending grid order, so index the scripted errors by the
+            # global grid position, not the position within the chunk.
+            err_vals = [
+                errors[base + j] if base + j < len(errors) else 5.0
+                for j in range(n_grid)
+            ]
             # (qv - 0)^2 summed over the columns must equal err_vals[j],
             # with Hinv = eye so the mse_for_gptq error is plain sum(q^2).
             qv = torch.tensor(err_vals).view(-1, 1, 1) ** 0.5 / x_.shape[1] ** 0.5

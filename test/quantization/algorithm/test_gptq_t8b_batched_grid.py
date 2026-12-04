@@ -29,6 +29,7 @@ Covers:
 """
 
 import unittest
+from unittest import mock
 
 import torch
 
@@ -36,6 +37,7 @@ from tico.quantization.algorithm.fpi_gptq.util import (
     iterate_GPTQ,
     iterate_GPTQ_batched,
 )
+from tico.quantization.algorithm.gptq import quant as quant_module
 from tico.quantization.algorithm.gptq.quant import Quantizer
 from tico.quantization.config.fpi_gptq import FPIGPTQConfig
 from tico.quantization.config.gemma4_gptq import Gemma4GPTQConfig
@@ -285,6 +287,63 @@ class TestGPTQAdjustedWinnerParity(unittest.TestCase):
             results.append((q.scale.clone(), q.zero.clone()))
         self.assertTrue(torch.equal(results[0][0], results[1][0]))
         self.assertTrue(torch.equal(results[0][1], results[1][1]))
+
+
+class TestCallerSideChunking(unittest.TestCase):
+    """`chunk_size` must bound the grid slices handed to the kernel.
+
+    The batched kernel returns whole-grid `[n_grid, channels, columns]`
+    tensors, so `_optimize_gptq_adjusted` has to consume the results one
+    chunk at a time; calling the kernel with the full grid at once would
+    silently make the knob useless for bounding peak memory.
+    """
+
+    def test_kernel_gets_at_most_chunk_size_grid_points(self):
+        torch.manual_seed(0)
+        rows, cols, grid, maxshrink, chunk_size = 4, 8, 100, 0.8, 7
+        n_grid = int(maxshrink * grid)  # 80
+        x = torch.randn(rows, cols)
+        Hinv = _make_spd_inverse(cols)
+        q = _make_quantizer(
+            "mse_for_gptq", chunk_size=chunk_size, grid=grid, maxshrink=maxshrink
+        )
+        q.scale, q.zero, xmin, xmax = q._compute_scale_zero_bounds(x)
+
+        real_iterate = iterate_GPTQ_batched
+        observed = []
+
+        def spy(scale_all, zero_all, *args, **kwargs):
+            observed.append(scale_all.shape[0])
+            return real_iterate(scale_all, zero_all, *args, **kwargs)
+
+        with mock.patch.object(quant_module, "iterate_GPTQ_batched", spy):
+            q._optimize_gptq_adjusted(x, Hinv, None, xmin, xmax)
+
+        # ceil(80 / 7) = 12 calls: 11 full chunks plus a trailing partial.
+        full, rem = divmod(n_grid, chunk_size)
+        self.assertEqual(observed, [chunk_size] * full + ([rem] if rem else []))
+        self.assertEqual(sum(observed), n_grid)
+
+    def test_chunk_size_larger_than_grid_is_single_call(self):
+        torch.manual_seed(0)
+        rows, cols = 4, 8
+        x = torch.randn(rows, cols)
+        Hinv = _make_spd_inverse(cols)
+        q = _make_quantizer("mse_for_gptq", chunk_size=1024)
+        q.scale, q.zero, xmin, xmax = q._compute_scale_zero_bounds(x)
+
+        real_iterate = iterate_GPTQ_batched
+        observed = []
+
+        def spy(scale_all, zero_all, *args, **kwargs):
+            observed.append(scale_all.shape[0])
+            return real_iterate(scale_all, zero_all, *args, **kwargs)
+
+        with mock.patch.object(quant_module, "iterate_GPTQ_batched", spy):
+            q._optimize_gptq_adjusted(x, Hinv, None, xmin, xmax)
+
+        n_grid = int(q.maxshrink * q.grid)
+        self.assertEqual(observed, [n_grid])
 
 
 class TestChunkSizeConfig(unittest.TestCase):
