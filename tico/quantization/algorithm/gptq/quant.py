@@ -21,9 +21,7 @@
 import torch
 import torch.nn as nn
 
-from tico.quantization.algorithm.fpi_gptq.util import (
-    iterate_GPTQ_batched,
-)
+from tico.quantization.algorithm.fpi_gptq.util import iterate_GPTQ_batched
 
 
 def quantize(x, scale, zero, maxq):
