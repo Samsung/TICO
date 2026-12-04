@@ -127,8 +127,7 @@ class Gemma4GPTQConfig(GPTQConfig):
         # would be silently ignored. Reject instead of silently ignoring.
         self._reject_unsupported_knobs(
             "Gemma4 GPTQ",
-            "Stabilizer options are only applied by the classic GPTQConfig "
-            "quantizer.",
+            "These options are only applied by the classic GPTQConfig " "quantizer.",
         )
 
         if self.model_type != "gemma4":

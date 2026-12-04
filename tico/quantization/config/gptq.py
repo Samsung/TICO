@@ -14,7 +14,7 @@
 
 import inspect
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from typing import Any, Callable, TYPE_CHECKING, Union
 
 import torch
@@ -165,31 +165,34 @@ class GPTQConfig(BaseConfig):
                     f"None. got {self.actorder_precision}"
                 )
 
-    def _reject_unsupported_knobs(self, quantizer_label: str, guidance: str) -> None:
+    # Knobs that only the classic GPTQConfig/GPTQQuantizer path applies.
+    _STABILIZER_AND_PERF_KNOBS = ("mse_tolerance", "actorder_precision", "chunk_size")
+
+    def _reject_unsupported_knobs(
+        self,
+        quantizer_label: str,
+        guidance: str,
+        knobs: tuple[str, ...] = _STABILIZER_AND_PERF_KNOBS,
+    ) -> None:
         """Reject non-default knobs unsupported by this config.
 
-        ``mse_tolerance``, ``actorder_precision`` and ``chunk_size`` are only
-        applied by the classic ``GPTQConfig``/``GPTQQuantizer`` path.
-        Subclasses whose quantizer drops these fields must call this from
-        ``validate()`` so an explicitly set option fails loudly instead of
-        being silently ignored.
+        The named ``GPTQConfig`` fields are only applied by the classic
+        ``GPTQConfig``/``GPTQQuantizer`` path (unless a subclass explicitly
+        forwards them). Subclasses whose quantizer drops a field must name
+        it in ``knobs`` when calling this from ``validate()`` so an
+        explicitly set option fails loudly instead of being silently
+        ignored. Each knob is compared against its ``GPTQConfig`` field
+        default so the guard cannot drift when a default changes.
         """
-        if self.mse_tolerance != 0.0:
-            raise ValueError(
-                f"mse_tolerance is not supported by the {quantizer_label} "
-                f"quantizer. got {self.mse_tolerance}. {guidance}"
-            )
-        if self.actorder_precision is not None:
-            raise ValueError(
-                f"actorder_precision is not supported by the "
-                f"{quantizer_label} quantizer. got {self.actorder_precision}. "
-                f"{guidance}"
-            )
-        if self.chunk_size != 64:
-            raise ValueError(
-                f"chunk_size is not supported by the {quantizer_label} "
-                f"quantizer. got {self.chunk_size}. {guidance}"
-            )
+        defaults = {field.name: field.default for field in fields(self)}
+        for knob in knobs:
+            default = defaults[knob]
+            value = getattr(self, knob)
+            if value != default:
+                raise ValueError(
+                    f"{knob} is not supported by the {quantizer_label} "
+                    f"quantizer. got {value}. {guidance}"
+                )
 
 
 @dataclass
