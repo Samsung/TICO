@@ -99,8 +99,8 @@ class GPTQConfig(BaseConfig):
     # Larger values are faster on GPU at the cost of memory (peak extra
     # ~ chunk_size x rows x cols x 2 float tensors); 1 is closest to the
     # original sequential grid search. The winner selection is unchanged by
-    # this knob. Applies only to the classic GPTQConfig path;
-    # `UniversalGPTQConfig`, `Gemma4GPTQConfig`, and `Qwen3VLGPTQConfig`
+    # this knob. Applies to the classic GPTQConfig path (also forwarded by
+    # Qwen3VLGPTQConfig); `UniversalGPTQConfig` and `Gemma4GPTQConfig`
     # reject non-default values.
     chunk_size: int = 64
 
