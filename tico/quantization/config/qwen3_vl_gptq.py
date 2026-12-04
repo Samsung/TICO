@@ -195,11 +195,14 @@ class Qwen3VLGPTQConfig(GPTQConfig):
         # The stage-walking Qwen3-VL quantizer runs its own vendored GPTQ
         # implementation and never forwards the stabilizer knobs to
         # configure()/fasterquant(), so a non-default value would be silently
-        # ignored. Reject instead of silently ignoring.
-        self._reject_stabilizer_knobs(
+        # ignored. Reject instead of silently ignoring. chunk_size is NOT
+        # rejected: the vendored GPTQ shares the core Quantizer, and this
+        # quantizer forwards chunk_size to its configure().
+        self._reject_unsupported_knobs(
             "Qwen3-VL GPTQ",
             "Stabilizer options are only applied by the classic GPTQConfig "
             "quantizer.",
+            knobs=("mse_tolerance", "actorder_precision"),
         )
 
         for dtype_field in ("hessian_dtype", "inp_dtype"):

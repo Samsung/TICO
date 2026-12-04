@@ -1701,6 +1701,7 @@ class Qwen3VLGPTQQuantizer(BaseQuantizer):
                 sym=gptq_conf.symmetric,
                 mse=gptq_conf.mse,
                 sensitivity=cur_sensitivity,
+                chunk_size=gptq_conf.chunk_size,
             )
 
             # GPTQv2: initialize native_inp list if enabled

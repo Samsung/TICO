@@ -280,10 +280,10 @@ class TestMseTolerance(unittest.TestCase):
     def _run_gptq_adjusted_search(self, mse_tolerance, errors):
         """Drive `_optimize_gptq_adjusted` (mse_for_gptq path) with scripted errors.
 
-        `iterate_GPTQ` is patched so the per-grid-point error equals
+        `iterate_GPTQ_batched` is patched so the per-grid-point error equals
         ``errors[i]`` (falling back to 5.0), which pins the winner to a known
-        grid index. The path shares `_grid_search`/`_update_best_params` with
-        the plain MSE search, so the tolerance must apply identically.
+        grid index. The path shares `_update_best_params` with the plain MSE
+        search, so the tolerance must apply identically.
         """
         q = Quantizer()
         q.configure(
@@ -300,20 +300,41 @@ class TestMseTolerance(unittest.TestCase):
         xmax = torch.tensor([0.5])
         Hinv = torch.eye(3)
 
-        calls = {"i": 0}
+        calls = {"grid_points": 0}
 
-        def fake_iterate(scale1, zero1, maxq, x_, Hinv_, max_num_of_iters=15):
-            i = calls["i"]
-            calls["i"] += 1
-            err_val = errors[i] if i < len(errors) else 5.0
-            qv = torch.full(x_.shape, (err_val / x_.shape[1]) ** 0.5)
-            return qv, torch.zeros_like(x_)
+        def fake_iterate_batched(
+            scale_all,
+            zero_all,
+            maxq,
+            x_,
+            Hinv_,
+            max_num_of_iters=15,
+            chunk_size=64,
+        ):
+            n_grid = scale_all.shape[0]
+            base = calls["grid_points"]
+            calls["grid_points"] += n_grid
+            # The batched entry point is called once per caller-side chunk
+            # in ascending grid order, so index the scripted errors by the
+            # global grid position, not the position within the chunk.
+            err_vals = [
+                errors[base + j] if base + j < len(errors) else 5.0
+                for j in range(n_grid)
+            ]
+            # (qv - 0)^2 summed over the columns must equal err_vals[j],
+            # with Hinv = eye so the mse_for_gptq error is plain sum(q^2).
+            qv = torch.tensor(err_vals).view(-1, 1, 1) ** 0.5 / x_.shape[1] ** 0.5
+            q_all = qv.expand(n_grid, x_.shape[0], x_.shape[1]).contiguous()
+            pre_q_all = torch.zeros_like(q_all)
+            return q_all, pre_q_all
 
         q.scale = torch.zeros(1)
         q.zero = torch.zeros(1)
-        with mock.patch.object(quant_module, "iterate_GPTQ", fake_iterate):
+        with mock.patch.object(
+            quant_module, "iterate_GPTQ_batched", fake_iterate_batched
+        ):
             q._optimize_gptq_adjusted(x, Hinv, None, xmin, xmax)
-        self.assertEqual(calls["i"], int(q.maxshrink * q.grid))
+        self.assertEqual(calls["grid_points"], int(q.maxshrink * q.grid))
         return q.scale.item(), q.zero.item()
 
     def test_gptq_adjusted_search_respects_tolerance(self):
