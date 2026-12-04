@@ -87,8 +87,14 @@ def iterate_GPTQ_batched(
         chunk_size:  Number of grid points to process simultaneously.
 
     Returns:
-        ``(cur_Q, cur_weights)`` where both have shape
-        ``[n_grid, channels, columns]``.
+        ``(cur_Q, pre_Q)`` where both have shape
+        ``[n_grid, channels, columns]``: the final quantization of each
+        grid point's iterated weights, and those weights themselves.  Note
+        that the returned tensors span the whole grid: peak memory is
+        O(n_grid * rows * cols) regardless of ``chunk_size``.  Callers that
+        only need a per-grid-point reduction should slice the grid and call
+        this per chunk so the results can be consumed and freed chunk by
+        chunk.
     """
     if chunk_size < 1:
         raise ValueError(f"chunk_size must be >= 1. got {chunk_size}")
