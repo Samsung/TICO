@@ -29,6 +29,7 @@ Covers:
 """
 
 import unittest
+from typing import Any
 from unittest import mock
 
 import torch
@@ -118,16 +119,16 @@ class TestIterateGPTQBatchedParity(unittest.TestCase):
         scale_all = torch.rand(n_grid, rows, 1) * 0.1 + 0.02
         zero_all = torch.randint(0, maxq + 1, (n_grid, rows, 1)).float()
 
-        seq_Q = []
-        seq_W = []
+        seq_Q_parts = []
+        seq_W_parts = []
         for i in range(n_grid):
             q_i, w_i = iterate_GPTQ(
                 scale_all[i], zero_all[i], maxq, W, Hinv, max_num_of_iters=iters
             )
-            seq_Q.append(q_i)
-            seq_W.append(w_i)
-        seq_Q = torch.stack(seq_Q)
-        seq_W = torch.stack(seq_W)
+            seq_Q_parts.append(q_i)
+            seq_W_parts.append(w_i)
+        seq_Q = torch.stack(seq_Q_parts)
+        seq_W = torch.stack(seq_W_parts)
 
         # Chunk sizes: single, small, exact grid size, and one leaving a
         # trailing partial chunk.
@@ -191,7 +192,7 @@ class TestGPTQAdjustedWinnerParity(unittest.TestCase):
         torch.testing.assert_close(xmin, xmin_b)
         torch.testing.assert_close(xmax, xmax_b)
 
-        errs = []
+        errs: list[torch.Tensor] = []
         _sequential_grid_search(q_ref, x, Hinv, sensitivity, xmin, xmax, errs)
         q_bat._optimize_gptq_adjusted(x, Hinv, sensitivity, xmin_b, xmax_b)
         return q_ref, q_bat, x, Hinv, sensitivity, torch.stack(errs), (xmin, xmax)
@@ -362,7 +363,8 @@ class TestChunkSizeConfig(unittest.TestCase):
 
     def test_non_int_raises(self):
         # bool is excluded from the accepted int family.
-        for value in (1.5, "8", None, True, False):
+        bad_values: list[Any] = [1.5, "8", None, True, False]
+        for value in bad_values:
             with self.subTest(value=value):
                 with self.assertRaises(TypeError):
                     GPTQConfig(chunk_size=value).validate()
@@ -399,7 +401,9 @@ class TestFamilyConfigGuards(unittest.TestCase):
         # the GPTQ-adjusted grid search (it uses find_params + a direct
         # iterate_GPTQ call), so no guard is needed there.
         with self.assertRaises(TypeError):
-            FPIGPTQConfig(chunk_size=32)
+            FPIGPTQConfig(  # type: ignore[call-arg] # pylint: disable=unexpected-keyword-arg
+                chunk_size=32,
+            )
 
 
 if __name__ == "__main__":
