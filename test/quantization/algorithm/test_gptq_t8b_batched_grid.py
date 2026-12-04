@@ -33,10 +33,7 @@ from unittest import mock
 
 import torch
 
-from tico.quantization.algorithm.fpi_gptq.util import (
-    iterate_GPTQ,
-    iterate_GPTQ_batched,
-)
+from tico.quantization.algorithm.fpi_gptq.util import iterate_GPTQ, iterate_GPTQ_batched
 from tico.quantization.algorithm.gptq import quant as quant_module
 from tico.quantization.algorithm.gptq.quant import Quantizer
 from tico.quantization.config.fpi_gptq import FPIGPTQConfig
