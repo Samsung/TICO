@@ -19,6 +19,7 @@ NUMPY_TO_TORCH_DTYPE_DICT = {
 
 CIRCLE_TO_TORCH_DTYPE_DICT = {
     circle.TensorType.TensorType.FLOAT32: torch.float32,
+    circle.TensorType.TensorType.UINT4: torch.uint8,
     circle.TensorType.TensorType.UINT8: torch.uint8,
     circle.TensorType.TensorType.INT8: torch.int8,
     circle.TensorType.TensorType.INT16: torch.int16,
