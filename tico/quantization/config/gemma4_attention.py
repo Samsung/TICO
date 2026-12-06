@@ -18,7 +18,7 @@ from typing import Any, cast, Literal, Mapping, Optional
 from tico.quantization.config.ptq import PTQConfig
 
 ExecutionProfile = Literal["reference_eval", "npu_export"]
-AttentionLayout = Literal["batched", "unrolled"]
+AttentionLayout = Literal["batched", "unrolled", "sdpa"]
 RopeConvention = Literal["hf", "pre_negated_sin"]
 
 DEFAULT_EXECUTION_PROFILE: ExecutionProfile = "npu_export"
@@ -43,6 +43,12 @@ class Gemma4TextAttentionOptions:
         ``"batched"`` uses a Hugging Face-like batched GQA graph and is useful
         for reference evaluation. ``"unrolled"`` groups query rows sharing K/V
         in rank-3 QK/PV matmuls and avoids KV-head broadcasting for NPU export.
+        ``"sdpa"`` is an opt-in experimental layout that emits the fused
+        Circle custom operator ``SDPA`` (``docs/sdpa.md``) from token-major
+        Q/K/V. It carries causality and the sliding window as operator
+        attributes, so it accepts no additive mask at export; a ``(B, K)``
+        bool/uint8 keep mask becomes the operator's ``key_valid`` input. It is
+        not part of the canonical ``npu_export`` contract.
     rope : RopeConvention
         ``"hf"`` consumes ordinary sine tables and uses ``[-x2, x1]``.
         ``"pre_negated_sin"`` consumes sine tables with their first half
@@ -189,7 +195,7 @@ def _validate_gemma4_text_attention_options(
     options: Gemma4TextAttentionOptions,
 ) -> None:
     """Validate a fully resolved Gemma4 text-attention option set."""
-    if options.layout not in ("batched", "unrolled"):
+    if options.layout not in ("batched", "unrolled", "sdpa"):
         raise ValueError(f"Unsupported attention layout: {options.layout!r}.")
     if options.rope not in ("hf", "pre_negated_sin"):
         raise ValueError(f"Unsupported RoPE convention: {options.rope!r}.")

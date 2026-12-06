@@ -130,14 +130,10 @@ class CircleReferenceRuntime:
                 f"has {self.program.subgraph_count} subgraphs."
             )
         for operator in self.program.operators:
-            if operator.custom_code:
+            if self.registry.resolve(operator) is None:
+                kind = "custom" if operator.custom_code else "builtin"
                 raise UnsupportedCircleOperatorError(
-                    "Custom operators are not supported by the reference runtime.\n"
-                    f"  at {self.program.describe_operator(operator)}"
-                )
-            if self.registry.get(operator.builtin_code) is None:
-                raise UnsupportedCircleOperatorError(
-                    f"No reference kernel is registered for builtin operator "
+                    f"No reference kernel is registered for {kind} operator "
                     f"{operator.name}.\n  at {self.program.describe_operator(operator)}"
                 )
             if _references_subgraph(operator.options):
@@ -313,10 +309,11 @@ class CircleReferenceRuntime:
         mode: ExecutionMode,
     ) -> None:
         program = self.program
-        kernel = self.registry.get(operator.builtin_code)
+        kernel = self.registry.resolve(operator)
         if kernel is None:
+            kind = "custom" if operator.custom_code else "builtin"
             raise UnsupportedCircleOperatorError(
-                f"No reference kernel is registered for builtin operator "
+                f"No reference kernel is registered for {kind} operator "
                 f"{operator.name}.\n  at {program.describe_operator(operator)}"
             )
         plan = self.rowwise_gather_plans.get(operator.index)

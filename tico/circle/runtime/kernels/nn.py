@@ -632,6 +632,93 @@ def _rms_norm(ctx: KernelContext) -> tuple[np.ndarray, ...]:
     return (result.astype(value.dtype),)
 
 
+def _sdpa(ctx: KernelContext) -> tuple[np.ndarray, ...]:
+    """Execute the custom SDPA operator (token-major fused attention).
+
+    The contract mirrors ``tico.utils.register_custom_op.sdpa_reference``.
+    """
+
+    ctx.require_inputs(3, 4)
+    ctx.require_outputs(1)
+    query, key, value = ctx.input(0), ctx.input(1), ctx.input(2)
+    key_valid = ctx.optional_input(3)
+    for position, operand in enumerate((query, key, value)):
+        if operand.dtype.kind != "f":
+            raise ctx.fail(
+                f"SDPA input {position} must be floating point, found {operand.dtype}."
+            )
+        if operand.ndim != 4:
+            raise ctx.invalid(
+                f"SDPA input {position} must be rank 4 [B, S, H, D], "
+                f"found shape {operand.shape}."
+            )
+    batch, q_len, q_heads, head_dim = query.shape
+    kv_len, kv_heads = key.shape[1], key.shape[2]
+    if (
+        key.shape[0] != batch
+        or key.shape[3] != head_dim
+        or value.shape[:3] != key.shape[:3]
+    ):
+        raise ctx.invalid(
+            "SDPA requires key/value to share [B, Skv, Hkv] and query/key to share "
+            f"B and D; found {query.shape}, {key.shape}, {value.shape}."
+        )
+    if kv_heads == 0 or q_heads % kv_heads != 0:
+        raise ctx.invalid(
+            f"SDPA query heads ({q_heads}) must be a multiple of key/value heads "
+            f"({kv_heads})."
+        )
+    if key_valid is not None and key_valid.shape != (batch, kv_len):
+        raise ctx.invalid(
+            f"SDPA key_valid must have shape ({batch}, {kv_len}), "
+            f"found {key_valid.shape}."
+        )
+
+    options = ctx.custom_options()
+    known = {"scale", "causal", "diagonal_offset", "window", "logits_absmax"}
+    unknown = sorted(set(options) - known)
+    if unknown:
+        raise ctx.fail(f"SDPA does not define the options {unknown}.")
+    scale = float(options.get("scale", 1.0))
+    causal = bool(options.get("causal", False))
+    diagonal_offset = int(options.get("diagonal_offset", 0))
+    window = int(options.get("window", 0))
+    logits_absmax = float(options.get("logits_absmax", 0.0))
+    if window < 0 or (window > 0 and not causal):
+        raise ctx.invalid("SDPA window must be non-negative and requires causal.")
+    if logits_absmax < 0:
+        raise ctx.invalid("SDPA logits_absmax must be non-negative.")
+
+    groups = q_heads // kv_heads
+    query_h = query.astype(np.float64).transpose(0, 2, 1, 3)
+    key_h = np.repeat(key.astype(np.float64).transpose(0, 2, 3, 1), groups, axis=1)
+    value_h = np.repeat(value.astype(np.float64).transpose(0, 2, 1, 3), groups, axis=1)
+    logits = np.matmul(query_h, key_h) * scale
+    if logits_absmax > 0:
+        logits = np.clip(logits, -logits_absmax, logits_absmax)
+
+    allowed = np.ones((batch, 1, q_len, kv_len), dtype=bool)
+    if causal:
+        own = np.arange(q_len)[:, None] + diagonal_offset
+        keys = np.arange(kv_len)[None, :]
+        band = keys <= own
+        if window > 0:
+            band &= keys > own - window
+        allowed = allowed & band
+    if key_valid is not None:
+        allowed = allowed & (key_valid != 0).reshape(batch, 1, 1, kv_len)
+    allowed = np.broadcast_to(allowed, logits.shape)
+
+    peak = np.max(np.where(allowed, logits, -np.inf), axis=-1, keepdims=True)
+    peak = np.where(np.isfinite(peak), peak, 0.0)
+    weights = np.where(allowed, np.exp(logits - peak), 0.0)
+    total = weights.sum(axis=-1, keepdims=True)
+    # A row without any attendable key is defined as zeros.
+    weights = np.divide(weights, total, out=np.zeros_like(weights), where=total > 0)
+    result = np.matmul(weights, value_h).transpose(0, 2, 1, 3)
+    return (np.ascontiguousarray(result).astype(value.dtype),)
+
+
 def register_nn_kernels(registry: KernelRegistry) -> None:
     """Register convolution, pooling, matrix, resize, and normalization kernels."""
 
@@ -646,6 +733,7 @@ def register_nn_kernels(registry: KernelRegistry) -> None:
     registry.register_named("RESIZE_NEAREST_NEIGHBOR", _resize_nearest_neighbor)
     registry.register_named("INSTANCE_NORM", _instance_norm)
     registry.register_named("RMS_NORM", _rms_norm)
+    registry.register_custom("SDPA", _sdpa)
 
 
 __all__ = ["register_nn_kernels"]

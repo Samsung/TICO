@@ -762,8 +762,11 @@ package. The selection never changes based on which packages are installed.
 - Absent optional operands are encoded as tensor index `-1`; kernels that require the
   operand report it. A graph input that is also a graph output is returned as a copy.
 - Inputs are never modified. Repeated `run()` calls share decoded constants and hold no
-  state between calls. Multi-subgraph, control-flow, variable, and custom operators
-  are rejected with `UnsupportedCircleOperatorError`.
+  state between calls. Multi-subgraph, control-flow, and variable operators are
+  rejected with `UnsupportedCircleOperatorError`, as is every custom operator
+  without a kernel registered under its custom code
+  (`KernelRegistry.register_custom`). A custom operator never falls back to a
+  builtin kernel.
 - Intermediate values are released after their last consumer unless `trace=True`.
 
 ### Supported operators
@@ -797,7 +800,7 @@ the input, with the first/last bound in the selected direction.
 | Activation | `RELU`, `RELU6`, `RELU_N1_TO_1`, `LEAKY_RELU`, `ELU`, `GELU` (exact and tanh approximation), `PRELU` |
 | Data movement | `RESHAPE`, `TRANSPOSE`, `SQUEEZE`, `EXPAND_DIMS`, `BROADCAST_TO`, `CONCATENATION`, `SPLIT`, `SPLIT_V`, `SLICE`, `STRIDED_SLICE` (begin/end/shrink masks), `PAD`, `PADV2`, `GATHER` (axis, batchDims), `GATHER_ND`, `SHAPE`, `CAST` |
 | Reduction | `MEAN`, `SUM`, `REDUCE_MAX`, `REDUCE_MIN`, `REDUCE_PROD`, `REDUCE_ANY`, `ARG_MAX`, `ARG_MIN`, `CUMSUM`, `SOFTMAX`, `LOG_SOFTMAX` |
-| Neural network | `CONV_2D`, `DEPTHWISE_CONV_2D`, `TRANSPOSE_CONV`, `AVERAGE_POOL_2D`, `MAX_POOL_2D`, `FULLY_CONNECTED` (default weights format, `keepNumDims`, optional bias), `BATCH_MATMUL` (adjoint flags, batch broadcasting), `RESIZE_BILINEAR`, `RESIZE_NEAREST_NEIGHBOR`, `INSTANCE_NORM`, `RMS_NORM` |
+| Neural network | `CONV_2D`, `DEPTHWISE_CONV_2D`, `TRANSPOSE_CONV`, `AVERAGE_POOL_2D`, `MAX_POOL_2D`, `FULLY_CONNECTED` (default weights format, `keepNumDims`, optional bias), `BATCH_MATMUL` (adjoint flags, batch broadcasting), `RESIZE_BILINEAR`, `RESIZE_NEAREST_NEIGHBOR`, `INSTANCE_NORM`, `RMS_NORM`, custom `SDPA` (see [`docs/sdpa.md`](../../docs/sdpa.md)) |
 | Quantization | `QUANTIZE`, `DEQUANTIZE` (per-tensor and per-channel, FLOAT16 to FLOAT32) |
 
 Semantics follow the TFLite reference kernels used by ONE's luci-interpreter:
@@ -816,7 +819,7 @@ sum before the current element in the selected direction, starting with zero eve
 when that element is infinite or NaN.
 
 Not supported: `STRIDED_SLICE` ellipsis/new-axis masks, `FULLY_CONNECTED` shuffled
-weight formats, MX tensor types (`MXINT8`, `MXFP4`), `ATTENTION` and other custom or
+weight formats, MX tensor types (`MXINT8`, `MXFP4`), `ATTENTION` and other unregistered custom or
 backend-specific operators, control flow, and variables. Requests for these raise
 `UnsupportedCircleOperatorError` with the operator index, builtin code, version, and
 operand contracts.

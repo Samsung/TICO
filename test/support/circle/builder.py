@@ -339,6 +339,42 @@ class CircleModelBuilder:
         operator.builtinOptions = options
         self.subgraph.operators.append(operator)
 
+    def custom_operator(
+        self,
+        custom_code: str,
+        inputs: Sequence[int],
+        outputs: Sequence[int],
+        *,
+        custom_options: bytes = b"",
+    ) -> None:
+        """Append a CUSTOM operator with inline FlexBuffers custom options.
+
+        ``inputs`` may contain ``-1`` for absent optional operands.
+        """
+
+        for index in inputs:
+            if index != -1:
+                self._tensor(index)
+        for index in outputs:
+            self._tensor(index)
+        builtin_code = self._builtin_operator("CUSTOM")
+        operator_code = circle.OperatorCode.OperatorCodeT()
+        operator_code.builtinCode = int(builtin_code)
+        operator_code.deprecatedBuiltinCode = min(127, int(builtin_code))
+        operator_code.version = 1
+        operator_code.customCode = custom_code
+        self.model.operatorCodes.append(operator_code)
+
+        operator = circle.Operator.OperatorT()
+        operator.opcodeIndex = len(self.model.operatorCodes) - 1
+        operator.inputs = [int(index) for index in inputs]
+        operator.outputs = [int(index) for index in outputs]
+        operator.intermediates = []
+        operator.mutatingVariableInputs = []
+        operator.builtinOptionsType = int(self._builtin_options("NONE"))
+        operator.customOptions = list(custom_options)
+        self.subgraph.operators.append(operator)
+
     def set_outputs(self, *tensor_indices: int) -> None:
         """Set graph outputs in the supplied order."""
 

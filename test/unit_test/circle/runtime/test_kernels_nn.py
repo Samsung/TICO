@@ -27,6 +27,7 @@ from typing import Any
 
 import numpy as np
 from circle_schema import circle
+from flatbuffers import flexbuffers
 from tico.circle.runtime import (
     CircleReferenceRuntime,
     CircleRuntimeValidationError,
@@ -609,6 +610,182 @@ class NormalizationTest(unittest.TestCase):
         builder.set_outputs(out)
         with self.assertRaisesRegex(UnsupportedCircleOperatorError, "rank 3 or 4"):
             _run(builder, np.zeros((1, 2), dtype=np.float32))
+
+
+def _sdpa_options(**fields: Any) -> bytes:
+    """Encode SDPA options independently of the serializer helper."""
+
+    fbb = flexbuffers.Builder()
+    with fbb.Map():
+        for key, value in fields.items():
+            fbb.Key(key)
+            if isinstance(value, bool):
+                fbb.Bool(value)
+            elif isinstance(value, int):
+                fbb.Int(value)
+            else:
+                fbb.Float(float(value))
+    return bytes(fbb.Finish())
+
+
+LN3 = math.log(3.0)
+
+
+class SDPATest(unittest.TestCase):
+    """Token-major fused attention: q [B,Sq,Hq,D], k/v [B,Skv,Hkv,D].
+
+    Every case uses D=1 keys ``[0, 1]`` so a query value ``x`` produces logits
+    ``[0, x]``; with ``x = ln 3`` the softmax weights are ``[1/4, 3/4]``.
+    """
+
+    def _model(
+        self,
+        q_shape,
+        kv_shape,
+        *,
+        key_valid: bool = False,
+        **options: Any,
+    ) -> CircleModelBuilder:
+        builder = CircleModelBuilder()
+        query = builder.input("q", q_shape)
+        key = builder.input("k", kv_shape)
+        value = builder.input("v", kv_shape)
+        valid = (
+            builder.input("key_valid", kv_shape[:2], dtype=np.uint8)
+            if key_valid
+            else -1
+        )
+        out = builder.activation("out", q_shape)
+        builder.custom_operator(
+            "SDPA",
+            [query, key, value, valid],
+            [out],
+            custom_options=_sdpa_options(**options),
+        )
+        builder.set_outputs(out)
+        return builder
+
+    @staticmethod
+    def _f32(values, shape) -> np.ndarray:
+        return np.asarray(values, dtype=np.float32).reshape(shape)
+
+    def test_unmasked_softmax_weights_values(self):
+        builder = self._model([1, 2, 1, 1], [1, 2, 1, 1])
+        result = _run(
+            builder,
+            self._f32([LN3, 0.0], [1, 2, 1, 1]),
+            self._f32([0.0, 1.0], [1, 2, 1, 1]),
+            self._f32([10.0, 20.0], [1, 2, 1, 1]),
+        )
+        # query ln3 -> 0.25*10 + 0.75*20; query 0 -> uniform average.
+        np.testing.assert_allclose(result.reshape(-1), [17.5, 15.0], rtol=1e-6)
+
+    def test_scale_multiplies_logits(self):
+        builder = self._model([1, 1, 1, 1], [1, 2, 1, 1], scale=LN3)
+        result = _run(
+            builder,
+            self._f32([1.0], [1, 1, 1, 1]),
+            self._f32([0.0, 1.0], [1, 2, 1, 1]),
+            self._f32([10.0, 20.0], [1, 2, 1, 1]),
+        )
+        np.testing.assert_allclose(result.reshape(-1), [17.5], rtol=1e-6)
+
+    def test_logits_absmax_saturates_scores(self):
+        builder = self._model([1, 1, 1, 1], [1, 2, 1, 1], logits_absmax=LN3)
+        result = _run(
+            builder,
+            self._f32([math.log(9.0)], [1, 1, 1, 1]),
+            self._f32([0.0, 1.0], [1, 2, 1, 1]),
+            self._f32([10.0, 20.0], [1, 2, 1, 1]),
+        )
+        # ln 9 saturates to ln 3, so the weights stay [1/4, 3/4] instead of [1/10, 9/10].
+        np.testing.assert_allclose(result.reshape(-1), [17.5], rtol=1e-6)
+
+    def test_causal_hides_future_keys(self):
+        builder = self._model([1, 2, 1, 1], [1, 2, 1, 1], causal=True)
+        result = _run(
+            builder,
+            self._f32([LN3, LN3], [1, 2, 1, 1]),
+            self._f32([0.0, 1.0], [1, 2, 1, 1]),
+            self._f32([10.0, 20.0], [1, 2, 1, 1]),
+        )
+        # query 0 sees key 0 only; query 1 sees both.
+        np.testing.assert_allclose(result.reshape(-1), [10.0, 17.5], rtol=1e-6)
+
+    def test_diagonal_offset_places_queries_after_past_keys(self):
+        builder = self._model(
+            [1, 1, 1, 1], [1, 3, 1, 1], causal=True, diagonal_offset=1
+        )
+        result = _run(
+            builder,
+            self._f32([LN3], [1, 1, 1, 1]),
+            self._f32([0.0, 1.0, 1.0], [1, 3, 1, 1]),
+            self._f32([10.0, 20.0, 1000.0], [1, 3, 1, 1]),
+        )
+        # The query sits at key index 1, so key 2 is in its future.
+        np.testing.assert_allclose(result.reshape(-1), [17.5], rtol=1e-6)
+
+    def test_window_keeps_only_recent_keys(self):
+        builder = self._model(
+            [1, 1, 1, 1], [1, 3, 1, 1], causal=True, diagonal_offset=2, window=2
+        )
+        result = _run(
+            builder,
+            self._f32([LN3], [1, 1, 1, 1]),
+            self._f32([1.0, 0.0, 1.0], [1, 3, 1, 1]),
+            self._f32([1000.0, 10.0, 20.0], [1, 3, 1, 1]),
+        )
+        # window=2 at position 2 attends keys 1 and 2 only.
+        np.testing.assert_allclose(result.reshape(-1), [17.5], rtol=1e-6)
+
+    def test_key_valid_drops_keys_and_empty_row_is_zero(self):
+        builder = self._model([1, 1, 1, 1], [1, 2, 1, 1], key_valid=True)
+        operands = (
+            self._f32([LN3], [1, 1, 1, 1]),
+            self._f32([0.0, 1.0], [1, 2, 1, 1]),
+            self._f32([10.0, 20.0], [1, 2, 1, 1]),
+        )
+        only_first = _run(builder, *operands, np.array([[1, 0]], dtype=np.uint8))
+        np.testing.assert_allclose(only_first.reshape(-1), [10.0], rtol=1e-6)
+        none = _run(builder, *operands, np.array([[0, 0]], dtype=np.uint8))
+        np.testing.assert_array_equal(none.reshape(-1), [0.0])
+
+    def test_grouped_query_heads_share_key_value_head(self):
+        builder = self._model([1, 1, 4, 1], [1, 2, 2, 1])
+        result = _run(
+            builder,
+            # heads 0,1 read kv head 0; heads 2,3 read kv head 1.
+            self._f32([LN3, 0.0, LN3, 0.0], [1, 1, 4, 1]),
+            self._f32([[0.0, 0.0], [1.0, 1.0]], [1, 2, 2, 1]),
+            self._f32([[10.0, 100.0], [20.0, 200.0]], [1, 2, 2, 1]),
+        )
+        np.testing.assert_allclose(
+            result.reshape(-1), [17.5, 15.0, 175.0, 150.0], rtol=1e-6
+        )
+
+    def test_window_without_causal_is_rejected(self):
+        builder = self._model([1, 1, 1, 1], [1, 2, 1, 1], window=1)
+        operand = self._f32([0.0], [1, 1, 1, 1])
+        keys = self._f32([0.0, 1.0], [1, 2, 1, 1])
+        with self.assertRaisesRegex(CircleRuntimeValidationError, "requires causal"):
+            _run(builder, operand, keys, keys)
+
+    def test_unknown_option_is_rejected(self):
+        builder = self._model([1, 1, 1, 1], [1, 2, 1, 1], dropout=0.5)
+        operand = self._f32([0.0], [1, 1, 1, 1])
+        keys = self._f32([0.0, 1.0], [1, 2, 1, 1])
+        with self.assertRaisesRegex(UnsupportedCircleOperatorError, "dropout"):
+            _run(builder, operand, keys, keys)
+
+    def test_head_count_mismatch_is_rejected(self):
+        builder = self._model([1, 1, 3, 1], [1, 2, 2, 1])
+        with self.assertRaisesRegex(CircleRuntimeValidationError, "multiple of"):
+            _run(
+                builder,
+                np.zeros((1, 1, 3, 1), dtype=np.float32),
+                np.zeros((1, 2, 2, 1), dtype=np.float32),
+                np.zeros((1, 2, 2, 1), dtype=np.float32),
+            )
 
 
 if __name__ == "__main__":

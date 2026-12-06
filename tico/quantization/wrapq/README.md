@@ -820,6 +820,24 @@ algorithm-specific settings. Explicitly selecting an incompatible observer at
 one of these sites raises a configuration error. Legacy `mse` retains its
 existing selection behavior. MinMax still requires a finite range to freeze.
 
+### Gemma4 SDPA attention layout
+
+`model_args.attention.layout: sdpa` is an opt-in experimental layout that
+replaces the QK, mask-add, Softmax and PV sites with one `SDPA` custom operator
+(`docs/sdpa.md`). It is not part of the canonical `npu_export` contract.
+
+- Q, K and V reach the operator token-major. Their existing boundary observers
+  and `obs_attn_out_h` are
+  the only attention-core grids; scores and weights carry no qparams.
+- `obs_logits` is still calibrated, but only to derive the `logits_absmax`
+  attribute: the smallest symmetric range enclosing the frozen logits grid.
+  It must be per-tensor.
+- Causality and the sliding window are operator attributes, with
+  `diagonal_offset = K - T`. Export rejects an additive attention mask; a
+  `(B, K)` bool or uint8 keep mask becomes the `key_valid` input.
+- Export must go through `as_export_module()`, which resolves `logits_absmax`
+  before tracing.
+
 ### LLaMA attention and cache
 
 LLaMA attention, decoder-layer, and model wrappers interpret boolean and integer

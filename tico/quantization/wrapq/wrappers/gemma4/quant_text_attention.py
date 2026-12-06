@@ -59,6 +59,10 @@ class QuantGemma4TextAttention(QuantModuleBase):
       intended for reference evaluation.
     - ``unrolled`` groups query rows sharing K/V in rank-3 matmuls and avoids
       head-axis broadcasting for static NPU export.
+    - ``sdpa`` (opt-in) emits the fused ``SDPA`` custom operator from
+      token-major Q/K/V. Only the calibrated logit range and the output grid
+      are quantization state; the mask is the operator's static causal/window
+      band plus an optional per-key keep vector.
 
     The dense Gemma4 scope supports regular K/V-owning layers, global layers where
     ``attention_k_eq_v=True``, and shared-KV consumer layers. Dynamic runtime
@@ -115,6 +119,7 @@ class QuantGemma4TextAttention(QuantModuleBase):
             )
         self._cache_checkpoint_version = 2
         self.attn_options = get_gemma4_text_attention_options(self.qcfg)
+        self._sdpa_export_logits_absmax: Optional[float] = None
 
         self.module = fp_attn
         self.config = fp_attn.config
@@ -729,6 +734,10 @@ class QuantGemma4TextAttention(QuantModuleBase):
         for observer in self.cache_storage_observers():
             observer.require_frozen()
         self._validate_cache_conversion()
+        if self.attn_options.layout == "sdpa":
+            # Tracing cannot read observer buffers as Python scalars, so the
+            # attribute value is resolved here, before the export trace starts.
+            self._sdpa_export_logits_absmax = self._sdpa_logits_absmax()
 
     def observation_sources(self):
         """Declare local observations delivered by this wrapper during forward.
@@ -1346,6 +1355,158 @@ class QuantGemma4TextAttention(QuantModuleBase):
         )
         return self.o_proj(attn_output), attn_weights
 
+    def _sdpa_logits_absmax(self) -> float:
+        """Return the frozen logit range carried as ``logits_absmax``.
+
+        SDPA saturates scores symmetrically, so an asymmetric logits grid maps
+        to the smallest symmetric range that contains it; no representable
+        logit is clipped by the operator.
+        """
+        qparams = self.obs_logits.compute_qparams()
+        if qparams is None:
+            raise RuntimeError(
+                "Gemma4 SDPA layout requires an affine logits observer to derive "
+                "logits_absmax."
+            )
+        scale, zero_point = qparams
+        if scale.numel() != 1:
+            raise RuntimeError(
+                "Gemma4 SDPA layout requires per-tensor logits qparams; the SDPA "
+                "score range is a single scalar."
+            )
+        dtype = self.obs_logits.dtype
+        zp = int(zero_point.reshape(-1)[0])
+        steps = max(abs(int(dtype.qmin) - zp), abs(int(dtype.qmax) - zp))
+        return float(scale.reshape(-1)[0]) * float(steps)
+
+    def _forward_sdpa(
+        self,
+        *,
+        query_token_major: torch.Tensor,
+        key_states: torch.Tensor,
+        value_states: torch.Tensor,
+        attention_mask: Optional[torch.Tensor],
+        static_export: bool,
+    ) -> tuple[torch.Tensor, None]:
+        """Run the fused SDPA operator on token-major ``[B, S, H, D]`` tensors.
+
+        Causality, the cache offset, and the sliding window are operator
+        attributes. A ``(B, K)`` bool/uint8 keep mask becomes ``key_valid``. A
+        floating additive mask cannot be expressed by the operator: eager
+        execution evaluates the same score/softmax/PV definition with it, and
+        static export rejects it. Attention weights are internal to the
+        operator and are not returned.
+        """
+        batch_size, q_len, num_heads, head_dim = query_token_major.shape
+        num_kv_heads, k_len = key_states.size(1), key_states.size(2)
+        if (
+            num_heads != num_kv_heads * self.num_key_value_groups
+            or tuple(value_states.shape) != tuple(key_states.shape)
+            or key_states.size(0) != batch_size
+            or key_states.size(-1) != head_dim
+        ):
+            raise RuntimeError(
+                "Invalid Gemma4 SDPA tensor relationship: "
+                f"Q={tuple(query_token_major.shape)}, K={tuple(key_states.shape)}, "
+                f"V={tuple(value_states.shape)}, "
+                f"num_key_value_groups={self.num_key_value_groups}."
+            )
+        if self.training and self.attention_dropout > 0.0:
+            raise RuntimeError("Gemma4 SDPA layout does not support dropout.")
+
+        key_valid: Optional[torch.Tensor] = None
+        additive_mask: Optional[torch.Tensor] = None
+        if attention_mask is not None:
+            if torch.is_floating_point(attention_mask):
+                if static_export or torch.compiler.is_compiling():
+                    raise RuntimeError(
+                        "Gemma4 SDPA layout cannot export an additive attention "
+                        "mask: causality and the sliding window are SDPA "
+                        "attributes. Pass a (B, K) bool/uint8 keep mask or None."
+                    )
+                additive_mask = self._normalize_attention_mask_shape(
+                    attention_mask.to(query_token_major.device),
+                    q_len=q_len,
+                    k_len=k_len,
+                )
+            elif attention_mask.dtype not in (torch.bool, torch.uint8):
+                raise RuntimeError(
+                    "Gemma4 SDPA layout accepts a bool/uint8 keep mask, got "
+                    f"dtype={attention_mask.dtype}."
+                )
+            elif tuple(attention_mask.shape) != (batch_size, k_len):
+                raise RuntimeError(
+                    "Gemma4 SDPA keep mask must be shaped (B, K) = "
+                    f"({batch_size}, {k_len}), got {tuple(attention_mask.shape)}."
+                )
+            else:
+                key_valid = attention_mask.to(query_token_major.device)
+                if key_valid.dtype != torch.uint8:
+                    key_valid = key_valid.to(torch.uint8)
+
+        # The cache layout [B, Hkv, K, D] is token-major up to a singleton head
+        # axis for one KV head, so that case is a reshape rather than a permute.
+        if num_kv_heads == 1:
+            key_token_major = key_states.reshape(batch_size, k_len, 1, head_dim)
+            value_token_major = value_states.reshape(batch_size, k_len, 1, head_dim)
+        else:
+            key_token_major = key_states.transpose(1, 2)
+            value_token_major = value_states.transpose(1, 2)
+
+        logits_absmax = 0.0
+        if self._mode is Mode.CALIB:
+            # Collect the score range that QUANT hands to the operator.
+            query_heads = query_token_major.transpose(1, 2)
+            keys = key_states
+            if self.num_key_value_groups != 1:
+                keys = keys.repeat_interleave(self.num_key_value_groups, dim=1)
+            self._fq(
+                (query_heads @ keys.transpose(-2, -1)) * self.scaling,
+                self.obs_logits,
+            )
+        elif self._mode is Mode.QUANT:
+            if torch.compiler.is_compiling():
+                if self._sdpa_export_logits_absmax is None:
+                    raise RuntimeError(
+                        "Gemma4 SDPA layout must be exported through "
+                        "as_export_module(), which resolves logits_absmax "
+                        "before tracing."
+                    )
+                logits_absmax = self._sdpa_export_logits_absmax
+            else:
+                logits_absmax = self._sdpa_logits_absmax()
+
+        window = int(cast(int, self.sliding_window)) if self.is_sliding else 0
+        if additive_mask is None:
+            attn_out = torch.ops.circle_custom.sdpa(
+                query_token_major,
+                key_token_major,
+                value_token_major,
+                key_valid,
+                self.scaling,
+                True,
+                k_len - q_len,
+                window,
+                logits_absmax,
+            )
+        else:
+            query_heads = query_token_major.transpose(1, 2)
+            keys, values = key_states, value_states
+            if self.num_key_value_groups != 1:
+                keys = keys.repeat_interleave(self.num_key_value_groups, dim=1)
+                values = values.repeat_interleave(self.num_key_value_groups, dim=1)
+            logits = (query_heads @ keys.transpose(-2, -1)) * self.scaling
+            if logits_absmax > 0:
+                logits = logits.clamp(-logits_absmax, logits_absmax)
+            weights = torch.softmax(
+                logits + additive_mask, dim=-1, dtype=torch.float32
+            ).to(query_heads.dtype)
+            attn_out = (weights @ values).transpose(1, 2)
+
+        attn_out = self._fq(attn_out, self.obs_attn_out_h)
+        attn_output = attn_out.reshape(batch_size, q_len, -1)
+        return self.o_proj(attn_output), None
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -1425,6 +1586,7 @@ class QuantGemma4TextAttention(QuantModuleBase):
             self.obs_q_rot,
             branch="q",
         )
+        query_token_major = query_states
         query_states = query_states.transpose(1, 2)
 
         new_key_value: Optional[LayerKV]
@@ -1468,6 +1630,29 @@ class QuantGemma4TextAttention(QuantModuleBase):
             key_states, value_states = present_key_value
             if self.store_full_length_kv and shared_kv_states is not None:
                 shared_kv_states[self.layer_type] = storage_key_value
+
+        if self.attn_options.layout == "sdpa":
+            attn_output, attn_weights = self._forward_sdpa(
+                query_token_major=query_token_major,
+                key_states=key_states,
+                value_states=value_states,
+                attention_mask=attention_mask,
+                static_export=static_export,
+            )
+            if use_cache:
+                return (
+                    attn_output,
+                    attn_weights,
+                    self._cache_output(
+                        mode=cache_output_mode_normalized,
+                        new_key_value=new_key_value,
+                        present_key_value=(
+                            storage_key_value if new_key_value is not None else None
+                        ),
+                        cache_object_out=cache_object_out,
+                    ),
+                )
+            return attn_output, attn_weights
 
         attn_mask = self._build_attention_mask(
             attention_mask=attention_mask,
@@ -1550,18 +1735,25 @@ class QuantGemma4TextAttention(QuantModuleBase):
             self.obs_q_rot,
             self.obs_present_key,
             self.obs_present_value,
-            self.obs_attn_mask,
-            self.obs_logits_raw,
-            self.obs_logits,
-            self.obs_mask_add,
-            self.obs_softmax,
-            self.obs_attn_out,
-            self.obs_attn_weights,
-            self.obs_attn_out_h,
         ]
+        if self.attn_options.layout == "sdpa":
+            # Scores and weights are internal to the SDPA operator: only the
+            # logit range and the output grid are quantization state.
+            common += [self.obs_logits, self.obs_attn_out_h]
+        else:
+            common += [
+                self.obs_attn_mask,
+                self.obs_logits_raw,
+                self.obs_logits,
+                self.obs_mask_add,
+                self.obs_softmax,
+                self.obs_attn_out,
+                self.obs_attn_weights,
+                self.obs_attn_out_h,
+            ]
         if self.attn_options.rope == "hf":
             common.append(self.obs_q_neg)
-        if self.scaling != 1.0:
+        if self.scaling != 1.0 and self.attn_options.layout != "sdpa":
             common.append(self.obs_scale)
         if not self.is_kv_shared_layer:
             if not self._rope_domains["k"]:

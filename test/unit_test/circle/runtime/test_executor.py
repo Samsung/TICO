@@ -354,7 +354,11 @@ class PrepareValidationTest(unittest.TestCase):
         builder.model.operatorCodes[0].customCode = "MyCustomOp"
         builder.set_outputs(out)
 
-        with self.assertRaisesRegex(UnsupportedCircleOperatorError, "Custom operators"):
+        with self.assertRaisesRegex(
+            UnsupportedCircleOperatorError,
+            r"No reference kernel is registered for custom operator "
+            r"CUSTOM\(MyCustomOp\)",
+        ):
             CircleReferenceRuntime(builder.build())
 
     def test_unproduced_tensor_is_reported_by_structural_verification(self):

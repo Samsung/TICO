@@ -42,6 +42,15 @@ def get_op_index(opcode: int, opcode_map: Dict[OpCode, int]) -> int:
     return op_index
 
 
+def get_custom_op_index(custom_code: str, opcode_map: Dict[OpCode, int]) -> int:
+    """Return the operator-code index of a Circle CUSTOM operator."""
+    op_code = create_builtin_opcode(circle.BuiltinOperator.BuiltinOperator.CUSTOM)
+    op_code.customCode = custom_code
+    if op_code not in opcode_map:
+        opcode_map[op_code] = len(opcode_map)
+    return opcode_map[op_code]
+
+
 # TODO Move this to CircleSubGraph
 def create_builtin_operator(
     graph, op_index: int, inputs: Iterable, outputs: Iterable
