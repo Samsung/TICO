@@ -581,6 +581,22 @@ candidate_relative_score = mean_candidate_score / mean_baseline_score * 100
 A value near 100 means the quantized checkpoint is close to the FP model under
 the same prompt, image cap, judge model, and sample set.
 
+The summary also reports how much to trust that number:
+
+- `candidate_relative_score_ci95` is a paired-bootstrap 95% interval over the
+  judged questions, computed with a fixed seed. With the default 50 questions
+  the interval is wide, so compare two runs by their intervals, not by the
+  point values.
+- `order_disagreement` counts the questions whose winner changed when the two
+  answers were shown in the opposite order. A high count means the judge model
+  is position-sensitive; a larger judge model lowers it but does not narrow the
+  interval, which is set by the question sample.
+
+Scoring FP and quantized answers separately against the reference answers
+compares two wide intervals. Prefer the FP-baseline command above for a
+quantization regression signal, because each quantized answer is judged
+directly against the FP answer to the same question.
+
 #### Reusing existing answer files
 
 If `candidate_answers` points to an existing JSONL file, generation is skipped

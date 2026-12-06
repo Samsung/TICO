@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import json
 import math
+import random
 import re
 import uuid
 from dataclasses import dataclass
@@ -925,7 +926,7 @@ def merge_swapped_results(first: JudgeResult, second: JudgeResult) -> JudgeResul
             {"normal": first.raw_judge_output, "swapped": second.raw_judge_output},
             ensure_ascii=False,
         ),
-        metadata={"swapped": True},
+        metadata={"swapped": True, "order_winners": [first.winner, second.winner]},
     )
 
 
@@ -1006,6 +1007,60 @@ def summarize_answers(
     return summary
 
 
+_BOOTSTRAP_RESAMPLES = 2000
+_BOOTSTRAP_SEED = 0
+
+
+def relative_score_ci95(
+    baseline_scores: list[float], candidate_scores: list[float]
+) -> list[float] | None:
+    """Return a paired-bootstrap 95% interval of the relative score.
+
+    Questions are resampled with replacement and both scores of a question stay
+    together, so the interval reflects the question sample and the per-question
+    judge spread. A fixed seed keeps the summary reproducible. Returns ``None``
+    when fewer than two questions were judged.
+    """
+    count = len(candidate_scores)
+    if count < 2:
+        return None
+    rng = random.Random(_BOOTSTRAP_SEED)
+    values: list[float] = []
+    for _ in range(_BOOTSTRAP_RESAMPLES):
+        picks = [rng.randrange(count) for _ in range(count)]
+        baseline_sum = sum(baseline_scores[i] for i in picks)
+        if baseline_sum == 0:
+            continue
+        values.append(sum(candidate_scores[i] for i in picks) / baseline_sum * 100.0)
+    if not values:
+        return None
+    values.sort()
+    low = values[int(0.025 * (len(values) - 1))]
+    high = values[int(math.ceil(0.975 * (len(values) - 1)))]
+    return [low, high]
+
+
+def count_order_disagreements(reviews: list[dict[str, Any]]) -> dict[str, int] | None:
+    """Count reviews whose winner changed when the answer order was swapped.
+
+    Returns ``None`` when no review carries per-order winners, for example when
+    order swapping is disabled.
+    """
+    total = 0
+    disagreements = 0
+    for review in reviews:
+        metadata = review.get("metadata")
+        winners = metadata.get("order_winners") if isinstance(metadata, dict) else None
+        if not isinstance(winners, (list, tuple)) or len(winners) != 2:
+            continue
+        total += 1
+        if winners[0] != winners[1]:
+            disagreements += 1
+    if total == 0:
+        return None
+    return {"count": disagreements, "total": total}
+
+
 def summarize_reviews(
     *,
     reviews: list[dict[str, Any]],
@@ -1044,6 +1099,10 @@ def summarize_reviews(
         "mean_baseline_score": baseline_mean,
         "mean_candidate_score": candidate_mean,
         "candidate_relative_score": relative,
+        "candidate_relative_score_ci95": relative_score_ci95(
+            baseline_scores, candidate_scores
+        ),
+        "order_disagreement": count_order_disagreements(reviews),
         "mean_score_delta_candidate_minus_baseline": candidate_mean - baseline_mean,
         "wins": wins,
         "swap_order": bool(config.judge_swap_order),
@@ -1114,6 +1173,12 @@ def print_llava_bench_judge_summary(summary: dict[str, Any]) -> None:
         print(
             f"candidate_relative_score      {summary['candidate_relative_score']:.2f}"
         )
+        ci95 = summary.get("candidate_relative_score_ci95")
+        if ci95 is not None:
+            print(f"relative_score_ci95           [{ci95[0]:.2f}, {ci95[1]:.2f}]")
+        order = summary.get("order_disagreement")
+        if order is not None:
+            print(f"order_disagreement            {order['count']}/{order['total']}")
         print(
             "mean_score_delta             "
             f"{summary['mean_score_delta_candidate_minus_baseline']:.3f}"
