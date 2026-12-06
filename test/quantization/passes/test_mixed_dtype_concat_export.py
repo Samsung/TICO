@@ -21,8 +21,23 @@ import numpy as np
 import tico
 
 import torch
+from circle_schema import circle
 from tico.circle import CircleDocument
 from tico.circle.runtime import CircleReferenceRuntime, ExecutionMode
+
+_AFFINE_DTYPES = {
+    "uint4": (circle.TensorType.TensorType.UINT4, np.uint8, (0, 15)),
+    "uint8": (circle.TensorType.TensorType.UINT8, np.uint8, (0, 255)),
+    "int16": (circle.TensorType.TensorType.INT16, np.int16, (-32768, 32767)),
+}
+
+
+def _integer_codes(value, dtype, qparam):
+    _, storage_dtype, (minimum, maximum) = _AFFINE_DTYPES[dtype]
+    scale, zero_point = qparam
+    return np.clip(np.rint(value / scale) + zero_point, minimum, maximum).astype(
+        storage_dtype
+    )
 
 
 class _MixedConcat(torch.nn.Module):
@@ -30,23 +45,20 @@ class _MixedConcat(torch.nn.Module):
         super().__init__()
         self.input_dtypes = input_dtypes
         self.output_dtype = output_dtype
-        self.destination = (0.25, 101) if output_dtype == "uint8" else (0.5, 0)
-        # Keep the matching input on the destination grid. This avoids testing
-        # the independent backward-propagation policy for same-dtype domains.
-        self.sources = tuple(
-            (
-                self.destination
-                if dtype == output_dtype
-                else (0.125, 73 if dtype == "uint8" else 0)
-            )
-            for dtype in input_dtypes
-        )
+        grids = {
+            # real = scale * (val - zero_point)
+            "uint4": (0.25, 3),  # min -0.75, max 3.0
+            "uint8": (0.25, 101),  # min -25.25, max 38.5
+            "int16": (0.5, 0),  # min -16384.0, max 16383.5
+        }
+        self.destination = grids[output_dtype]
+        self.sources = tuple(grids[dtype] for dtype in input_dtypes)
 
     @staticmethod
     def _quantize(
         value: torch.Tensor, dtype: str, qparam: tuple[float, int]
     ) -> torch.Tensor:
-        minimum, maximum = (0, 255) if dtype == "uint8" else (-32768, 32767)
+        _, _, (minimum, maximum) = _AFFINE_DTYPES[dtype]
         scale, zero_point = qparam
         return torch.fake_quantize_per_tensor_affine(
             value, scale, zero_point, minimum, maximum
@@ -60,33 +72,50 @@ class _MixedConcat(torch.nn.Module):
             self.output_dtype,
             self.destination,
         )
-        return joined, first, second, second.reshape(2, 1)
+        return joined, first, second, second.reshape(3, 1)
 
 
 class MixedDtypeConcatExportTest(unittest.TestCase):
     def _assert_contract(self, tensor, dtype, qparam, shape):
-        self.assertEqual(tensor.dtype, np.dtype(dtype))
+        tensor_type, storage_dtype, _ = _AFFINE_DTYPES[dtype]
+        self.assertEqual(tensor.tensor_type, tensor_type)
+        self.assertEqual(tensor.dtype, np.dtype(storage_dtype))
         self.assertEqual(tensor.shape, shape)
         self.assertIsNotNone(tensor.quantization)
         self.assertEqual(tuple(tensor.quantization.scale), (qparam[0],))
         self.assertEqual(tuple(tensor.quantization.zero_point), (qparam[1],))
 
     def test_concat_requantizes_connections_and_preserves_external_contracts(self):
-        for input_dtypes in (("uint8", "int16"), ("int16", "uint8")):
-            for output_dtype in ("uint8", "int16"):
+        samples = {
+            "uint8": torch.tensor([[-0.5, 1.5, 2.5]]),
+            "uint4": torch.tensor([[0.5, 1.5, 2.5]]),
+            # INT16 -> UINT4 codes [15, 0, 11] (first two saturate).
+            # INT16 -> UINT8 codes [119, 97, 109] without saturation.
+            "int16": torch.tensor([[4.5, -1.0, 2.0]]),
+        }
+        # (UINT4, INT16) -> (UINT4, UINT4*), (INT16*, INT16)
+        # (INT16, UINT4) -> (INT16, INT16*), (UINT4*, UINT4)
+        # * - requantized input
+        for input_dtypes in (
+            ("uint8", "int16"),
+            ("int16", "uint8"),
+            ("uint4", "int16"),
+            ("int16", "uint4"),
+        ):
+            for output_dtype in input_dtypes:
                 for optimize in (False, True):
                     with self.subTest(
                         inputs=input_dtypes, output=output_dtype, optimize=optimize
                     ):
                         module = _MixedConcat(input_dtypes, output_dtype).eval()
-                        sample = torch.tensor([[-0.5, 1.5]])
+                        args = tuple(samples[dtype] for dtype in input_dtypes)
                         converted = tico.convert(
                             module,
-                            (sample, sample.clone()),
+                            args,
                             config=tico.CompileConfigV1(circle_optimize=optimize),
                         )
                         document = CircleDocument.from_bytes(converted.circle_binary)
-                        document.verify()
+                        self.assertTrue(document.verify().ok)
                         runtime = CircleReferenceRuntime(document)
                         program = runtime.program
                         concat = next(
@@ -101,13 +130,13 @@ class MixedDtypeConcatExportTest(unittest.TestCase):
                                 program.tensor(index),
                                 output_dtype,
                                 module.destination,
-                                (1, 2),
+                                (1, 3),
                             )
                         self._assert_contract(
                             program.tensor(program.outputs[0]),
                             output_dtype,
                             module.destination,
-                            (1, 4),
+                            (1, 6),
                         )
 
                         producers = {
@@ -121,7 +150,7 @@ class MixedDtypeConcatExportTest(unittest.TestCase):
                                 program.tensor(source_index),
                                 dtype,
                                 module.sources[position],
-                                (1, 2),
+                                (1, 3),
                             )
                             self.assertEqual(
                                 program.outputs[position + 1], source_index
@@ -142,32 +171,31 @@ class MixedDtypeConcatExportTest(unittest.TestCase):
                             program.tensor(program.outputs[3]),
                             input_dtypes[1],
                             module.sources[1],
-                            (2, 1),
+                            (3, 1),
                         )
 
-                        # Both inputs encode real [-0.5, 1.5] exactly. Execute
-                        # serialized integer tensors, never the folded FX graph.
-                        inputs = [
-                            np.array(
-                                [[int(-0.5 / scale) + zp, int(1.5 / scale) + zp]],
-                                dtype=dtype,
+                        # The samples are exactly representable on the source
+                        # grids, so encode them directly on the destination grid.
+                        real_inputs = tuple(value.numpy() for value in args)
+                        inputs = tuple(
+                            _integer_codes(value, dtype, qparam)
+                            for value, dtype, qparam in zip(
+                                real_inputs, input_dtypes, module.sources, strict=True
                             )
-                            for dtype, (scale, zp) in zip(input_dtypes, module.sources)
-                        ]
-                        scale, zp = module.destination
-                        expected_half = np.array(
-                            [[int(-0.5 / scale) + zp, int(1.5 / scale) + zp]],
-                            dtype=output_dtype,
+                        )
+                        expected = np.concatenate(
+                            [
+                                _integer_codes(value, output_dtype, module.destination)
+                                for value in real_inputs
+                            ],
+                            axis=1,
                         )
                         result = runtime.run(inputs, mode=ExecutionMode.NATIVE)
-                        np.testing.assert_array_equal(
-                            result.outputs[0],
-                            np.concatenate((expected_half, expected_half), axis=1),
-                        )
+                        np.testing.assert_array_equal(result.outputs[0], expected)
                         np.testing.assert_array_equal(result.outputs[1], inputs[0])
                         np.testing.assert_array_equal(result.outputs[2], inputs[1])
                         np.testing.assert_array_equal(
-                            result.outputs[3], inputs[1].reshape(2, 1)
+                            result.outputs[3], inputs[1].reshape(3, 1)
                         )
 
 
