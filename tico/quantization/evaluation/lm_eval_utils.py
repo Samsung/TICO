@@ -49,7 +49,9 @@ def bos_prefixing_lm_class(hflm_cls: type) -> type:
     return BosPrefixingLM
 
 
-def select_causal_lm_class(hflm_cls: type, tokenizer: Any, *, prepend_bos: bool) -> type:
+def select_causal_lm_class(
+    hflm_cls: type, tokenizer: Any, *, prepend_bos: bool
+) -> type:
     """Select the ``HFLM`` class for a raw-text loglikelihood benchmark.
 
     Args:
