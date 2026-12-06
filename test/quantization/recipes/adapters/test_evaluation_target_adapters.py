@@ -211,6 +211,32 @@ class TestEvaluationTargetAdapters(unittest.TestCase):
             512,
         )
 
+    def test_only_gemma4_prepends_bos_for_raw_text_lm_eval_targets(self):
+        """Gemma4 must force BOS for MMLU/HellaSwag; Qwen3-VL keeps the default."""
+        cases = (
+            (qwen3_vl_mod, qwen3_vl_mod.Qwen3VLAdapter(), False),
+            (gemma4_mod, gemma4_mod.Gemma4Adapter(), True),
+        )
+
+        for module, adapter, expected in cases:
+            with self.subTest(family=adapter.family):
+                ctx = self._make_vlm_context(adapter)
+                ctx.cfg["evaluation"]["selected_tasks"] = ["mmlu", "hellaswag"]
+                with patch.multiple(
+                    module,
+                    evaluate_and_print_mmlu=DEFAULT,
+                    evaluate_and_print_hellaswag=DEFAULT,
+                ) as mocks:
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        adapter.evaluate(ctx)
+
+                for name in ("evaluate_and_print_mmlu", "evaluate_and_print_hellaswag"):
+                    mocks[name].assert_called_once()
+                    self.assertEqual(
+                        mocks[name].call_args.kwargs.get("prepend_bos", False),
+                        expected,
+                    )
+
     def test_vlm_adapters_run_only_selected_targets(self):
         """Qwen3-VL and Gemma4 should run only the selected top-level targets."""
         cases = (

@@ -110,6 +110,13 @@ non-overlapping window behavior. VLM `ppl.stride`, Gemma4's `chat-prefix` PPL,
 and the existing task-specific prompt/scoring protocols are preserved. Scores
 with different PPL windows, strides, or prompt modes are not the same protocol.
 
+MMLU and HellaSwag score raw text through `lm_eval`, without the chat template.
+The Gemma4 tokenizer adds BOS only through its chat template, so the Gemma4
+adapter passes `prepend_bos=True` and these two targets prepend the BOS token
+themselves. Other adapters keep the tokenizer's own behavior. Gemma4 MMLU and
+HellaSwag scores measured before this change used BOS-less prompts and are not
+the same protocol.
+
 Raw-text PPL preserves a tokenizer's padding mask. Padding, targets without a
 valid preceding token, and targets already scored in an overlapping window do
 not contribute to NLL. A corpus with no valid next-token targets is rejected

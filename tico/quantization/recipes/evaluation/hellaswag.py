@@ -30,6 +30,7 @@ def evaluate_and_print_hellaswag(
     n_samples: int,
     batch_size: int,
     max_seq_len: int | None,
+    prepend_bos: bool = False,
 ) -> dict[str, Any]:
     results = evaluate_hellaswag(
         model=model,
@@ -39,6 +40,7 @@ def evaluate_and_print_hellaswag(
         n_samples=n_samples,
         batch_size=batch_size,
         max_seq_len=max_seq_len,
+        prepend_bos=prepend_bos,
     )
     print_hellaswag_results(results)
     acc = get_hellaswag_accuracy(results)

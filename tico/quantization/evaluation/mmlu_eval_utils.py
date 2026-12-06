@@ -16,6 +16,7 @@ from typing import Any
 
 import torch
 
+from tico.quantization.evaluation.lm_eval_utils import select_causal_lm_class
 from tico.quantization.evaluation.optional_deps import require_attr, require_module
 
 _LM_EVAL_INSTALL_HINT = "pip install lm-eval"
@@ -56,6 +57,7 @@ def evaluate_mmlu(
     n_samples: int = -1,
     batch_size: int = 1,
     max_seq_len: int | None = None,
+    prepend_bos: bool = False,
 ) -> dict[str, Any]:
     """
     Evaluate a model on the MMLU benchmark using lm_eval.
@@ -73,6 +75,8 @@ def evaluate_mmlu(
         n_samples: Number of test samples per subject. Use -1 for full test sets.
         batch_size: Batch size for evaluation.
         max_seq_len: Maximal sequence length to be generated.
+        prepend_bos: Force a leading BOS token on every prompt. Use it for a
+            tokenizer that leaves BOS insertion to its chat template.
 
     Returns:
         Aggregated results dictionary with per-subject, per-domain, and overall accuracy.
@@ -83,7 +87,8 @@ def evaluate_mmlu(
     if hasattr(model, "wrapped"):
         model = model.wrapped
 
-    lm = HFLM(
+    lm_cls = select_causal_lm_class(HFLM, tokenizer, prepend_bos=prepend_bos)
+    lm = lm_cls(
         pretrained=model,
         backend="causal",
         tokenizer=tokenizer,
