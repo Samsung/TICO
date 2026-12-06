@@ -378,7 +378,9 @@ def to_circle_qparam(qparam: QuantParam):
 
 
 def quant_min_max(dtype: str):
-    if dtype == "uint8":
+    if dtype == "uint4":
+        return (0, 15)
+    elif dtype == "uint8":
         return (0, 255)
     elif dtype == "int16":
         return (-32768, 32767)

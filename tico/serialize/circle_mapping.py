@@ -29,6 +29,7 @@ def to_circle_dtype(
     dmap = {
         torch.float32: circle.TensorType.TensorType.FLOAT32,
         torch.float: circle.TensorType.TensorType.FLOAT32,
+        torch.uint4: circle.TensorType.TensorType.UINT4,  # type: ignore[attr-defined]
         torch.uint8: circle.TensorType.TensorType.UINT8,
         torch.int8: circle.TensorType.TensorType.INT8,
         torch.int16: circle.TensorType.TensorType.INT16,
