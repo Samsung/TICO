@@ -789,6 +789,8 @@ class Gemma4Adapter(ModelAdapter):
                 verbose=bool(videomme.get("verbose", verbose)),
             )
 
+        # The Gemma4 tokenizer adds BOS only through its chat template, so the
+        # raw-text lm_eval benchmarks below must prepend it explicitly.
         if should_run_mapping_evaluation(eval_cfg, "mmlu"):
             mmlu = get_mapping_evaluation_config(eval_cfg, "mmlu")
             evaluate_and_print_mmlu(
@@ -800,6 +802,7 @@ class Gemma4Adapter(ModelAdapter):
                 n_samples=int(mmlu.get("n_samples", -1)),
                 batch_size=int(mmlu.get("batch_size", 1)),
                 max_seq_len=max_seq_len,
+                prepend_bos=True,
             )
 
         if should_run_mapping_evaluation(eval_cfg, "hellaswag"):
@@ -812,6 +815,7 @@ class Gemma4Adapter(ModelAdapter):
                 n_samples=int(hellaswag.get("n_samples", -1)),
                 batch_size=int(hellaswag.get("batch_size", 1)),
                 max_seq_len=max_seq_len,
+                prepend_bos=True,
             )
 
         run_mmmu_evaluation(

@@ -30,6 +30,7 @@ def evaluate_and_print_mmlu(
     n_samples: int,
     batch_size: int,
     max_seq_len: int,
+    prepend_bos: bool = False,
 ):
     results = evaluate_mmlu(
         model=model,
@@ -40,6 +41,7 @@ def evaluate_and_print_mmlu(
         n_samples=n_samples,
         batch_size=batch_size,
         max_seq_len=max_seq_len,
+        prepend_bos=prepend_bos,
     )
     print_mmlu_results(results)
     return results
