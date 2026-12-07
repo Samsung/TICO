@@ -115,6 +115,16 @@ class DatasetMSEObserver(AffineObserverBase):
                 dtype = torch.float64 if name == "candidate_sse" else buffer.dtype
                 setattr(self, name, buffer.new_empty((0,), dtype=dtype))
 
+    def _apply(self, fn, recurse=True):
+        # Keep the original grid and SSE values before module dtype conversion.
+        # Restore them on the destination device chosen by the module move.
+        names = ("min_val", "max_val", *self._SEARCH_BUFFERS)
+        saved = {name: getattr(self, name) for name in names if hasattr(self, name)}
+        result = super()._apply(fn, recurse=recurse)
+        for name, value in saved.items():
+            setattr(self, name, value.to(device=getattr(self, name).device))
+        return result
+
     def _align_collection_device(self, device: torch.device) -> None:
         """Keep small numerical state with observations, preserving storage dtypes.
 

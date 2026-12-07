@@ -449,6 +449,10 @@ class TestDatasetMSECUDACalibration(unittest.TestCase):
         observer.begin_step("candidate_error")
         observer.collect(samples[0].to(device))
         partial = observer.candidate_sse.cpu().clone()
+        observer.to(device="cpu", dtype=torch.bfloat16)
+        self._assert_collection_device(observer, torch.device("cpu"))
+        torch.testing.assert_close(observer.candidate_sse, partial, rtol=0, atol=0)
+        observer.to(device)
         observer.collect(samples[1])
         self._assert_collection_device(observer, torch.device("cpu"))
         self.assertEqual(observer.element_count.item(), 9)
@@ -464,12 +468,14 @@ class TestDatasetMSECUDACalibration(unittest.TestCase):
         torch.testing.assert_close(
             observer.candidate_sse, expected_sse, rtol=1e-6, atol=1e-12
         )
-        completed_sse = observer.candidate_sse.clone()
-        observer.to(device)
+        names = ("min_val", "max_val", *observer._SEARCH_BUFFERS)
+        completed = {name: getattr(observer, name).clone() for name in names}
+        observer.to(device=device, dtype=torch.float16)
         self._assert_collection_device(observer, device)
-        torch.testing.assert_close(
-            observer.candidate_sse.cpu(), completed_sse, rtol=0, atol=0
-        )
+        for name, expected in completed.items():
+            torch.testing.assert_close(
+                getattr(observer, name).cpu(), expected, rtol=0, atol=0
+            )
         observer.reset()
         self._assert_collection_device(observer, device)
         self.assertFalse(observer.collection_complete)

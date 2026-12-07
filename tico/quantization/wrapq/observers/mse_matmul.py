@@ -63,16 +63,6 @@ class _MatMulObserverBase(DatasetMSEObserver):
             "candidate_error", required_context=frozenset({self.context_key})
         )
 
-    def _apply(self, fn, recurse=True):
-        # Search grids must retain the execution kernel's float32 proposal
-        # arithmetic and FP64 accumulated loss under module dtype moves.
-        names = ("min_val", "max_val", *self._SEARCH_BUFFERS)
-        saved = {name: getattr(self, name) for name in names if hasattr(self, name)}
-        result = super()._apply(fn, recurse=recurse)
-        for name, value in saved.items():
-            setattr(self, name, value.to(device=getattr(self, name).device))
-        return result
-
     def _flat_chunks(self, tensor):
         if tensor.numel() <= self.search_chunk_size:
             yield tensor

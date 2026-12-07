@@ -415,6 +415,90 @@ class DatasetMSEObserverTest(unittest.TestCase):
                 )
                 torch.testing.assert_close(final, errors.min(), rtol=1e-12, atol=1e-12)
 
+    def test_dtype_moves_preserve_live_collection_values_and_qparams(self):
+        batches = (
+            torch.tensor([[-627.34, 256.13], [-18.231, 512.27], [31.7, -34.621]]),
+            torch.tensor([[196.42, 7.123], [92.11, -204.41], [731.46, 94.11]]),
+        )
+        storage_dtypes = {
+            "min_val": torch.float32,
+            "max_val": torch.float32,
+            "candidate_min": torch.float32,
+            "candidate_max": torch.float32,
+            "candidate_scale": torch.float32,
+            "candidate_zp": torch.int32,
+            "candidate_sse": torch.float64,
+            "element_count": torch.int64,
+            "clip_min_val": torch.float32,
+            "clip_max_val": torch.float32,
+        }
+
+        def snapshot(observer):
+            result = {}
+            for name, dtype in storage_dtypes.items():
+                buffer = getattr(observer, name)
+                self.assertEqual(buffer.dtype, dtype, name)
+                result[name] = buffer.clone()
+            return result
+
+        def check_move(observer, method, **kwargs):
+            before = snapshot(observer)
+            getattr(observer, method)(**kwargs)
+            torch.testing.assert_close(snapshot(observer), before, rtol=0, atol=0)
+
+        for scheme, axis in (
+            (QScheme.PER_TENSOR_ASYMM, None),
+            (QScheme.PER_CHANNEL_ASYMM, -1),
+        ):
+            with self.subTest(scheme=scheme):
+                observer = self._observer(qscheme=scheme, channel_axis=axis)
+                reference = _finish(
+                    self._observer(qscheme=scheme, channel_axis=axis), batches
+                )
+
+                observer.begin_step("range")
+                observer.collect(batches[0])
+                check_move(observer, "half")
+                observer.collect(batches[1])
+                observer.end_step("range")
+                check_move(observer, "bfloat16")
+                check_move(observer, "double")
+
+                observer.begin_step("candidate_error")
+                observer.collect(batches[0])
+                partial = observer.candidate_sse
+                self.assertGreater(float(partial.max()), torch.finfo(torch.float16).max)
+                self.assertFalse(torch.equal(partial, partial.float().double()))
+                check_move(observer, "float")
+                check_move(observer, "half")
+                check_move(observer, "to", dtype=torch.bfloat16)
+                observer.collect(batches[1])
+                observer.end_step("candidate_error")
+
+                expected = snapshot(reference)
+                torch.testing.assert_close(snapshot(observer), expected, rtol=0, atol=0)
+                torch.testing.assert_close(
+                    observer.candidate_sse.argmin(dim=1),
+                    reference.candidate_sse.argmin(dim=1),
+                    rtol=0,
+                    atol=0,
+                )
+                actual_grid = observer.derive_candidate()
+                expected_grid = reference.derive_candidate()
+                torch.testing.assert_close(
+                    (actual_grid.scale, actual_grid.zero_point),
+                    (expected_grid.scale, expected_grid.zero_point),
+                    rtol=0,
+                    atol=0,
+                )
+
+                observer.reset()
+                empty = snapshot(observer)
+                for name in observer._SEARCH_BUFFERS:
+                    self.assertEqual(empty[name].numel(), 0, name)
+                _finish(observer, batches)
+                torch.testing.assert_close(snapshot(observer), expected, rtol=0, atol=0)
+
     def test_nonfinite_observations_and_accumulated_errors_fail(self):
         for step in ("range", "candidate_error"):
             for invalid in (float("nan"), float("inf"), -float("inf")):

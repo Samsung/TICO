@@ -351,6 +351,12 @@ FP64 SSE stay together during scoring, avoiding explicit device transfers inside
 the candidate/row loops. A later observation on another device moves the small
 state at entry while preserving accumulated statistics.
 
+Module dtype moves also preserve Dataset MSE calibration statistics, including
+the original FP32 ranges, candidate grids and bounds, FP64 SSE, and integer
+counts and zero points. Combined device and dtype moves carry those values to
+the destination device at their original precision. Matmul-aware observers
+inherit this protection for their calibration statistics.
+
 Use the shared runner so runtime activations receive the two replay passes:
 
 ```python
