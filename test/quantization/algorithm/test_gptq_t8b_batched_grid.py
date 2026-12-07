@@ -445,17 +445,21 @@ class TestChunkSizeConfig(unittest.TestCase):
 
 class TestFamilyConfigGuards(unittest.TestCase):
     def test_family_configs_reject_chunk_size(self):
-        # Universal / Gemma4 quantizer paths never forward chunk_size to
-        # the shared Quantizer.configure(), so a non-default value would be
-        # silently ignored: both must reject it.
-        for config_cls in (
-            UniversalGPTQConfig,
-            Gemma4GPTQConfig,
-        ):
-            with self.subTest(config=config_cls.__name__):
-                config_cls().validate()
-                with self.assertRaises(ValueError):
-                    config_cls(chunk_size=32).validate()
+        # The Gemma4 quantizer path never forwards chunk_size to the shared
+        # Quantizer.configure(), so a non-default value would be silently
+        # ignored: it must reject it.
+        Gemma4GPTQConfig().validate()
+        with self.assertRaises(ValueError):
+            Gemma4GPTQConfig(chunk_size=32).validate()
+
+    def test_universal_accepts_chunk_size(self):
+        # The universal executor's finish_collection() forwards chunk_size
+        # to quantizer.configure() whenever the resolved quantizer accepts
+        # it, so the config must accept (not reject) the knob. Stabilizer
+        # knobs stay rejected (GPTQProtocol still drops them).
+        UniversalGPTQConfig(chunk_size=32).validate()
+        with self.assertRaises(ValueError):
+            UniversalGPTQConfig(mse_tolerance=1e-5).validate()
 
     def test_qwen3_vl_accepts_chunk_size(self):
         # The Qwen3-VL vendored GPTQ shares the core Quantizer and its

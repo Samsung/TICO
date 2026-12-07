@@ -100,8 +100,8 @@ class GPTQConfig(BaseConfig):
     # ~ chunk_size x rows x cols x 2 float tensors); 1 is closest to the
     # original sequential grid search. The winner selection is unchanged by
     # this knob. Applies to the classic GPTQConfig path (also forwarded by
-    # Qwen3VLGPTQConfig); `UniversalGPTQConfig` and `Gemma4GPTQConfig`
-    # reject non-default values.
+    # UniversalGPTQConfig when its resolved quantizer accepts the knob, and
+    # by Qwen3VLGPTQConfig); `Gemma4GPTQConfig` rejects non-default values.
     chunk_size: int = 64
 
     # GPTQ.fasterquant params (algorithm hyperparams)
@@ -295,15 +295,20 @@ class UniversalGPTQConfig(GPTQConfig):
         # First validate parent class
         super().validate()
 
-        # The universal executor drops these knobs before they can reach the GPTQ
-        # implementation (its quantizer.configure() call forwards neither the
-        # stabilizer knobs nor chunk_size, and GPTQProtocol has no parameters
-        # for them), so a non-default value would be silently ignored even
-        # though the default factory instantiates the classic GPTQ class that
-        # does support them. Reject instead of silently ignoring; remove this
+        # The universal executor drops the stabilizer knobs before they can
+        # reach the GPTQ implementation (GPTQProtocol has no parameters for
+        # them), so a non-default value would be silently ignored even though
+        # the default factory instantiates the classic GPTQ class that does
+        # support them. Reject instead of silently ignoring; remove this
         # guard once GPTQProtocol carries the parameters through.
+        # chunk_size is NOT rejected: finish_collection() forwards it to
+        # quantizer.configure() whenever the resolved quantizer accepts it
+        # (custom-factory quantizers that do not accept it keep their own
+        # default).
         self._reject_unsupported_knobs(
-            "universal GPTQ", "Use GPTQConfig for the classic quantizer."
+            "universal GPTQ",
+            "Use GPTQConfig for the classic quantizer.",
+            knobs=("mse_tolerance", "actorder_precision"),
         )
 
         if not isinstance(self.gptq_v2_alpha, (int, float)):

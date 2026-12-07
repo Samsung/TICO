@@ -32,6 +32,7 @@ Example:
 
 import datetime
 import gc
+import inspect
 import re
 import types
 from collections import defaultdict
@@ -1005,6 +1006,44 @@ def get_sensitivity(
         return None
 
 
+def get_quantizer_configure_kwargs(
+    gptq_config: UniversalGPTQConfig,
+    full_module_name: str,
+    sensitivity: torch.Tensor | None,
+    quantizer: Any,
+) -> dict[str, Any]:
+    """
+    Build the keyword arguments for a GPTQ quantizer's ``configure()`` call.
+
+    ``chunk_size`` is forwarded only when the quantizer's ``configure()``
+    accepts it: the shared core :class:`Quantizer` does (it bounds the batched
+    GPTQ-adjusted grid search used for ``mse="mse_for_gptq"``/
+    ``"smse_for_gptq"``), while quantizers created by custom ``gptq_factory``
+    implementations may not and must keep their own default instead of raising
+    ``TypeError``. This mirrors the signature-based kwarg forwarding of
+    ``GPTQConfig._create_factory_from_class_path``.
+
+    Parameters:
+        gptq_config: GPTQ configuration with quantization parameters.
+        full_module_name: Hierarchical module path used for bit-width overrides.
+        sensitivity: Sensitivity tensor for this module, or None.
+        quantizer: The quantizer object that will be configured.
+
+    Returns:
+        Keyword arguments for ``quantizer.configure(...)``.
+    """
+    kwargs: dict[str, Any] = {
+        "bits": resolve_weight_bits(gptq_config, full_module_name=full_module_name),
+        "perchannel": gptq_config.perchannel,
+        "sym": gptq_config.symmetric,
+        "mse": gptq_config.mse,
+        "sensitivity": sensitivity,
+    }
+    if "chunk_size" in inspect.signature(quantizer.configure).parameters:
+        kwargs["chunk_size"] = gptq_config.chunk_size
+    return kwargs
+
+
 def finish_collection(
     module: nn.Module,
     replay_mode: REPLAY_MODE,
@@ -1068,17 +1107,15 @@ def finish_collection(
 
     # Configure the quantizer before running fasterquant
     gptq_data.gptq.quantizer.configure(
-        bits=resolve_weight_bits(
+        **get_quantizer_configure_kwargs(
             gptq_config,
             full_module_name=gptq_data.full_module_name,
-        ),
-        perchannel=gptq_config.perchannel,
-        sym=gptq_config.symmetric,
-        mse=gptq_config.mse,
-        sensitivity=get_sensitivity(
-            gptq_config.sensitivity,
-            full_module_name=gptq_data.full_module_name,
-        ),
+            sensitivity=get_sensitivity(
+                gptq_config.sensitivity,
+                full_module_name=gptq_data.full_module_name,
+            ),
+            quantizer=gptq_data.gptq.quantizer,
+        )
     )
 
     # Quantize weights
