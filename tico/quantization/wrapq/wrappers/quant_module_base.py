@@ -36,11 +36,15 @@ class RuntimeObservationSource:
     schedule work. Site names are relative to the declaring wrapper.
     ``available_context`` names the keys that this delivery path supplies;
     requirements are checked against them before starting a collection cycle.
+    ``supports_grad`` explicitly promises that this site consumes the boundary
+    returned by ``_fq`` downstream. It does not add a wrapper context key:
+    matching gradient payloads are supplied by the runner after the loss.
     """
 
     site: str
     observer: ObserverBase
     available_context: frozenset[str] = frozenset()
+    supports_grad: bool = False
 
 
 @dataclass(frozen=True)
@@ -351,18 +355,38 @@ class QuantModuleBase(nn.Module, ABC):
         obs: ObserverBase,
         *,
         context: Optional[Mapping[str, Any]] = None,
+        site: Optional[str] = None,
     ) -> torch.Tensor:
-        """Fake-quant or collect, optionally carrying observation context.
+        """Fake-quant or collect at an explicitly declared observation site.
 
-        Calibration preserves the tensor-only path's detached target and returns
-        the original computation. Context references pass through unchanged.
-        Gradient-dependent collection requires execution support beyond this
-        helper's detached path.
+        Ordinary collection borrows a detached tensor and preserves computation.
+        Gradient collection returns a per-invocation differentiable boundary;
+        the runner later delivers its snapshot and gradient together.
         """
         if self._mode is Mode.CALIB:
             if obs.collection_complete:
                 obs.observe_shape_only(x)
                 return x
+            step = obs.active_collection_step
+            if (
+                step is not None
+                and step.requires_grad
+                and obs.enabled
+                and not obs.authoritative_collection
+            ):
+                from tico.quantization.wrapq.calibration import observe_gradient
+
+                if site is None or not any(
+                    isinstance(source, RuntimeObservationSource)
+                    and source.site == site
+                    and source.observer is obs
+                    and source.supports_grad
+                    for source in self.observation_sources()
+                ):
+                    raise RuntimeError(
+                        f"Observer {obs.name!r}: gradient collection requires a supported declared runtime site through _fq."
+                    )
+                return observe_gradient(obs, x, context or {}, site=site)
             if context is None:
                 obs.collect(x.detach())
             else:

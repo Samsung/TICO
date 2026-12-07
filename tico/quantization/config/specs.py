@@ -23,6 +23,7 @@ from tico.quantization.wrapq.observers.ema import EMAObserver
 from tico.quantization.wrapq.observers.identity import IdentityObserver
 from tico.quantization.wrapq.observers.minmax import MinMaxObserver
 from tico.quantization.wrapq.observers.mse import MSEObserver
+from tico.quantization.wrapq.observers.mse_grad_octav import MSEGradOCTAVObserver
 from tico.quantization.wrapq.observers.mse_matmul import (
     MSEBatchedMatMulObserver,
     MSEMatMulObserver,
@@ -39,6 +40,7 @@ _AFFINE_OBSERVER_REGISTRY = {
     "mse": MSEObserver,
     "dataset_mse": DatasetMSEObserver,
     "mse_octav": MSEOCTAVObserver,
+    "mse_grad_octav": MSEGradOCTAVObserver,
     "mse_matmul": MSEMatMulObserver,
     "mse_batched_matmul": MSEBatchedMatMulObserver,
     "percentile": PercentileObserver,
@@ -50,7 +52,7 @@ def _resolve_affine_observer(name: str) -> type[ObserverBase]:
 
     Args:
         name: Observer name such as ``"minmax"``, ``"ema"``, ``"mse"``,
-            ``"dataset_mse"``, ``"mse_octav"``, ``"mse_matmul"``,
+            ``"dataset_mse"``, ``"mse_octav"``, ``"mse_grad_octav"``, ``"mse_matmul"``,
             ``"mse_batched_matmul"``, or ``"percentile"`` (case-insensitive).
 
     Returns:

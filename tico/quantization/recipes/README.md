@@ -90,6 +90,13 @@ execution paths, including `forward_calibration()`. Debug/trace paths that invok
 may keep their existing `None` return and migrate independently; an optional
 `CalibrationReport` describes execution, not conversion readiness.
 
+Experimental gradient-requiring observers need a scalar `loss_fn` and audited
+activation delivery. Built-in adapters do not currently provide that loss
+integration; YAML selection alone is insufficient. Use the
+[public Python API](../README.md#gradient-calibration) for supported Linear sites.
+The shared runner rejects pending gradient work without a loss before resetting
+statistics or requesting calibration data.
+
 ## Directory layout
 
 ```text

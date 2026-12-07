@@ -14,8 +14,9 @@
 
 """Model-agnostic fresh collection and streaming replay for prepared WrapQ models."""
 
+from contextvars import ContextVar
 from dataclasses import dataclass, field
-from typing import Any, Callable, Iterable, Optional
+from typing import Any, Callable, Iterable, Mapping, Optional
 from weakref import WeakSet
 
 import torch
@@ -106,6 +107,189 @@ class _Work:
         return f"site {', '.join(self.sites) or self.name}, step {step!r}, pass {pass_index or 'static'}"
 
 
+@dataclass
+class _GradientEvent:
+    work: _Work
+    step: CollectionStep
+    site: str
+    occurrence: int
+    pass_index: int
+    tensor: torch.Tensor
+    activation: torch.Tensor
+    context: Mapping[str, Any]
+    version: int
+
+    def location(self) -> str:
+        return f"{self.work.context(self.pass_index)}, source {self.site!r}, occurrence {self.occurrence}"
+
+
+@dataclass
+class _GradientSession:
+    active: dict[ObserverBase, _Work]
+    pass_index: int
+    events: list[_GradientEvent] = field(default_factory=list)
+    delivering: Optional[_GradientEvent] = None
+    capturing: bool = True
+
+
+_gradient_session: ContextVar[Optional[_GradientSession]] = ContextVar(
+    "wrapq_gradient_session", default=None
+)
+
+
+def observe_gradient(
+    observer: ObserverBase,
+    x: torch.Tensor,
+    context: Mapping[str, Any],
+    *,
+    site: str,
+) -> torch.Tensor:
+    """Return one differentiable boundary and retain its exact forward snapshot.
+
+    A clone per occurrence separates branches even when their original tensor is
+    identical. Existing connectivity is preserved; a local leaf starts the graph
+    only for floating activations with no upstream graph. All ownership ends with
+    the current callback, including on failure.
+    """
+    session = _gradient_session.get()
+    if session is None or observer not in session.active:
+        raise RuntimeError(
+            f"Observer {observer.name!r}, source {site!r}: gradient observation requires an active calibration runner callback/session."
+        )
+    if not session.capturing:
+        raise RuntimeError(
+            f"Observer {observer.name!r}, source {site!r}: gradient observation during differentiation/delivery is unsupported; checkpoint recomputation and higher-order gradients are outside this calibration contract."
+        )
+    work = session.active[observer]
+    step = work.plan[work.index]
+    if observer.active_collection_step != step or not step.requires_grad:
+        raise RuntimeError(
+            f"Calibration {work.context(session.pass_index)}: gradient step changed during callback."
+        )
+    if x.numel() == 0:
+        # Preserve the shared no-data gate within a valid runner session.
+        # No differentiable event or loss is required for an empty delivery.
+        observer.observe_shape_only(x)
+        return x
+    if not torch.is_grad_enabled() or torch.is_inference_mode_enabled():
+        raise RuntimeError(
+            f"Calibration {work.context(session.pass_index)}, source {site!r}: gradient delivery through a no-grad/inference path is unsupported."
+        )
+    if not x.is_floating_point():
+        raise RuntimeError(
+            f"Calibration {work.context(session.pass_index)}, source {site!r}: gradient activations must be real floating-point tensors."
+        )
+    # Starting a local graph never changes the caller's tensor flags/storage.
+    upstream = x if x.requires_grad else x.detach().clone().requires_grad_(True)
+    boundary = upstream.clone()
+    session.events.append(
+        _GradientEvent(
+            work,
+            step,
+            site,
+            len(session.events) + 1,
+            session.pass_index,
+            boundary,
+            x.detach().clone(),
+            dict(context),
+            boundary._version,
+        )
+    )
+    return boundary
+
+
+def validate_gradient_delivery(observer: ObserverBase) -> None:
+    """Authorize only the runner's completed pair delivery, never manual replay."""
+    session = _gradient_session.get()
+    if (
+        session is None
+        or session.delivering is None
+        or session.delivering.work.observer is not observer
+        or session.delivering.step != observer.active_collection_step
+    ):
+        raise RuntimeError(
+            f"Observer {observer.name!r}: completed gradient observations require runner/session delivery."
+        )
+
+
+def _finish_gradient_sample(session: _GradientSession, loss: Any) -> None:
+    """Differentiate all actual events together, then deliver detached pairs once."""
+    event = gradient = gradients = None
+    try:
+        sites = "; ".join(event.location() for event in session.events)
+        context = f"Calibration gradient pass {session.pass_index}, {sites}"
+        if (
+            not isinstance(loss, torch.Tensor)
+            or loss.ndim != 0
+            or not loss.is_floating_point()
+        ):
+            raise RuntimeError(
+                f"{context}: loss_fn must return one real floating-point scalar tensor."
+            )
+        if not bool(torch.isfinite(loss)):
+            raise RuntimeError(f"{context}: loss_fn returned a non-finite loss.")
+        if not loss.requires_grad:
+            raise RuntimeError(
+                f"{context}: detached loss; loss_fn must connect to observed activations."
+            )
+        for event in session.events:
+            if event.tensor._version != event.version:
+                raise RuntimeError(
+                    f"{context}: in-place mutation of gradient observation boundary at {event.site!r} is unsupported."
+                )
+        session.capturing = False
+        gradients = torch.autograd.grad(
+            loss,
+            tuple(event.tensor for event in session.events),
+            allow_unused=True,
+            create_graph=False,
+            retain_graph=False,
+        )
+        for event, gradient in zip(session.events, gradients):
+            if gradient is None:
+                raise RuntimeError(
+                    f"{context}: missing/disconnected gradient for source {event.site!r}, occurrence {event.occurrence}; connect every executed observation to the supplied loss."
+                )
+            session.delivering = event
+            try:
+                with torch.no_grad():
+                    event.work.observer.observe(
+                        Observation(event.activation, event.context, gradient.detach())
+                    )
+            except Exception as exc:
+                raise RuntimeError(
+                    f"{context}: gradient observer delivery failed: {exc}"
+                ) from exc
+            finally:
+                session.delivering = None
+    finally:
+        # Exception tracebacks may outlive the failed call. Do not let runner
+        # frames keep graph tensors or completed event handles alive.
+        event = gradient = gradients = loss = None
+
+
+def _run_gradient_sample(active, pass_index, prepared, sample, forward_fn, loss_fn):
+    session = _GradientSession(
+        {w.observer: w for w in active if w.plan[w.index].requires_grad}, pass_index
+    )
+    token = _gradient_session.set(session)
+    outputs = loss = None
+    try:
+        with torch.enable_grad():
+            outputs = forward_fn(prepared, sample)
+            # An unvisited optional site remains unavailable, rather than forcing
+            # an unrelated loss/gradient on a callback with no gradient events.
+            if session.events:
+                loss = loss_fn(outputs, sample)
+                _finish_gradient_sample(session, loss)
+    finally:
+        session.delivering = None
+        session.events.clear()
+        session.active.clear()
+        _gradient_session.reset(token)
+        outputs = loss = None
+
+
 def _qualified(prefix: str, local: str) -> str:
     return f"{prefix}.{local}" if prefix else local
 
@@ -138,6 +322,10 @@ def _sources(root, modules, observers):
                 or not all(isinstance(k, str) and k for k in source.available_context)
             ):
                 raise RuntimeError(f"{site}: invalid available_context declaration.")
+            if isinstance(source, RuntimeObservationSource) and not isinstance(
+                source.supports_grad, bool
+            ):
+                raise RuntimeError(f"{site}: invalid supports_grad declaration.")
             sources[source.observer].append((site, source))
     return names, sources
 
@@ -184,7 +372,12 @@ def _signature(root):
             (
                 o,
                 tuple(
-                    (site, type(s), getattr(s, "available_context", None))
+                    (
+                        site,
+                        type(s),
+                        getattr(s, "available_context", None),
+                        getattr(s, "supports_grad", None),
+                    )
                     for site, s in entries
                 ),
             )
@@ -262,11 +455,18 @@ def _preflight(root):
             if item.status != "pending":
                 continue
             for step in item.plan:
-                if step.requires_grad:
+                if step.requires_grad and observer.qscheme.is_per_channel():
                     raise RuntimeError(
-                        f"step {step.name!r}: requires_grad execution is unsupported"
+                        f"step {step.name!r}: per-channel gradient activations are unsupported"
                     )
                 for site, source in entries:
+                    if step.requires_grad and (
+                        not isinstance(source, RuntimeObservationSource)
+                        or not source.supports_grad
+                    ):
+                        raise RuntimeError(
+                            f"site {site}, step {step.name!r}: requires_grad needs a supported runtime differentiable boundary; static weight/bias and unaudited runtime sources are unsupported"
+                        )
                     if isinstance(source, RuntimeObservationSource):
                         available = source.available_context
                     else:
@@ -354,6 +554,7 @@ def run_calibration(
     *,
     data_factory: Callable[[], Iterable[Any]],
     forward_fn: Callable[[nn.Module, Any], Any],
+    loss_fn: Optional[Callable[[Any, Any], torch.Tensor]] = None,
 ) -> CalibrationReport:
     """Collect fresh statistics; stream equivalent caller-owned inputs on each pass.
 
@@ -370,7 +571,24 @@ def run_calibration(
         raise RuntimeError(
             "calibrate() cannot overlap an active run owning the same observers."
         )
+    if loss_fn is not None and not callable(loss_fn):
+        raise TypeError("loss_fn must be callable when supplied.")
     work = _preflight(prepared)
+    gradient_work = [
+        w
+        for w in work
+        if w.status == "pending" and any(s.requires_grad for s in w.plan)
+    ]
+    if gradient_work:
+        contexts = "; ".join(w.context() for w in gradient_work)
+        if loss_fn is None:
+            raise RuntimeError(
+                f"Calibration {contexts}: loss_fn is required for pending gradient collection steps."
+            )
+        if torch.is_inference_mode_enabled():
+            raise RuntimeError(
+                f"Calibration {contexts}: gradient collection is unsupported under outer torch.inference_mode()."
+            )
     initial_signature = _signature(prepared)
     initial_structure = _structure_signature(prepared)
     participating = [w for w in work if w.status == "pending"]
@@ -431,7 +649,12 @@ def run_calibration(
                 for sample in iterator:
                     items += 1
                     calls += 1
-                    forward_fn(prepared, sample)
+                    if any(w.plan[w.index].requires_grad for w in active):
+                        _run_gradient_sample(
+                            active, pass_index, prepared, sample, forward_fn, loss_fn
+                        )
+                    else:
+                        forward_fn(prepared, sample)
                     sample = None
                     if _structure_signature(prepared) != initial_structure:
                         raise RuntimeError(

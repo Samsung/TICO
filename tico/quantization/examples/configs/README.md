@@ -507,6 +507,7 @@ Supported observer names (case-insensitive):
 | `mse` | `MSEObserver` | `num_grid` (default 80), `num_zp_grid` (default 41), `alternating_search` (default true), `max_alternating_iters` (default 4), `search_chunk_size` (default 1048576) |
 | `mse_matmul` | `MSEMatMulObserver` | `num_grid`, `search_chunk_size` (Dataset MSE defaults); Linear `act_in` only |
 | `mse_batched_matmul` | `MSEBatchedMatMulObserver` | Same kwargs; Llama, Gemma4 text and Qwen-VL text attention compute `present_key` / `present_value` only |
+| `mse_grad_octav` | `MSEGradOCTAVObserver` (experimental) | OCTAV kwargs plus required `experimental: true`; public Python `loss_fn` integration required |
 | `mse_octav` | `MSEOCTAVObserver` | `num_bins` (bounded dtype-dependent default), `max_iters` (default 100), `tolerance` (default 1e-6), `histogram_chunk_size` (default 65536) |
 | `dataset_mse` | `DatasetMSEObserver` | `num_grid` (integer ≥ 2, default 80), `search_chunk_size` (positive integer, default 1048576) |
 | `percentile` | `PercentileObserver` | `percentile` (float, default 99.99), `lower_percentile`, `upper_percentile`, `max_samples` (int, default 131072), `samples_per_batch` (int, default 4096), `seed` (int, default 0) |
@@ -574,6 +575,18 @@ static-only sources. Automatic mask roles (`attn_mask`, `attention_mask`,
 OCTAV to a mask is rejected. Existing `mse` and `dataset_mse` policies are
 unchanged. See [Dataset OCTAV](../../wrapq/README.md#dataset-wide-octav-calibration)
 for histogram approximation, solver and checkpoint policies.
+
+`mse_grad_octav` uses the same selector parser with required `experimental: true`,
+but built-in recipe adapters do not supply `loss_fn` or guaranteed loss-ready
+outputs. Selecting it in YAML alone is unsupported and pending gradient work
+fails before calibration data access or statistics reset. Use the
+[public Python gradient API](../../README.md#gradient-calibration) and
+[synthetic Linear example](../../wrapq/examples/calibrate_gradient_synthetic.py)
+at audited `QuantLinear` input/output activation sites. Static parameters and
+per-channel gradient activations are unsupported. Automatic incompatible
+selection at `attn_mask`, `attention_mask`, `causal_mask` and `mask_add` falls back
+to MinMax with the resolved affine grid; explicit incompatible mask overrides
+raise an error. No existing preset enables this observer.
 
 #### Matmul-aware calibration
 

@@ -14,6 +14,8 @@ registration rules live in the [quantization overview](../README.md).
 - [Observer collection steps](#observer-collection-steps)
 - [Calibration runner](#calibration-runner)
 - [Dataset MSE calibration](#dataset-mse-calibration)
+- [Dataset-wide OCTAV calibration](#dataset-wide-octav-calibration)
+- [Experimental gradient-weighted OCTAV](#experimental-gradient-weighted-octav)
 - [Matmul-aware calibration](#matmul-aware-calibration)
 - [Observation sources](#observation-sources)
 - [Wrapper design](#3-wrapper-design)
@@ -79,8 +81,8 @@ does not mark its step complete. Reset clears progress and runner settlement
 along with the existing observer state; it retains the existing collection and
 fake-quantization flag policy.
 
-`Observation(tensor, context)` holds references to the current tensor and a
-`Mapping[str, Any]`. Creating or delivering this payload does not copy or retain
+`Observation(tensor, context, gradient=None)` holds references to the current tensor,
+an optional runner-provided gradient tensor, and a context `Mapping[str, Any]`. Creating or delivering this payload does not copy or retain
 calibration tensors automatically. Missing required context reports the observer,
 step, and missing keys. Context-aware observers implement `_observe(observation)`;
 the default adapter calls the existing `_update_stats(tensor)` exactly once and
@@ -90,9 +92,11 @@ through `_fq(x, observer, context=...)` during calibration.
 
 Private `_begin_step(step)` and `_end_step(step)` hooks may initialize or finalize
 intermediate statistics. Collection hooks must not install final qparams, freeze
-an observer, or switch a wrapper to `Mode.QUANT`. `requires_grad` is metadata for
-future execution support. The runner rejects gradient-dependent collectible
-steps during preflight and provides no backward orchestration or gradient capture.
+an observer, or switch a wrapper to `Mode.QUANT`. `requires_grad` declares
+execution needs for the active step. The runner enables autograd only for passes
+that need it and supplies completed, detached activation/
+gradient pairs. Begin/end hooks and detached statistics updates may run under
+no-grad. Wrappers provide forward context; they do not fabricate gradients.
 
 This toy observer demonstrates two ordered collection steps using the existing
 MinMax statistics algorithm in both:
@@ -158,7 +162,7 @@ do not inherit active runner ownership or scoped diagnostics.
 
 ### Calibration runner
 
-The public `calibrate(prepared, *, data_factory, forward_fn)` delegates scheduling
+The public `calibrate(prepared, *, data_factory, forward_fn, loss_fn=None)` delegates scheduling
 to [`calibration.py`](./calibration.py). Observers own local step transitions and
 statistics; they do not iterate datasets, execute models, or schedule each other.
 The [public guide](../README.md#calibration-runner) specifies callback signatures,
@@ -230,8 +234,9 @@ Each round advances compatible next runtime steps together without grouping by
 step name. A model with independent one-, two-, and three-step observers needs
 three runtime passes. Resolvable static work runs directly once per declared
 source per local step. Static-only collection calls neither `data_factory` nor
-`forward_fn`. All passes retain `Mode.CALIB` floating computation under no-grad;
-completed observers receive shape-only checks while other observers continue.
+`forward_fn`. All passes retain `Mode.CALIB` floating computation. Ordinary passes use no-grad;
+passes with active gradient steps enable autograd within each callback. Completed
+observers receive shape-only checks while other observers continue.
 No intermediate step freezes observers, installs qparams, or enables fake quant.
 Collection completion and usable statistics are validated separately; merely
 beginning and ending an unobserved required step cannot make it ready.
@@ -278,14 +283,15 @@ collection and block conversion; restoring valid declarations permits a fresh
 retry.
 
 The initial runner supports the WrapQ/PTQ prepared path, not `GPTQQuantizer`.
-PTQ's compatible GPTQ-imported grids remain supported. Gradient-dependent steps
-and changing observer inventories are unsupported.
+PTQ's compatible GPTQ-imported grids remain supported. Changing observer inventories
+is unsupported. Gradient steps require audited runtime source capabilities and a
+valid loss callback; static or mixed static/runtime gradient sources reject preflight.
 The decomposed Conv3D wrapper uses lazy sites and rejects runner use; its legacy
 manual path remains available. Built-in PTQ recipes use the adapter integration
 described above. Dataset MSE and dataset-wide OCTAV use this protocol as
-described below, as do the supported typed matmul contexts. Gradient-aware
-calibration, adaptive alternating search and activation replay caches remain
-separate features.
+described below, as do the supported typed matmul contexts and experimental
+gradient-weighted OCTAV. Adaptive alternating search and activation replay caches
+remain separate features.
 
 ### Dataset MSE calibration
 
@@ -484,6 +490,74 @@ collection blocks conversion. Frozen checkpoints and locked imports preserve the
 normal affine contract; unfrozen explicit checkpoints require reset and a full
 new calibration cycle rather than resuming an intermediate step.
 
+### Experimental gradient-weighted OCTAV
+
+`MSEGradOCTAVObserver` (`mse_grad_octav`) requires the literal opt-in
+`experimental=True`. It supports per-tensor symmetric/asymmetric affine activation
+policies (including UINT8 asymmetric and INT16 symmetric/asymmetric), with the
+existing affine signed endpoints, bounds and scale safeguards. It rejects
+per-channel policies. The supported delivery path is `QuantLinear.act_in` and
+`QuantLinear.act_out` through the shared `_fq` bridge; other wrappers must declare
+and implement the same audited differentiable delivery before using it. Static
+weight and bias gradient collection is unsupported. Ordinary weight observers
+and authoritative imported/locked GPTQ grids keep their existing behavior.
+
+Two steps collect the dataset objective:
+
+1. `range` runs without gradients and fixes edges from the complete raw range.
+2. `gradient_histogram` replays the same executions with a caller-supplied scalar
+   loss. Each completed event contributes mass `abs(dL/dx)` and first moment
+   `abs(dL/dx) * x` to its fixed bin.
+
+The proxy is `sum_i abs(dL/dx_i) * quantization_error(x_i)**2`: a gradient-magnitude
+weighted OCTAV approximation, not exact task-loss minimization, a Hessian, or a
+Fisher objective. Gradients are not squared. Actual weighted sample sums replace
+unweighted sums; bin centers are not substituted. Masses and moments accumulate
+directly over all observations without per-observation normalization or averaging
+clipping thresholds. Loss reduction therefore determines sample weighting. The
+[executable example](./examples/calibrate_gradient_synthetic.py) deliberately uses
+a sum-reduced squared loss so uneven batch sizes do not reweight elements.
+
+Each runtime observation creates a distinct value-preserving differentiable
+boundary returned to its downstream computation. Reusing the exact same input in
+two branches creates two targets, so `left.sum() + 3 * right.sum()` delivers
+individual gradients 1 and 3. Boundaries preserve an existing upstream graph, so
+chained observations receive all downstream contributions. Without an existing
+floating graph, a local proxy starts one without mutating caller inputs or
+parameter flags. The runner snapshots each event's original activation values,
+computes all event gradients for that callback, then delivers each detached pair
+once. Missing/disconnected gradients are errors, distinct from numerical zeros.
+Events bind observer, active step, site and execution occurrence. They never
+match by shape or tensor identity, and no capture/replay gradient cache exists.
+
+FP64 operands are formed before weighted products/reductions, accumulation is
+chunk bounded, and exact-zero activation mass is tracked separately under the
+same symmetric/asymmetric solver conventions as ordinary OCTAV. Dtype-only moves
+such as `.half()` preserve range and FP64 scratch precision; device moves preserve
+accumulated values. Non-finite gradients/activations, shape mismatch, invalid
+weighted statistics and solver nonconvergence raise diagnostics. Separate nonzero
+mass avoids cancellation against dominant exact-zero weights. Per-bin integer
+sample counts supply an FP64 summation roundoff bound for statistic validation;
+weighted-product underflow and mass ratios beyond FP64 capacity raise explicitly.
+A valid dataset
+with zero total gradient mass selects deterministic full-range MinMax bounds and
+emits `RuntimeWarning`; this fallback never masks a disconnected event.
+
+Runner state holds only the current callback's graph and events. Parameter values,
+`requires_grad`, existing `.grad` buffers, caller input flags/buffers and module
+training flags remain untouched. Completion and failure clear session state.
+Observer statistics, reports and checkpoints retain no graph or event handles.
+Final candidate derivation and transactional freezing stay in `convert()`;
+reset, failed-cycle invalidation and frozen/unfrozen checkpoint rules follow
+ordinary OCTAV. Direct gradient-step delivery outside the runner rejects rather
+than collecting unweighted statistics.
+
+The [public loss contract](../README.md#gradient-calibration) defines callback
+validation and unsupported inference, recomputation, distributed, higher-order and
+recipe paths. Automatic mask selection uses the centralized
+[attention-mask policy](#attention-mask-observer-policy); explicit incompatible
+mask overrides reject. Existing presets do not enable this experimental observer.
+
 ### Matmul-aware calibration
 
 `MSEMatMulObserver` (`mse_matmul`) and `MSEBatchedMatMulObserver`
@@ -585,7 +659,7 @@ runtime delivery from replayable static tensors explicitly:
 
 | Descriptor | Contract |
 |---|---|
-| `RuntimeObservationSource(site, observer, available_context=frozenset())` | Identifies observations supplied during model execution and the context keys that path actually delivers. |
+| `RuntimeObservationSource(site, observer, available_context=frozenset(), supports_grad=False)` | Identifies runtime observations, wrapper-provided context keys and whether this audited path consumes its differentiable observation boundary downstream. |
 | `StaticObservationSource(site, observer, resolve)` | Identifies a static target and a callable returning its current `Observation`, including available context. |
 
 A resolver obtains the live weight, bias, or constant when called; it must not
@@ -601,8 +675,11 @@ that delivery path. A static target may require runtime activation context, so a
 static descriptor alone does not establish that a step can run independently.
 A runtime source declares its `available_context` keys and supplies those values
 through `_fq(..., context=...)`; merely listing a key does not create its value.
-Missing requirements reject with the site and step; an extra dataset pass cannot
-supply undeclared context. Independently resolvable sources are replayed once per
+`supports_grad=True` is a separate execution capability: merely declaring a
+runtime tensor does not prove it participates in downstream differentiable
+computation. Gradient payloads come from the runner after loss evaluation, not
+from `available_context` or wrapper forward context. Missing requirements reject
+with the site and step; an extra dataset pass cannot supply undeclared context. Independently resolvable sources are replayed once per
 applicable local step, preserving the multiplicity of multiple sources sharing
 an observer. Resolvers read current parameters, including replacements made after
 preparation, without caching observations.
