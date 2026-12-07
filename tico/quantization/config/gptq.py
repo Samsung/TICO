@@ -99,9 +99,13 @@ class GPTQConfig(BaseConfig):
     # Larger values are faster on GPU at the cost of memory (peak extra
     # ~ chunk_size x rows x cols x 2 float tensors); 1 is closest to the
     # original sequential grid search. The winner selection is unchanged by
-    # this knob. Applies to the classic GPTQConfig path (also forwarded by
-    # UniversalGPTQConfig when its resolved quantizer accepts the knob, and
-    # by Qwen3VLGPTQConfig); `Gemma4GPTQConfig` rejects non-default values.
+    # this knob. The winner comparison and tie-breaking rules are unchanged,
+    # but batched and 2-D matmul kernels differ in float rounding, so the
+    # selected grid point may differ from the sequential search when
+    # candidate errors are close. Applies to the classic GPTQConfig path
+    # (also forwarded by UniversalGPTQConfig when its resolved quantizer
+    # accepts the knob, and by Qwen3VLGPTQConfig); `Gemma4GPTQConfig`
+    # rejects non-default values.
     chunk_size: int = 64
 
     # GPTQ.fasterquant params (algorithm hyperparams)

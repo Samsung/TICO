@@ -24,7 +24,13 @@ Covers:
   search against the original sequential grid search for both
   ``mse_for_gptq`` and ``smse_for_gptq``, including with ``mse_tolerance``
   set and an exact tie in the grid (zero channel: every grid point has
-  zero error, so the first grid point must win in both paths).
+  zero error, so the first grid point must win in both paths), plus 4-bit
+  quantization of rounding-midpoint weights.
+
+  Winner parity holds for these fixed seeds on this build; it is NOT a
+  cross-environment guarantee: batched and 2-D matmul kernels differ in
+  floating-point rounding, so near-tied candidates can flip (see the
+  ``chunk_size``/``mse_tolerance`` docs).
 * ``chunk_size`` config validation and the guards rejecting the knob in
   the configs whose quantizer path drops it.
 """
@@ -90,10 +96,11 @@ def _make_quantizer(
     sensitivity=None,
     grid=100,
     maxshrink=0.8,
+    bits=8,
 ):
     q = Quantizer()
     q.configure(
-        bits=8,
+        bits=bits,
         perchannel=True,
         sym=False,
         mse=mse,
@@ -176,26 +183,31 @@ class TestGPTQAdjustedWinnerParity(unittest.TestCase):
         rng_state = torch.random.get_rng_state()
         self.addCleanup(torch.random.set_rng_state, rng_state)
 
-    def _run_pair(self, mse, mse_tolerance, chunk_size, seed):
+    def _run_pair(self, mse, mse_tolerance, chunk_size, seed, bits=8, x_override=None):
         torch.manual_seed(seed)
-        rows, cols = 6, 16
-        x = torch.randn(rows, cols)
-        # Exact tie: every grid point quantizes the zero channel with zero
-        # error, so the FIRST grid point must win in both paths.
-        x[0] = 0.0
+        if x_override is not None:
+            x = x_override.clone()
+            rows, cols = x.shape
+        else:
+            rows, cols = 6, 16
+            x = torch.randn(rows, cols)
+            # Exact tie: every grid point quantizes the zero channel with
+            # zero error, so the FIRST grid point must win in both paths.
+            x[0] = 0.0
         Hinv = _make_spd_inverse(cols)
         sensitivity = None
         if mse == "smse_for_gptq":
             sensitivity = torch.rand(rows, cols) + 0.1
 
         q_ref = _make_quantizer(
-            mse, mse_tolerance=mse_tolerance, sensitivity=sensitivity
+            mse, mse_tolerance=mse_tolerance, sensitivity=sensitivity, bits=bits
         )
         q_bat = _make_quantizer(
             mse,
             mse_tolerance=mse_tolerance,
             chunk_size=chunk_size,
             sensitivity=sensitivity,
+            bits=bits,
         )
         q_ref.scale, q_ref.zero, xmin, xmax = q_ref._compute_scale_zero_bounds(x)
         q_bat.scale, q_bat.zero, xmin_b, xmax_b = q_bat._compute_scale_zero_bounds(x)
@@ -207,9 +219,11 @@ class TestGPTQAdjustedWinnerParity(unittest.TestCase):
         q_bat._optimize_gptq_adjusted(x, Hinv, sensitivity, xmin_b, xmax_b)
         return q_ref, q_bat, x, Hinv, sensitivity, torch.stack(errs), (xmin, xmax)
 
-    def _assert_parity(self, mse, mse_tolerance, chunk_size, seed):
+    def _assert_parity(
+        self, mse, mse_tolerance, chunk_size, seed, bits=8, x_override=None
+    ):
         q_ref, q_bat, _, _, _, _, _ = self._run_pair(
-            mse, mse_tolerance, chunk_size, seed
+            mse, mse_tolerance, chunk_size, seed, bits=bits, x_override=x_override
         )
         self.assertTrue(
             torch.equal(q_bat.scale, q_ref.scale),
@@ -237,6 +251,30 @@ class TestGPTQAdjustedWinnerParity(unittest.TestCase):
             for chunk_size in (64, 1, 7):
                 with self.subTest(mse=mse, chunk_size=chunk_size):
                     self._assert_parity(mse, 1e-5, chunk_size, 5)
+
+    def test_winner_parity_4bit_rounding_midpoints(self):
+        # The flip-prone shape reported for the batched search: 4-bit
+        # quantization of weights sitting near quantization midpoints, where
+        # tiny matmul-kernel rounding differences are most likely to cross a
+        # quantization boundary inside the iterative correction. Winner
+        # equality between chunk sizes holds for these fixed seeds on this
+        # build; it is NOT a cross-environment guarantee — batched and 2-D
+        # matmul kernels are not bit-exact (see the chunk_size docs).
+        cols = 32
+        midpoint_x = (
+            torch.arange(cols, dtype=torch.float32).unsqueeze(0) + 0.5
+        ) * 0.037
+        midpoint_x = midpoint_x + 0.001 * torch.randn(midpoint_x.shape)
+        for chunk_size in (64, 1, 7):
+            with self.subTest(chunk_size=chunk_size):
+                self._assert_parity(
+                    "mse_for_gptq",
+                    0.0,
+                    chunk_size,
+                    12,
+                    bits=4,
+                    x_override=midpoint_x,
+                )
 
     def test_exact_tie_keeps_first_grid_point(self):
         # The zero channel ties exactly (err == 0) at every grid point;

@@ -318,9 +318,14 @@ class Quantizer(nn.Module):
         ``_update_best_params`` immediately per chunk, in the original grid
         order, so the full ``[n_grid, channels, columns]`` tensors never
         coexist and peak memory stays O(chunk_size * rows * cols).  The
-        in-order reduction keeps the winner selection — including the
-        ``mse_tolerance`` semantics and the first-wins tie-breaking —
-        identical to the sequential grid search.
+        in-order reduction keeps the candidate comparison and tie-breaking
+        rules — including the ``mse_tolerance`` semantics and the
+        first-wins tie-breaking — identical to the sequential grid search.
+        The selected candidate itself is NOT guaranteed to be bit-identical:
+        batched and 2-D matmul kernels differ in floating-point rounding,
+        which can cross quantization rounding boundaries inside the
+        iterative correction and change near-tied candidates' errors.
+        ``mse_tolerance`` reduces, but does not eliminate, such flips.
 
         Args:
             x: Prepared tensor
