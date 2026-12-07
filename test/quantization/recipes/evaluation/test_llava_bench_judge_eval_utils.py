@@ -296,6 +296,122 @@ class TestLlavaBenchJudgeEvalUtils(unittest.TestCase):
                 json.loads(summary_path.read_text())["judge_model_id"], "judge-model"
             )
 
+    def test_summary_reports_reproducible_relative_score_interval(self):
+        """The bootstrap interval should bracket the score and be deterministic."""
+        reviews = [
+            {"score_baseline": 9.0, "score_candidate": float(score), "winner": "tie"}
+            for score in (2, 8, 9, 9, 8, 3, 9, 7, 8, 9)
+        ]
+        config = LlavaBenchJudgeConfig()
+
+        first = judge_utils.summarize_reviews(reviews=reviews, config=config)
+        second = judge_utils.summarize_reviews(reviews=reviews, config=config)
+
+        low, high = first["candidate_relative_score_ci95"]
+        self.assertLess(low, first["candidate_relative_score"])
+        self.assertGreater(high, first["candidate_relative_score"])
+        self.assertEqual(
+            first["candidate_relative_score_ci95"],
+            second["candidate_relative_score_ci95"],
+        )
+
+    def test_summary_interval_collapses_for_identical_questions(self):
+        """Questions with identical scores leave no sampling uncertainty."""
+        reviews = [
+            {"score_baseline": 8.0, "score_candidate": 6.0, "winner": "baseline"}
+        ] * 5
+        summary = judge_utils.summarize_reviews(
+            reviews=reviews, config=LlavaBenchJudgeConfig()
+        )
+        self.assertEqual(summary["candidate_relative_score_ci95"], [75.0, 75.0])
+
+    def test_summary_omits_interval_and_order_stats_when_unavailable(self):
+        """One question or unswapped reviews must not report made-up statistics."""
+        reviews = [
+            {"score_baseline": 8.0, "score_candidate": 4.0, "winner": "baseline"}
+        ]
+        summary = judge_utils.summarize_reviews(
+            reviews=reviews, config=LlavaBenchJudgeConfig(judge_swap_order=False)
+        )
+        self.assertIsNone(summary["candidate_relative_score_ci95"])
+        self.assertIsNone(summary["order_disagreement"])
+
+    def test_interval_presence_does_not_depend_on_question_order(self):
+        """Reordering the same score pairs must not make the interval appear."""
+        baseline = [0.0] * 5 + [1.0] * 5
+        candidate = [2.0] * 5 + [3.0] * 5
+        self.assertIsNone(judge_utils.relative_score_ci95(baseline, candidate))
+        self.assertIsNone(
+            judge_utils.relative_score_ci95(baseline[::-1], candidate[::-1])
+        )
+
+        # One zero baseline is enough, wherever it sits.
+        for position in (0, 25, 49):
+            scores = [9.0] * 50
+            scores[position] = 0.0
+            self.assertIsNone(judge_utils.relative_score_ci95(scores, [7.0] * 50))
+
+        # Valid scores keep an interval in either order.
+        baseline = [9.0, 8.0, 9.0, 7.0, 9.0, 8.0]
+        candidate = [2.0, 8.0, 9.0, 3.0, 7.0, 8.0]
+        self.assertIsNotNone(judge_utils.relative_score_ci95(baseline, candidate))
+        self.assertIsNotNone(
+            judge_utils.relative_score_ci95(baseline[::-1], candidate[::-1])
+        )
+
+    def test_zero_candidate_score_keeps_the_interval(self):
+        """A judge may score a failed answer zero; that is a valid numerator."""
+        interval = judge_utils.relative_score_ci95([8.0] * 50, [6.0] * 49 + [0.0])
+        self.assertIsNotNone(interval)
+        low, high = cast(list[float], interval)
+        self.assertLessEqual(low, 73.5)
+        self.assertLessEqual(73.5, high)
+
+    def test_summary_omits_interval_when_a_baseline_score_is_zero(self):
+        """Zero baseline scores must not be resampled into an interval."""
+        reviews = [
+            {"score_baseline": 0.0, "score_candidate": 5.0, "winner": "candidate"}
+        ] * 49 + [
+            {"score_baseline": 1.0, "score_candidate": 5.0, "winner": "candidate"}
+        ]
+        summary = judge_utils.summarize_reviews(
+            reviews=reviews, config=LlavaBenchJudgeConfig()
+        )
+        self.assertIsNone(summary["candidate_relative_score_ci95"])
+        # The point value is still defined and unchanged.
+        self.assertAlmostEqual(summary["candidate_relative_score"], 25000.0)
+
+    def test_swapped_merge_records_order_winners_for_the_summary(self):
+        """A winner that flips with answer order should be counted."""
+
+        def result(score_baseline, score_candidate, winner):
+            return judge_utils.JudgeResult(
+                question_id="q",
+                baseline_label="fp",
+                candidate_label="quant",
+                score_baseline=score_baseline,
+                score_candidate=score_candidate,
+                winner=winner,
+                reason="",
+                raw_judge_output="",
+                metadata={},
+            )
+
+        flipped = judge_utils.merge_swapped_results(
+            result(9.0, 7.0, "baseline"), result(2.0, 9.0, "candidate")
+        ).to_json()
+        stable = judge_utils.merge_swapped_results(
+            result(9.0, 7.0, "baseline"), result(8.0, 6.0, "baseline")
+        ).to_json()
+        self.assertEqual(
+            flipped["metadata"]["order_winners"], ["baseline", "candidate"]
+        )
+
+        summary = judge_utils.summarize_reviews(
+            reviews=[flipped, stable], config=LlavaBenchJudgeConfig()
+        )
+        self.assertEqual(summary["order_disagreement"], {"count": 1, "total": 2})
+
     def test_input_max_length_reserves_generation_budget(self):
         """The input budget should reserve tokens for answer generation."""
         config = LlavaBenchJudgeConfig(max_seq_len=128, max_new_tokens=32)
