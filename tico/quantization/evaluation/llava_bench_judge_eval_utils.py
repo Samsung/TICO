@@ -1022,19 +1022,20 @@ def relative_score_ci95(
     or position bias. A fixed seed keeps the summary reproducible.
 
     Returns ``None`` when fewer than two questions were judged, or when any
-    resample has a zero baseline sum. Such resamples have no relative score,
-    and dropping them would leave an interval of a different distribution.
+    baseline score is zero. A zero is outside the judge's 1-to-10 rubric and
+    marks an unparseable or invalid judge output; it also allows a resample
+    with no relative score. Deciding from the inputs, not from whether such a
+    resample happens to be drawn, keeps the result independent of question
+    order.
     """
     count = len(candidate_scores)
-    if count < 2:
+    if count < 2 or any(score <= 0 for score in baseline_scores):
         return None
     rng = random.Random(_BOOTSTRAP_SEED)
     values: list[float] = []
     for _ in range(_BOOTSTRAP_RESAMPLES):
         picks = [rng.randrange(count) for _ in range(count)]
         baseline_sum = sum(baseline_scores[i] for i in picks)
-        if baseline_sum == 0:
-            return None
         values.append(sum(candidate_scores[i] for i in picks) / baseline_sum * 100.0)
     values.sort()
     low = values[int(0.025 * (len(values) - 1))]

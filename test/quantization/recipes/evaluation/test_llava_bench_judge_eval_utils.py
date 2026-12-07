@@ -336,8 +336,31 @@ class TestLlavaBenchJudgeEvalUtils(unittest.TestCase):
         self.assertIsNone(summary["candidate_relative_score_ci95"])
         self.assertIsNone(summary["order_disagreement"])
 
-    def test_summary_omits_interval_when_a_resample_has_no_baseline_score(self):
-        """Zero-baseline resamples must not be dropped to fabricate an interval."""
+    def test_interval_presence_does_not_depend_on_question_order(self):
+        """Reordering the same score pairs must not make the interval appear."""
+        baseline = [0.0] * 5 + [1.0] * 5
+        candidate = [2.0] * 5 + [3.0] * 5
+        self.assertIsNone(judge_utils.relative_score_ci95(baseline, candidate))
+        self.assertIsNone(
+            judge_utils.relative_score_ci95(baseline[::-1], candidate[::-1])
+        )
+
+        # One zero baseline is enough, wherever it sits.
+        for position in (0, 25, 49):
+            scores = [9.0] * 50
+            scores[position] = 0.0
+            self.assertIsNone(judge_utils.relative_score_ci95(scores, [7.0] * 50))
+
+        # Valid scores keep an interval in either order.
+        baseline = [9.0, 8.0, 9.0, 7.0, 9.0, 8.0]
+        candidate = [2.0, 8.0, 9.0, 3.0, 7.0, 8.0]
+        self.assertIsNotNone(judge_utils.relative_score_ci95(baseline, candidate))
+        self.assertIsNotNone(
+            judge_utils.relative_score_ci95(baseline[::-1], candidate[::-1])
+        )
+
+    def test_summary_omits_interval_when_a_baseline_score_is_zero(self):
+        """Zero baseline scores must not be resampled into an interval."""
         reviews = [
             {"score_baseline": 0.0, "score_candidate": 5.0, "winner": "candidate"}
         ] * 49 + [
