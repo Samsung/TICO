@@ -1022,11 +1022,15 @@ def relative_score_ci95(
     or position bias. A fixed seed keeps the summary reproducible.
 
     Returns ``None`` when fewer than two questions were judged, or when any
-    baseline score is zero. A zero is outside the judge's 1-to-10 rubric and
-    marks an unparseable or invalid judge output; it also allows a resample
-    with no relative score. Deciding from the inputs, not from whether such a
-    resample happens to be drawn, keeps the result independent of question
-    order.
+    baseline score is zero. A zero baseline allows a resample with no relative
+    score, and it usually marks an unparseable judge output. Deciding from the
+    inputs, not from whether such a resample happens to be drawn, keeps the
+    availability of the interval independent of question order; the interval
+    values can still move slightly with order because the resampling is Monte
+    Carlo.
+
+    A zero candidate score is kept. It is a valid numerator, and judges do
+    assign it to answers they consider failed.
     """
     count = len(candidate_scores)
     if count < 2 or any(score <= 0 for score in baseline_scores):

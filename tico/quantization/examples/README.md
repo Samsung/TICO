@@ -588,7 +588,8 @@ The summary also reports how much to trust that number:
   question-sampling uncertainty of this one run, given the judge scores that
   were observed. It does not include judge run-to-run variability or position
   bias. It is `null` when fewer than two questions were judged or when any
-  baseline score is zero, which marks an unparseable or invalid judge output.
+  baseline score is zero, which leaves some resamples without a relative score
+  and usually marks an unparseable judge output.
 - `order_disagreement` counts the questions whose winner changed when the two
   answers were shown in the opposite order. A high count means the judge model
   is position-sensitive. It is a separate diagnostic and is not part of the

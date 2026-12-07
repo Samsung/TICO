@@ -359,6 +359,14 @@ class TestLlavaBenchJudgeEvalUtils(unittest.TestCase):
             judge_utils.relative_score_ci95(baseline[::-1], candidate[::-1])
         )
 
+    def test_zero_candidate_score_keeps_the_interval(self):
+        """A judge may score a failed answer zero; that is a valid numerator."""
+        interval = judge_utils.relative_score_ci95([8.0] * 50, [6.0] * 49 + [0.0])
+        self.assertIsNotNone(interval)
+        low, high = cast(list[float], interval)
+        self.assertLessEqual(low, 73.5)
+        self.assertLessEqual(73.5, high)
+
     def test_summary_omits_interval_when_a_baseline_score_is_zero(self):
         """Zero baseline scores must not be resampled into an interval."""
         reviews = [
