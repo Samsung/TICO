@@ -14,6 +14,8 @@
 
 import unittest
 
+import yaml
+
 from tico.quantization.config import no_quant
 from tico.quantization.config.builders import build_llm_ptq_config
 from tico.quantization.config.ptq import PTQConfig
@@ -21,12 +23,19 @@ from tico.quantization.config.specs import affine, mx
 from tico.quantization.recipes.utils import quant_spec_from_config
 from tico.quantization.wrapq.dtypes import DType
 from tico.quantization.wrapq.observers.base import ObserverBase
+from tico.quantization.wrapq.observers.dataset_mse import DatasetMSEObserver
 from tico.quantization.wrapq.observers.ema import EMAObserver
 from tico.quantization.wrapq.observers.identity import IdentityObserver
 from tico.quantization.wrapq.observers.minmax import MinMaxObserver
 from tico.quantization.wrapq.observers.mse import MSEObserver
+from tico.quantization.wrapq.observers.mse_matmul import (
+    MSEBatchedMatMulObserver,
+    MSEMatMulObserver,
+)
+from tico.quantization.wrapq.observers.mse_octav import MSEOCTAVObserver
 from tico.quantization.wrapq.observers.mx import MXObserver
 from tico.quantization.wrapq.observers.percentile import PercentileObserver
+from tico.quantization.wrapq.qscheme import QScheme
 from tico.quantization.wrapq.wrappers.quant_module_base import QuantModuleBase
 
 
@@ -281,6 +290,92 @@ class TestObserverSelection(unittest.TestCase):
         self.assertEqual(spec.kwargs["num_grid"], 40)
         self.assertIs(spec.kwargs["alternating_search"], False)
 
+    def test_dataset_mse_python_spec_constructs_observer(self):
+        wrapper = DummyWrapper(
+            PTQConfig(
+                activation=affine(
+                    DType.int(16),
+                    observer=DatasetMSEObserver,
+                    num_grid=8,
+                    search_chunk_size=64,
+                )
+            )
+        )
+        self.assertIsInstance(wrapper.obs_act_in, DatasetMSEObserver)
+        self.assertEqual(wrapper.obs_act_in.num_grid, 8)
+        self.assertEqual(wrapper.obs_act_in.search_chunk_size, 64)
+        self.assertEqual(wrapper.obs_act_in.qscheme, QScheme.PER_TENSOR_SYMM)
+        self.assertIsInstance(wrapper.obs_weight, MinMaxObserver)
+
+    def test_dataset_mse_yaml_constructs_observer(self):
+        # Keep the documented recipe fragment executable through the real parser.
+        config = yaml.safe_load("""
+pipeline:
+  - name: ptq
+    activation:
+      kind: affine
+      dtype: int16
+      observer: dataset_mse
+      num_grid: 80
+      search_chunk_size: 1048576
+""")
+        spec = quant_spec_from_config(config["pipeline"][0]["activation"])
+        assert spec is not None
+        wrapper = DummyWrapper(PTQConfig(activation=spec))
+        self.assertIsInstance(wrapper.obs_act_in, DatasetMSEObserver)
+        self.assertEqual(wrapper.obs_act_in.dtype, DType.int(16))
+        self.assertEqual(wrapper.obs_act_in.qscheme, QScheme.PER_TENSOR_SYMM)
+        self.assertEqual(wrapper.obs_act_in.num_grid, 80)
+        self.assertEqual(wrapper.obs_act_in.search_chunk_size, 1048576)
+
+    def test_dataset_mse_path_override_constructs_observer(self):
+        cfg = PTQConfig(
+            overrides={
+                "block.proj.act_out": {
+                    "observer": "DATASET_MSE",
+                    "num_grid": 4,
+                    "search_chunk_size": 3,
+                }
+            }
+        )
+        wrapper = DummyWrapper(cfg.child("block").child("proj"))
+        self.assertIsInstance(wrapper.obs_act_out, DatasetMSEObserver)
+        self.assertEqual(wrapper.obs_act_out.num_grid, 4)
+        self.assertEqual(wrapper.obs_act_out.search_chunk_size, 3)
+        self.assertEqual(wrapper.obs_act_out.qscheme, QScheme.PER_TENSOR_ASYMM)
+        self.assertIsInstance(wrapper.obs_act_in, MinMaxObserver)
+
+    def test_dataset_mse_quant_spec_override_replaces_mse_options(self):
+        cfg = PTQConfig(
+            activation=affine(
+                DType.uint(8), observer=MSEObserver, alternating_search=False
+            ),
+            overrides={
+                "block.act_out": affine(
+                    DType.int(16), observer=DatasetMSEObserver, num_grid=3
+                )
+            },
+        )
+        wrapper = DummyWrapper(cfg.child("block"))
+        self.assertIsInstance(wrapper.obs_act_in, MSEObserver)
+        self.assertIs(wrapper.obs_act_in.alternating_search, False)
+        self.assertIsInstance(wrapper.obs_act_out, DatasetMSEObserver)
+        self.assertEqual(wrapper.obs_act_out.num_grid, 3)
+        self.assertEqual(wrapper.obs_act_out.dtype, DType.int(16))
+
+    def test_dataset_mse_rejects_legacy_mse_search_options(self):
+        spec = quant_spec_from_config(
+            {
+                "kind": "affine",
+                "dtype": "uint8",
+                "observer": "dataset_mse",
+                "alternating_search": True,
+            }
+        )
+        assert spec is not None
+        with self.assertRaisesRegex(TypeError, "alternating_search"):
+            DummyWrapper(PTQConfig(activation=spec))
+
     def test_override_string_observer_resolves_to_class(self):
         cfg = PTQConfig(overrides={"act_in": {"observer": "mse", "num_grid": 80}})
 
@@ -337,3 +432,118 @@ class TestObserverSelection(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestOCTAVSelection(unittest.TestCase):
+    def test_recipe_and_nested_selection(self):
+        spec = quant_spec_from_config(yaml.safe_load("""
+kind: affine
+dtype: int8
+observer: mse_octav
+num_bins: 64
+max_iters: 200
+tolerance: 0.00001
+histogram_chunk_size: 31
+"""))
+        assert spec is not None
+        config = PTQConfig(overrides={"block.act_in": spec})
+        wrapper = DummyWrapper(config.child("block"))
+        self.assertIsInstance(wrapper.obs_act_in, MSEOCTAVObserver)
+        self.assertEqual(wrapper.obs_act_in.num_bins, 64)
+        self.assertEqual(wrapper.obs_act_in.histogram_chunk_size, 31)
+        self.assertEqual(wrapper.obs_act_in.qscheme, QScheme.PER_TENSOR_SYMM)
+        self.assertIsInstance(wrapper.obs_act_out, MinMaxObserver)
+
+    def test_selector_and_algorithm_options_validation(self):
+        config = PTQConfig(
+            overrides={"act_in": {"observer": "MSE_OCTAV", "num_bins": 64}}
+        )
+        self.assertIsInstance(DummyWrapper(config).obs_act_in, MSEOCTAVObserver)
+        with self.assertRaisesRegex(TypeError, "alternating_search"):
+            DummyWrapper(
+                PTQConfig(
+                    activation=affine(
+                        DType.int(8), observer=MSEOCTAVObserver, alternating_search=True
+                    )
+                )
+            )
+
+
+class TestAttentionMaskSelection(unittest.TestCase):
+    MASK_SITES = ("attn_mask", "attention_mask", "causal_mask", "mask_add")
+    ACTIVATION_SPECS = (
+        affine(DType.int(16), observer=DatasetMSEObserver, num_grid=4),
+        affine(DType.int(16), observer=MSEOCTAVObserver, num_bins=32),
+        affine(DType.int(16), observer=MSEMatMulObserver, search_chunk_size=32),
+        affine(DType.int(16), observer=MSEBatchedMatMulObserver, search_chunk_size=32),
+    )
+
+    def test_automatic_mask_policy_preserves_grid_policy(self):
+        for spec in self.ACTIVATION_SPECS:
+            config = build_llm_ptq_config(
+                model_type="llama",
+                num_hidden_layers=1,
+                activation=spec,
+            )
+            wrapper = DummyWrapper(config)
+            self.assertIs(type(wrapper.obs_act_in), spec.observer)
+            for option, value in spec.kwargs.items():
+                self.assertEqual(getattr(wrapper.obs_act_in, option), value)
+            for name in self.MASK_SITES:
+                with self.subTest(observer=spec.observer.__name__, site=name):
+                    # MinMax does not accept the role's algorithm options.
+                    observer = wrapper._make_obs(name)
+                    self.assertIs(type(observer), MinMaxObserver)
+                    self.assertEqual(observer.dtype, DType.int(16))
+                    self.assertEqual(observer.qscheme, QScheme.PER_TENSOR_SYMM)
+
+    def test_mask_grid_override_preserves_precedence(self):
+        dtype = DType.uint(4)
+        qscheme = QScheme.PER_CHANNEL_ASYMM
+        for spec in self.ACTIVATION_SPECS:
+            config = PTQConfig(
+                activation=spec,
+                overrides={
+                    name: {"dtype": dtype, "qscheme": qscheme}
+                    for name in self.MASK_SITES
+                },
+            )
+            wrapper = DummyWrapper(config)
+            for name in self.MASK_SITES:
+                with self.subTest(observer=spec.observer.__name__, site=name):
+                    observer = wrapper._make_obs(
+                        name,
+                        dtype=DType.int(8),
+                        qscheme=QScheme.PER_TENSOR_SYMM,
+                        channel_axis=-1,
+                    )
+                    self.assertIs(type(observer), MinMaxObserver)
+                    self.assertEqual(observer.dtype, dtype)
+                    self.assertEqual(observer.qscheme, qscheme)
+                    self.assertEqual(observer.channel_axis, -1)
+
+    def test_explicit_incompatible_mask_observer_is_rejected(self):
+        for spec in self.ACTIVATION_SPECS:
+            wrapper = DummyWrapper(
+                PTQConfig(overrides={name: spec for name in self.MASK_SITES})
+            )
+            for name in self.MASK_SITES:
+                with (
+                    self.subTest(observer=spec.observer.__name__, site=name),
+                    self.assertRaisesRegex(ValueError, f"attention mask site {name!r}"),
+                ):
+                    wrapper._make_obs(name)
+
+    def test_default_minmax_and_legacy_mse_keep_mask_sites(self):
+        default = DummyWrapper(PTQConfig())
+        legacy = DummyWrapper(
+            PTQConfig(
+                activation=affine(DType.int(16), observer=MSEObserver, num_grid=4)
+            )
+        )
+        for name in self.MASK_SITES:
+            with self.subTest(site=name):
+                self.assertIs(type(default._make_obs(name)), MinMaxObserver)
+                observer = legacy._make_obs(name)
+                self.assertIs(type(observer), MSEObserver)
+                self.assertEqual(observer.num_grid, 4)

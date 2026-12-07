@@ -167,3 +167,44 @@ Python-heap number. `--tracemalloc` adds the Python allocator's peak as a second
 figure that excludes mapped pages. Outputs below the streaming inline budget still show
 the FlatBuffer builder's inline packing cost in every mode; see
 [`docs/large_circle_export.md`](../../docs/large_circle_export.md#streaming-file-saves).
+
+## Matmul observer scoring benchmark
+
+`benchmark_matmul_observer.py` compares the original PR6 scorer (loaded read-only
+from its Git commit) with the current scorer, using identical deterministic tensors,
+affine candidates, chunk size, dtype and thread count. Every implementation/case
+runs in a fresh process. No model download or GPU is required:
+
+```bash
+python3 -m test.performance.benchmark_matmul_observer \
+  --cases linear_small,linear_medium,key_small,key_medium,value_small,value_medium \
+  --num-grid 8 --chunk-size 1048576 --threads 2 --repeat 3 --json > /tmp/matmul-small.json
+
+# Analytical OLD call counts only: these are not measured timings.
+python3 -m test.performance.benchmark_matmul_observer \
+  --cases linear_representative,key_representative,value_representative,key_decode_representative,value_decode_representative \
+  --num-grid 80 --chunk-size 1048576 --estimate-only > /tmp/matmul-call-estimates.json
+
+# Measure only the current implementation at the representative dimensions.
+python3 -m test.performance.benchmark_matmul_observer \
+  --cases linear_representative,key_representative,value_representative,key_decode_representative,value_decode_representative \
+  --implementations new --num-grid 2 --chunk-size 1048576 --threads 2 --json > /tmp/matmul-large-new.json
+```
+
+Representative inputs are Linear `X[1,512,2048]`, `W[2048,2048]`, and attention
+`KV[1,8,512,64]`, `Q[1,32,512,64]`, `P[1,32,512,512]`. Decode changes only the
+query extent to one. `--num-grid N` produces `N+1` candidates, including MinMax.
+`--device cuda` explicitly requests an available CUDA device; CPU remains the
+default. All old/new candidate scores and selected grids are checked when both
+implementations run. Timings are observations, with no CI speed threshold.
+
+Timers cover one `candidate_error` delivery, including validation, and exclude
+range/grid setup and instrumentation. Separate instrumentation records actual matmul
+and fake-quant kernel calls, actual residual calls/processed elements, peak newly
+live tensor-storage bytes, and the largest
+new tensor. This tensor measure excludes input operands, preallocated observer state,
+backend workspace and allocator caches; it is not total process memory. Process
+high-water RSS includes imports, inputs, setup and earlier runs in the same worker.
+CUDA workers additionally report incremental allocated-memory peaks for timed scoring.
+Compare the same cases/options and inspect the recorded source hash and baseline
+commit when reproducing results. Outputs belong outside the repository.

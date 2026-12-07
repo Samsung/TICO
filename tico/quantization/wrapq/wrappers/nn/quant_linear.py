@@ -21,8 +21,12 @@ import torch.nn.functional as F
 from tico.quantization.config.ptq import PTQConfig
 
 from tico.quantization.wrapq.mode import Mode
+from tico.quantization.wrapq.observers.matmul_context import LinearInputContext
 from tico.quantization.wrapq.qscheme import QScheme
-from tico.quantization.wrapq.wrappers.quant_module_base import QuantModuleBase
+from tico.quantization.wrapq.wrappers.quant_module_base import (
+    QuantModuleBase,
+    RuntimeObservationSource,
+)
 from tico.quantization.wrapq.wrappers.registry import register
 
 
@@ -51,11 +55,11 @@ class QuantLinear(QuantModuleBase):
                 "weight", self.obs_weight, lambda: self.module.weight
             ),
         )
-        static_observers = {self.obs_weight}
-        return static + self._runtime_observation_sources(
-            observer
-            for observer in self._all_observers()
-            if observer not in static_observers
+        return static + (
+            RuntimeObservationSource(
+                "act_in", self.obs_act_in, frozenset({"linear_matmul"})
+            ),
+            RuntimeObservationSource("act_out", self.obs_act_out),
         )
 
     def _prepare_calibration(self) -> None:
@@ -63,7 +67,14 @@ class QuantLinear(QuantModuleBase):
         self._collect_static(self.obs_weight, self.module.weight)
 
     def forward(self, x):
-        x_q = self._fq(x, self.obs_act_in)
+        if self._requires_observation_context(self.obs_act_in, "linear_matmul"):
+            x_q = self._fq(
+                x,
+                self.obs_act_in,
+                context={"linear_matmul": LinearInputContext(self.module.weight)},
+            )
+        else:
+            x_q = self._fq(x, self.obs_act_in)
 
         w = self.module.weight
         if self._mode is Mode.QUANT:

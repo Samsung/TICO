@@ -24,6 +24,13 @@ import tico
 import torch
 from tico.circle import CircleDocument
 from tico.circle.runtime import CircleReferenceRuntime
+from tico.quantization import calibrate, convert, prepare
+from tico.quantization.config import affine, PTQConfig
+from tico.quantization.recipes.debug.cpu_fixtures import llama_model
+from tico.quantization.wrapq.dtypes import DType
+from tico.quantization.wrapq.observers.dataset_mse import DatasetMSEObserver
+from tico.quantization.wrapq.observers.minmax import MinMaxObserver
+from tico.quantization.wrapq.observers.mse_octav import MSEOCTAVObserver
 
 from tico.quantization.wrapq.utils.version import has_transformers_for
 from tico.quantization.wrapq.wrappers.llama.quant_attention import QuantLlamaAttention
@@ -152,6 +159,66 @@ class TestLlamaAttentionMasks(unittest.TestCase):
 
     def test_model_binary_masks(self):
         self._check_binary_masks("model")
+
+    def test_finite_causal_padding_mask_with_dataset_observers(self):
+        # Each query can attend to key zero. The last key is padding, and
+        # causality also masks the second key for the first query.
+        input_ids = torch.tensor([[3, 5, 0]])
+        keep = torch.tensor([[True, True, False]])
+        allowed = torch.ones((3, 3), dtype=torch.bool).tril() & keep
+
+        def forward(model, tokens):
+            return model(
+                input_ids=tokens,
+                attention_mask=keep,
+                use_cache=True,
+                output_attentions=True,
+                return_dict=True,
+            )
+
+        for profile, layout in (
+            ("reference_eval", "batched"),
+            ("npu_export", "unrolled"),
+        ):
+            for spec in (
+                affine(DType.int(16), observer=DatasetMSEObserver, num_grid=4),
+                affine(DType.int(16), observer=MSEOCTAVObserver, num_bins=32),
+            ):
+                observer = spec.observer
+                with self.subTest(layout=layout, observer=observer.__name__):
+                    config = PTQConfig(
+                        activation=spec,
+                        model_args={"profile": profile},
+                        attention_mask_fill_value=-120.0,
+                    )
+                    prepared = prepare(llama_model(head_dim=4, layers=1), config)
+                    attention = next(
+                        module
+                        for module in prepared.modules()
+                        if isinstance(module, QuantLlamaAttention)
+                    )
+                    self.assertEqual(attention.attn_options.layout, layout)
+                    self.assertIs(type(attention.obs_attn_mask), MinMaxObserver)
+                    self.assertIs(type(attention.obs_mask_add), MinMaxObserver)
+                    self.assertIs(type(attention.obs_logits), observer)
+                    self.assertIs(type(attention.obs_softmax), observer)
+
+                    report = calibrate(
+                        prepared,
+                        data_factory=lambda: iter((input_ids,)),
+                        forward_fn=forward,
+                    )
+                    self.assertEqual(report.runtime_passes, 2)
+                    quantized = convert(prepared)
+                    attention.obs_attn_mask.require_frozen()
+                    attention.obs_mask_add.require_frozen()
+                    with torch.no_grad():
+                        weights = forward(quantized, input_ids).attentions[0]
+                    self.assertEqual(weights.shape, (1, 2, 3, 3))
+                    self.assertEqual(
+                        torch.count_nonzero(weights.masked_select(~allowed)), 0
+                    )
+                    self.assertTrue((weights.masked_select(allowed) > 0).all())
 
     def test_integer_mask_circle_matches_boolean_mask(self):
         wrapper = cast(QuantLlamaAttention, self._wrapper("attention", "npu_export"))

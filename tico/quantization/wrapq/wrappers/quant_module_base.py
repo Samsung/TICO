@@ -24,6 +24,7 @@ from tico.quantization.config.utils import auto_qscheme_for, dtype_is_unsigned
 from tico.quantization.wrapq.dtypes import DType
 from tico.quantization.wrapq.mode import Mode
 from tico.quantization.wrapq.observers.base import Observation, ObserverBase
+from tico.quantization.wrapq.observers.minmax import MinMaxObserver
 from tico.quantization.wrapq.qscheme import QScheme
 
 
@@ -317,6 +318,23 @@ class QuantModuleBase(nn.Module, ABC):
         ):
             missing_keys.remove(prefix + "_extra_state")
 
+    def _requires_observation_context(self, obs: ObserverBase, key: str) -> bool:
+        """Whether this call must supply borrowed context to an active step.
+
+        Counterpart construction belongs to the wrapper that owns the arithmetic.
+        Settled, bypassed and authoritative grids need only the usual shape gate.
+        """
+        if (
+            self._mode is not Mode.CALIB
+            or not obs.enabled
+            or not obs.collection_required
+            or obs.authoritative_collection
+            or obs.collection_complete
+        ):
+            return False
+        step = obs.active_collection_step
+        return step is not None and key in step.required_context
+
     def _fq(
         self,
         x: torch.Tensor,
@@ -494,6 +512,26 @@ class QuantModuleBase(nn.Module, ABC):
             final_kw["dtype"] = final_dtype
         if final_qscheme is not None:
             final_kw["qscheme"] = final_qscheme
+
+        # Preserve the full range of finite mask sentinels, including masked
+        # logits at mask_add immediately before softmax. Observer classes can
+        # opt out of these sites. An explicit incompatible override is an error.
+        if name in {
+            "attn_mask",
+            "attention_mask",
+            "causal_mask",
+            "mask_add",
+        } and not getattr(obs_type, "supports_attention_mask", True):
+            if user_observer is not _UNSPEC:
+                raise ValueError(
+                    f"Observer {obs_type.__name__} does not support attention mask site {name!r}."
+                )
+            obs_type = MinMaxObserver
+            final_kw = {
+                key: value
+                for key, value in final_kw.items()
+                if key in {"dtype", "qscheme", "channel_axis"}
+            }
 
         return obs_type(**final_kw, name=name)
 

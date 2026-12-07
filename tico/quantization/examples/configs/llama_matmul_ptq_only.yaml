@@ -1,0 +1,75 @@
+model:
+  family: llama
+  name_or_path: Maykeye/TinyLLama-v0
+  trust_remote_code: false
+  hf_token: null
+  cache_dir: null
+
+runtime:
+  device: cpu
+  dtype: float32
+  seed: 42
+  show_progress: true
+
+model_args:
+  profile: reference_eval
+
+calibration:
+  dataset: Salesforce/wikitext
+  dataset_config: wikitext-2-raw-v1
+  split: train
+  n_samples: 8
+  seq_len: 256
+  decode_steps: 2
+
+pipeline:
+  - name: ptq
+    enabled: true
+    profile: reference_eval
+    activation: int16
+    linear_weight: uint8
+    embedding_weight: uint8
+    lm_head_weight: uint8
+    norm_weight: int16
+    strict_wrap: true
+    decode_calibration_steps: 2
+    specs:
+      linear_reconstruction:
+        kind: affine
+        dtype: int8
+        observer: mse_matmul
+        num_grid: 8
+        search_chunk_size: 1048576
+      attention_reconstruction:
+        kind: affine
+        dtype: int8
+        observer: mse_batched_matmul
+        num_grid: 8
+        search_chunk_size: 1048576
+    override_policies:
+      - name: linear_inputs
+        target:
+          component: text
+          layers: all
+          op_type: linear
+          observer_role: input_activation
+        spec: linear_reconstruction
+      - name: attention_compute_operands
+        target:
+          component: text
+          layers: all
+          module: self_attn
+          observers: [present_key, present_value]
+        spec: attention_reconstruction
+
+evaluation:
+  enabled: false
+  perplexity: null
+  lm_eval_tasks: null
+  max_seq_len: 256
+
+export:
+  enabled: false
+  output_dir: ./out/llama_matmul_ptq_only
+  max_seq_len: 256
+  artifacts: [ptq_checkpoint]
