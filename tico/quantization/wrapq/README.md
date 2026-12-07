@@ -489,8 +489,9 @@ new calibration cycle rather than resuming an intermediate step.
 `MSEMatMulObserver` (`mse_matmul`) and `MSEBatchedMatMulObserver`
 (`mse_batched_matmul`) reuse Dataset MSE's fixed, dataset-wide affine candidates.
 The `range` step freezes the candidate grids, including the existing MinMax grid.
-The `candidate_error` replay sums output reconstruction SSE for every candidate;
-the minimum total wins, with the first candidate (MinMax) retained on exact ties.
+The second calibration pass, `candidate_error`, sums output reconstruction SSE
+for every candidate. The minimum total wins, with the first candidate (MinMax)
+retained on exact ties.
 They support per-tensor symmetric/asymmetric activation grids. `num_grid` and
 `search_chunk_size` have the same validation and defaults as Dataset MSE.
 
@@ -537,20 +538,31 @@ fake-quantized once per candidate and reused across every output/query tile and
 GQA replica. A Linear weight or per-batch/KV-head counterpart group that fits the
 budget is converted to FP64 once for the current observation; larger operands
 are converted in bounded slices. If even one full-width residual row exceeds
-the budget, output and contraction axes are tiled, and partial residuals may be
-recomputed for different output tiles. Partial contraction outputs are always
-added before squaring, preserving cross terms. Changing the budget can change
-FP64 reduction order, but does not change the reconstruction objective.
+the budget, the bounded fallback tiles the output and contraction axes. This
+can substantially increase residual recomputation and the number of small FP64
+matmul calls. Partial contraction outputs are always added before squaring,
+preserving cross terms. The reconstruction objective is the same at every
+budget, with possible differences in FP64 reduction order.
+
+A budget at least as large as the contraction is the minimum for avoiding this
+fallback. Scoring time still depends on the operand shapes, number of candidates
+and device. For Linear, use each layer's actual input feature count. For example,
+`down_proj` takes `intermediate_size` inputs and produces `hidden_size` outputs.
+For attention Key, use the head dimension. For Value, use the full present KV
+sequence length (past and current tokens). Smaller budgets still use bounded
+scoring. Each observer emits a `UserWarning` on the first over-budget contraction
+during scoring in a calibration cycle, and `reset()` clears that warning state.
 
 `search_chunk_size` limits the element count of each newly allocated scoring
 work tensor. Borrowed inputs and existing candidate/statistic buffers are
-excluded. Multiple work tensors can coexist, so this is neither a byte limit nor
-a total peak-memory guarantee. Persistent statistics are O(candidates),
-independent of dataset size, and no Tkv-by-Tkv Gram is constructed. Counterparts
-and residual reuse are local to the current observation: no activation, Q/P,
-autograd graph, whole model or Gram cache is retained. Context creation is gated
-by the active step and is skipped for completed observers, bypass, imported
-locks and quantized inference.
+excluded from this limit. Multiple work tensors can coexist, so peak memory in
+bytes depends on the dtypes and sizes of all live tensors.
+
+Persistent statistics are O(candidates), independent of dataset size, and no
+Tkv-by-Tkv Gram is constructed. Counterparts and residual reuse are local to the
+current observation, with no activation, Q/P, autograd graph, whole model or
+Gram cache retained. Context creation is gated by the active step and is skipped
+for completed observers, bypass, imported locks and quantized inference.
 
 Use normal baseline observers and apply overrides only to the supported sites;
 see the executable [Python and recipe examples](../examples/configs/README.md#matmul-aware-calibration).

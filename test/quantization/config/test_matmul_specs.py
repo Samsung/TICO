@@ -119,6 +119,7 @@ class TestMatmulSpecs(unittest.TestCase):
         self.assertEqual(report.runtime_passes, 2)
         convert(prepared)
         for obs in linear + attention:
+            self.assertEqual(obs.search_chunk_size, 1 << 20)
             scale = obs.require_frozen().scale
             assert scale is not None
             self.assertEqual(scale.numel(), 1)

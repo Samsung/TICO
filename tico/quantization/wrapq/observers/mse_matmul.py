@@ -15,6 +15,7 @@
 """Dataset-wide affine candidate searches using matmul reconstruction error."""
 
 import math
+import warnings
 from typing import Optional
 
 import torch
@@ -57,6 +58,10 @@ class _MatMulObserverBase(DatasetMSEObserver):
             num_grid=num_grid,
             search_chunk_size=search_chunk_size,
         )
+
+    def reset(self) -> None:
+        super().reset()
+        self._warned_small_budget = False
 
     def collection_steps(self) -> tuple[CollectionStep, ...]:
         return CollectionStep("range"), CollectionStep(
@@ -178,12 +183,22 @@ class _MatMulObserverBase(DatasetMSEObserver):
         x = observation.tensor
         self._validate_operand(x, x, "observed activation")
         payload = observation.context[self.context_key]
-        self._validate_context(x, payload)
+        contraction = self._validate_context(x, payload)
+        if contraction > self.search_chunk_size and not self._warned_small_budget:
+            self._warned_small_budget = True
+            warnings.warn(
+                f"Observer {self.name!r}: contraction extent {contraction} exceeds "
+                f"search_chunk_size={self.search_chunk_size}. This can increase "
+                "residual recomputation and small FP64 matmul calls. Increase "
+                "search_chunk_size to avoid the tiled fallback.",
+                UserWarning,
+                stacklevel=4,
+            )
         self._align_collection_device(x.device)
         self._accumulate_matmul(x, payload)
         self.element_count[0] += x.numel()
 
-    def _validate_context(self, x, payload):
+    def _validate_context(self, x, payload) -> int:
         raise NotImplementedError
 
     def _accumulate_matmul(self, x, payload):
@@ -201,7 +216,7 @@ class MSEMatMulObserver(_MatMulObserverBase):
 
     context_key = "linear_matmul"
 
-    def _validate_context(self, x, payload):
+    def _validate_context(self, x, payload) -> int:
         if not isinstance(payload, LinearInputContext):
             raise TypeError(
                 f"Observer {self.name!r}: linear_matmul requires LinearInputContext."
@@ -212,6 +227,7 @@ class MSEMatMulObserver(_MatMulObserverBase):
             raise ValueError(
                 f"Observer {self.name!r}: Linear input [..., K] requires weight [O, K] with the same contraction extent."
             )
+        return x.shape[-1]
 
     def _accumulate_matmul(self, x, payload):
         counterpart = self._counterpart(payload.weight).unsqueeze(0)
@@ -249,7 +265,7 @@ class MSEBatchedMatMulObserver(_MatMulObserverBase):
 
     context_key = "attention_matmul"
 
-    def _validate_context(self, x, payload):
+    def _validate_context(self, x, payload) -> int:
         if not isinstance(payload, (AttentionKeyContext, AttentionValueContext)):
             raise TypeError(
                 f"Observer {self.name!r}: attention_matmul requires AttentionKeyContext or AttentionValueContext."
@@ -286,6 +302,7 @@ class MSEBatchedMatMulObserver(_MatMulObserverBase):
             raise ValueError(
                 f"Observer {self.name!r}: attention counterpart has incompatible contraction extent."
             )
+        return extent
 
     def _accumulate_matmul(self, x, payload):
         is_key = isinstance(payload, AttentionKeyContext)

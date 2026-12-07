@@ -40,6 +40,8 @@ from tico.quantization.wrapq.observers.mse_matmul import (
 from tico.quantization.wrapq.wrappers.llama.quant_attention import QuantLlamaAttention
 from torch import nn
 
+from test.quantization.wrapq.observers.test_mse_matmul import _BUDGET_WARNING
+
 MatmulPayload = LinearInputContext | AttentionKeyContext | AttentionValueContext
 MatmulObserver = MSEMatMulObserver | MSEBatchedMatMulObserver
 
@@ -262,6 +264,7 @@ class TestMatmulCalibration(unittest.TestCase):
                     return originals[type(observer)](observer, observation)
 
                 with (
+                    self.assertWarnsRegex(UserWarning, _BUDGET_WARNING),
                     patch.object(attention, "_apply_rope", record_rope),
                     patch.object(attention, "_fq", record_fq),
                     patch.object(MSEMatMulObserver, "_observe", record),

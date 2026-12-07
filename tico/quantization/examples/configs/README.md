@@ -583,6 +583,11 @@ policy continues to cover outputs, storage grids, RoPE and masks. The runnable
 named specs and selectors to target decoder Linear inputs and Llama attention
 compute operands on CPU, including connected prefill/decode. It uses the normal
 model/dataset loaders; the synthetic CPU tests require no remote downloads.
+Both reconstruction specs use a `search_chunk_size` of 1048576 elements per
+scoring tensor. When adapting the preset to larger models or longer contexts,
+check the budget against the actual contraction extents to avoid the slower
+tiled fallback. See [scoring budget guidance](../../wrapq/README.md#matmul-aware-calibration).
+
 For a single layer the equivalent PTQ stage fragment is:
 
 ```yaml

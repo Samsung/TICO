@@ -17,13 +17,16 @@
 import copy
 import gc
 import unittest
+import warnings
 import weakref
+from contextlib import contextmanager, nullcontext
 from dataclasses import FrozenInstanceError
 
 import torch
 
 from tico.quantization.wrapq.dtypes import INT4, UINT4
 from tico.quantization.wrapq.observers.base import CollectionStep, Observation
+from tico.quantization.wrapq.observers.dataset_mse import DatasetMSEObserver
 from tico.quantization.wrapq.observers.matmul_context import (
     AttentionKeyContext,
     AttentionValueContext,
@@ -36,6 +39,15 @@ from tico.quantization.wrapq.observers.mse_matmul import (
 from tico.quantization.wrapq.qscheme import QScheme
 
 from test.quantization.wrapq.observers.test_dataset_mse import _reference
+
+_BUDGET_WARNING = r"Observer .*: contraction extent \d+ exceeds search_chunk_size=\d+\."
+
+
+@contextmanager
+def _capture_budget_warnings():
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.filterwarnings("always", message=_BUDGET_WARNING, category=UserWarning)
+        yield caught
 
 
 def _context_key(payload):
@@ -114,6 +126,24 @@ class MatmulObserverTest(unittest.TestCase):
         observer = MSEMatMulObserver if kind == "linear" else MSEBatchedMatMulObserver
         return observer(name="arbitrary role name", dtype=UINT4, num_grid=8, **kwargs)
 
+    def _collect_with_budget_warning(self, observer, samples):
+        with self.assertWarnsRegex(UserWarning, _BUDGET_WARNING):
+            return _collect(observer, samples)
+
+    def _assert_budget_warning(self, caught, observer, extent):
+        self.assertEqual(len(caught), 1)
+        self.assertIs(caught[0].category, UserWarning)
+        message = str(caught[0].message)
+        self.assertIn(f"Observer {observer.name!r}", message)
+        self.assertIn(
+            f"contraction extent {extent} exceeds search_chunk_size="
+            f"{observer.search_chunk_size}",
+            message,
+        )
+        self.assertIn("residual recomputation", message)
+        self.assertIn("small FP64 matmul calls", message)
+        self.assertIn("Increase search_chunk_size", message)
+
     def _assert_reference(self, observer, samples):
         lowers, uppers, scales, zps, sse = _expected(
             samples,
@@ -182,6 +212,86 @@ class MatmulObserverTest(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "per.tensor|channel"):
                         self._observer(kind, **kwargs)
 
+    def test_linear_budget_warning_uses_validated_input_feature_extent(self):
+        budget = 3
+        for extent in (budget, budget + 1):
+            with self.subTest(extent=extent):
+                values = torch.randn(2, extent)
+                weight = torch.randn(5, extent)
+                observer = self._observer(search_chunk_size=budget)
+                with _capture_budget_warnings() as caught:
+                    observer.begin_step("range")
+                    observer.collect(values)
+                    observer.end_step("range")
+                    self.assertEqual(caught, [])
+                    observer.begin_step("candidate_error")
+                    invalid_weight = LinearInputContext(weight[:, :-1])
+                    with self.assertRaisesRegex(ValueError, "same contraction extent"):
+                        observer.observe(
+                            Observation(values, {"linear_matmul": invalid_weight})
+                        )
+                    self.assertEqual(caught, [])
+                    sample = (values, LinearInputContext(weight))
+                    observation = Observation(values, {"linear_matmul": sample[1]})
+                    observer.observe(observation)
+                    observer.observe(observation)
+                    observer.end_step("candidate_error")
+                if extent > budget:
+                    self._assert_budget_warning(caught, observer, extent)
+                else:
+                    self.assertEqual(caught, [])
+                self._assert_reference(observer, [sample, sample])
+
+    def test_attention_key_budget_warning_uses_head_dimension(self):
+        # The sequence length exceeds the budget, but the head dimension fits.
+        values = torch.randn(1, 2, 4, 2)
+        payload = AttentionKeyContext(torch.randn(1, 4, 2, 2), 2)
+        observer = self._observer("attention", search_chunk_size=3)
+        with _capture_budget_warnings() as caught:
+            _collect(observer, [(values, payload)])
+        self.assertEqual(caught, [])
+
+    def test_attention_value_budget_warns_at_first_decode_overage_and_after_reset(self):
+        budget = 3
+        values = torch.randn(1, 2, budget + 1, 2)
+        prefill = (
+            values[:, :, :budget],
+            AttentionValueContext(torch.randn(1, 4, 3, budget).softmax(-1), 2),
+        )
+        decode = (
+            values,
+            AttentionValueContext(torch.randn(1, 4, 1, budget + 1).softmax(-1), 2),
+        )
+        samples = [prefill, decode, decode]
+        observer = self._observer("attention", search_chunk_size=budget)
+        with _capture_budget_warnings() as caught:
+            observer.begin_step("range")
+            for tensor, _ in samples:
+                observer.collect(tensor)
+            observer.end_step("range")
+            observer.begin_step("candidate_error")
+            observer.observe(Observation(prefill[0], {"attention_matmul": prefill[1]}))
+            invalid_heads = AttentionValueContext(torch.ones(1, 3, 1, budget + 1), 2)
+            with self.assertRaisesRegex(ValueError, "batch/head mapping"):
+                observer.observe(
+                    Observation(values, {"attention_matmul": invalid_heads})
+                )
+            self.assertEqual(caught, [])
+            observation = Observation(decode[0], {"attention_matmul": decode[1]})
+            observer.observe(observation)
+            self._assert_budget_warning(caught, observer, budget + 1)
+            observer.observe(observation)
+            observer.end_step("candidate_error")
+        self._assert_budget_warning(caught, observer, budget + 1)
+        previous_sse = observer.candidate_sse.clone()
+
+        observer.reset()
+        with _capture_budget_warnings() as caught:
+            _collect(observer, samples)
+        self._assert_budget_warning(caught, observer, budget + 1)
+        torch.testing.assert_close(observer.candidate_sse, previous_sse, rtol=0, atol=0)
+        self._assert_reference(observer, samples)
+
     def test_linear_full_offdiagonal_loss_and_unequal_observation_sizes(self):
         weight = torch.tensor(
             [[1.0, 2.0, -0.5, 1.0], [2.0, 4.0, -1.0, 2.0], [-1.0, 0.0, 1.0, 3.0]]
@@ -190,7 +300,9 @@ class MatmulObserverTest(unittest.TestCase):
             (torch.randn(1, 2, 4), LinearInputContext(weight)),
             (torch.randn(3, 1, 4) * 3, LinearInputContext(weight * 0.25)),
         ]
-        observer = _collect(self._observer(search_chunk_size=3), samples)
+        observer = self._collect_with_budget_warning(
+            self._observer(search_chunk_size=3), samples
+        )
         self._assert_reference(observer, samples)
 
     def test_offdiagonal_reconstruction_selects_a_different_grid_than_elementwise_mse(
@@ -198,7 +310,7 @@ class MatmulObserverTest(unittest.TestCase):
     ):
         values = torch.randn(8, 3, generator=torch.Generator().manual_seed(60)) * 2
         weight = torch.ones(2, 3)
-        observer = _collect(
+        observer = self._collect_with_budget_warning(
             self._observer(search_chunk_size=2), [(values, LinearInputContext(weight))]
         )
         elementwise = _reference(values, UINT4, QScheme.PER_TENSOR_ASYMM, None, grid=8)[
@@ -226,7 +338,9 @@ class MatmulObserverTest(unittest.TestCase):
                 AttentionKeyContext(torch.randn(1, 6, 2, 3), 3),
             ),
         ]
-        observer = _collect(self._observer("attention", search_chunk_size=2), samples)
+        observer = self._collect_with_budget_warning(
+            self._observer("attention", search_chunk_size=2), samples
+        )
         self._assert_reference(observer, samples)
 
     def test_value_gqa_decode_past_current_and_contraction_cross_terms(self):
@@ -244,7 +358,9 @@ class MatmulObserverTest(unittest.TestCase):
         )
         payload = AttentionValueContext(probabilities, 2)
         samples = [(value, payload)]
-        observer = _collect(self._observer("attention", search_chunk_size=1), samples)
+        observer = self._collect_with_budget_warning(
+            self._observer("attention", search_chunk_size=1), samples
+        )
         # Deliberately exhibit the cross terms lost by squaring Tkv chunks.
         q = torch.fake_quantize_per_tensor_affine(
             value,
@@ -276,19 +392,25 @@ class MatmulObserverTest(unittest.TestCase):
                 AttentionValueContext(torch.randn(2, 4, 2, 5).softmax(-1), 2),
             )
         ]
-        for kind, samples in (
-            ("linear", linear_samples),
-            ("attention", key_samples),
-            ("attention", value_samples),
+        for kind, samples, extent in (
+            ("linear", linear_samples, 5),
+            ("attention", key_samples, 3),
+            ("attention", value_samples, 5),
         ):
             baseline = _collect(self._observer(kind, search_chunk_size=4096), samples)
             for size in (1, 3, 11):
                 with self.subTest(
                     kind=kind, payload=type(samples[0][1]).__name__, size=size
                 ):
-                    observer = _collect(
-                        self._observer(kind, search_chunk_size=size), samples
+                    warning = (
+                        self.assertWarnsRegex(UserWarning, _BUDGET_WARNING)
+                        if size < extent
+                        else nullcontext()
                     )
+                    with warning:
+                        observer = _collect(
+                            self._observer(kind, search_chunk_size=size), samples
+                        )
                     torch.testing.assert_close(
                         observer.candidate_sse,
                         baseline.candidate_sse,
@@ -315,10 +437,10 @@ class MatmulObserverTest(unittest.TestCase):
                 )
                 for head in range(2)
             ]
-            batched = _collect(
+            batched = self._collect_with_budget_warning(
                 self._observer("attention", search_chunk_size=2), batched_samples
             )
-            unrolled = _collect(
+            unrolled = self._collect_with_budget_warning(
                 self._observer("attention", search_chunk_size=2), unrolled_samples
             )
             torch.testing.assert_close(
@@ -470,7 +592,9 @@ class MatmulObserverTest(unittest.TestCase):
                         ),
                     )
                 ]
-                observer = _collect(self._observer(search_chunk_size=2), samples)
+                observer = self._collect_with_budget_warning(
+                    self._observer(search_chunk_size=2), samples
+                )
                 self._assert_reference(observer, samples)
                 self.assertEqual(observer.fake_quant(values).dtype, dtype)
         observer = _collect(
@@ -496,7 +620,7 @@ class MatmulObserverTest(unittest.TestCase):
             num_grid=8,
             search_chunk_size=1,
         )
-        _collect(observer, samples)
+        self._collect_with_budget_warning(observer, samples)
         self._assert_reference(observer, samples)
         frozen_zero_point = observer.require_frozen().zero_point
         assert frozen_zero_point is not None
@@ -542,12 +666,19 @@ class MatmulObserverTest(unittest.TestCase):
             self.assertEqual(state.provenance, "imported")
             self.assertTrue(state.locked)
             torch.testing.assert_close(state.scale, torch.tensor(0.25), rtol=0, atol=0)
-        observer = _collect(
-            self._observer(), [(values, LinearInputContext(torch.ones(2, 3)))]
+        observer = self._collect_with_budget_warning(
+            self._observer(search_chunk_size=2),
+            [(values, LinearInputContext(torch.ones(2, 3)))],
         )
         observer.compute_qparams()
-        restored = self._observer()
-        restored.load_state_dict(copy.deepcopy(observer.state_dict()))
+        checkpoint = copy.deepcopy(observer.state_dict())
+        base_checkpoint = DatasetMSEObserver(name=observer.name).state_dict()
+        self.assertEqual(checkpoint.keys(), base_checkpoint.keys())
+        self.assertEqual(
+            checkpoint["_extra_state"].keys(), base_checkpoint["_extra_state"].keys()
+        )
+        restored = self._observer(search_chunk_size=2)
+        restored.load_state_dict(checkpoint, strict=True)
         before = restored.candidate_sse.clone()
         restored.observe(Observation(values, {}))
         torch.testing.assert_close(restored.candidate_sse, before, rtol=0, atol=0)

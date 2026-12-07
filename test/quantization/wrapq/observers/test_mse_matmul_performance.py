@@ -19,6 +19,7 @@ thresholds. Independent numerical references remain in test_mse_matmul.py.
 """
 
 import unittest
+from contextlib import nullcontext
 from unittest.mock import patch
 
 import torch
@@ -36,7 +37,11 @@ from tico.quantization.wrapq.observers.mse_matmul import (
 )
 from torch.utils._python_dispatch import TorchDispatchMode
 
-from test.quantization.wrapq.observers.test_mse_matmul import _context_key, _expected
+from test.quantization.wrapq.observers.test_mse_matmul import (
+    _BUDGET_WARNING,
+    _context_key,
+    _expected,
+)
 
 
 def _tensors(value):
@@ -297,14 +302,22 @@ class MatmulScoringWorkTest(unittest.TestCase):
     ):
         values = self._random(2, 2, 5, 3)
         examples = (
-            (values.reshape(-1, 3), LinearInputContext(self._random(7, 3))),
-            (values, AttentionKeyContext(self._random(2, 4, 2, 3), 2)),
-            (values, AttentionValueContext(self._random(2, 4, 2, 5), 2)),
+            (values.reshape(-1, 3), LinearInputContext(self._random(7, 3)), 3),
+            (values, AttentionKeyContext(self._random(2, 4, 2, 3), 2), 3),
+            (values, AttentionValueContext(self._random(2, 4, 2, 5), 2), 5),
         )
-        for observed, payload in examples:
+        for observed, payload, extent in examples:
             for budget in (1, 3, 7, 32, 256):
                 with self.subTest(payload=type(payload).__name__, budget=budget):
-                    observer, calls, trace = _score(observed, payload, budget=budget)
+                    warning = (
+                        self.assertWarnsRegex(UserWarning, _BUDGET_WARNING)
+                        if budget < extent
+                        else nullcontext()
+                    )
+                    with warning:
+                        observer, calls, trace = _score(
+                            observed, payload, budget=budget
+                        )
                     self.assertTrue(calls)
                     self.assertTrue(
                         all(count <= budget for _candidate, count, _shape in calls)
@@ -341,8 +354,14 @@ class MatmulScoringWorkTest(unittest.TestCase):
                     with self.subTest(
                         dtype=dtype, payload=type(payload).__name__, budget=budget
                     ):
-                        observer, _calls, trace = _score(
-                            observed, payload, budget=budget
+                        warning = (
+                            self.assertWarnsRegex(UserWarning, _BUDGET_WARNING)
+                            if budget == 1
+                            else nullcontext()
                         )
+                        with warning:
+                            observer, _calls, trace = _score(
+                                observed, payload, budget=budget
+                            )
                         self._assert_budget(trace, budget)
                         self._assert_reference(observer, observed, payload)

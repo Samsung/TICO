@@ -39,13 +39,13 @@ pipeline:
         dtype: int8
         observer: mse_matmul
         num_grid: 8
-        search_chunk_size: 1024
+        search_chunk_size: 1048576
       attention_reconstruction:
         kind: affine
         dtype: int8
         observer: mse_batched_matmul
         num_grid: 8
-        search_chunk_size: 1024
+        search_chunk_size: 1048576
     override_policies:
       - name: linear_inputs
         target:
