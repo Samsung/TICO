@@ -69,7 +69,11 @@ class Quantizer(nn.Module):
         self.mse_tolerance = mse_tolerance
         # Number of grid points processed simultaneously by the batched
         # iterate_GPTQ grid search (mse_for_gptq / smse_for_gptq).  Larger
-        # values improve GPU utilisation at the cost of memory.
+        # values improve GPU utilisation at the cost of memory.  Guarded
+        # here (the kernel's entry point for the knob) because the batched
+        # kernel itself processes exactly the grid slice it is given.
+        if chunk_size < 1:
+            raise ValueError(f"chunk_size must be >= 1. got {chunk_size}")
         self.chunk_size = chunk_size
         if trits:
             self.maxq = torch.tensor(-1)
@@ -343,10 +347,12 @@ class Quantizer(nn.Module):
         scale_all = torch.stack(scale_rows)  # [n_grid, channels]
         zero_all = torch.stack(zero_rows)  # [n_grid, channels]
 
-        # Process the grid in caller-side chunks: each chunk's per-grid
-        # errors are reduced immediately and its [chunk, channels, columns]
-        # results freed, so the full-grid tensors never coexist and the
-        # chunk_size knob really does bound the peak memory.
+        # Process the grid in caller-side chunks: each chunk is handed to the
+        # single-batch kernel as exactly one matmul batch (chunk_size == the
+        # real batch size), its per-grid errors are reduced immediately, and
+        # its [chunk, channels, columns] results are freed, so the full-grid
+        # tensors never coexist and the chunk_size knob really does bound the
+        # peak memory.
         best = torch.full([x.shape[0]], float("inf"), device=dev)
         for start in range(0, n_grid, self.chunk_size):
             end = min(start + self.chunk_size, n_grid)

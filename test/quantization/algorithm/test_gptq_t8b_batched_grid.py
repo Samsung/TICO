@@ -17,8 +17,9 @@
 Covers:
 
 * ``iterate_GPTQ_batched`` numerical parity with the sequential
-  ``iterate_GPTQ`` across chunk sizes (batched and 2-D matmul kernels are
-  not bit-identical, so parity is checked with float32 tolerances).
+  ``iterate_GPTQ`` when driven with caller-side chunking (batched and 2-D
+  matmul kernels are not bit-identical, so parity is checked with float32
+  tolerances).
 * Winner parity of the batched ``Quantizer._optimize_gptq_adjusted`` grid
   search against the original sequential grid search for both
   ``mse_for_gptq`` and ``smse_for_gptq``, including with ``mse_tolerance``
@@ -130,19 +131,27 @@ class TestIterateGPTQBatchedParity(unittest.TestCase):
         seq_Q = torch.stack(seq_Q_parts)
         seq_W = torch.stack(seq_W_parts)
 
-        # Chunk sizes: single, small, exact grid size, and one leaving a
-        # trailing partial chunk.
+        # Chunking is the caller's job (mirrors _optimize_gptq_adjusted): slice
+        # the grid and call the single-batch kernel once per chunk.  Sizes:
+        # single, small, exact grid size, and one leaving a trailing partial
+        # chunk.
         for chunk_size in (1, 2, n_grid, n_grid + 3):
             with self.subTest(chunk_size=chunk_size):
-                Q, Wc = iterate_GPTQ_batched(
-                    scale_all,
-                    zero_all,
-                    maxq,
-                    W,
-                    Hinv,
-                    max_num_of_iters=iters,
-                    chunk_size=chunk_size,
-                )
+                Q_parts, W_parts = [], []
+                for start in range(0, n_grid, chunk_size):
+                    end = min(start + chunk_size, n_grid)
+                    Qc, Wc = iterate_GPTQ_batched(
+                        scale_all[start:end],
+                        zero_all[start:end],
+                        maxq,
+                        W,
+                        Hinv,
+                        max_num_of_iters=iters,
+                    )
+                    Q_parts.append(Qc)
+                    W_parts.append(Wc)
+                Q = torch.cat(Q_parts, dim=0)
+                Wc = torch.cat(W_parts, dim=0)
                 self.assertEqual(Q.shape, (n_grid, rows, cols))
                 self.assertEqual(Wc.shape, (n_grid, rows, cols))
                 # Not bit-exact across matmul kernels: float32 tolerances.
@@ -150,13 +159,14 @@ class TestIterateGPTQBatchedParity(unittest.TestCase):
                 torch.testing.assert_close(Wc, seq_W, atol=1e-6, rtol=1e-4)
 
     def test_chunk_size_below_one_raises(self):
-        torch.manual_seed(7)
-        W = torch.randn(3, 4)
-        Hinv = _make_spd_inverse(4)
-        scale_all = torch.rand(2, 3, 1) + 0.1
-        zero_all = torch.zeros(2, 3, 1)
+        # The kernel no longer chunks internally; the >= 1 guarantee is
+        # enforced at the knob's entry point (Quantizer.configure), which is
+        # what bounds the slices the grid search hands to the kernel.
+        q = Quantizer()
         with self.assertRaises(ValueError):
-            iterate_GPTQ_batched(scale_all, zero_all, 255, W, Hinv, chunk_size=0)
+            q.configure(bits=8, mse="mse_for_gptq", chunk_size=0)
+        with self.assertRaises(ValueError):
+            q.configure(bits=8, mse="mse_for_gptq", chunk_size=-3)
 
 
 class TestGPTQAdjustedWinnerParity(unittest.TestCase):
@@ -290,10 +300,15 @@ class TestGPTQAdjustedWinnerParity(unittest.TestCase):
 class TestCallerSideChunking(unittest.TestCase):
     """`chunk_size` must bound the grid slices handed to the kernel.
 
-    The batched kernel returns whole-grid `[n_grid, channels, columns]`
-    tensors, so `_optimize_gptq_adjusted` has to consume the results one
-    chunk at a time; calling the kernel with the full grid at once would
-    silently make the knob useless for bounding peak memory.
+    The batched kernel is single-batch: it processes exactly the grid slice
+    it receives as ONE matmul batch, so `_optimize_gptq_adjusted` has to
+    consume the results one chunk at a time; calling the kernel with the
+    full grid at once would silently make the knob useless for bounding
+    peak memory.  The matmul-batch-size test below pins the stronger
+    property that the configured `chunk_size` is the ACTUAL batch size of
+    the correction matmuls (a kernel that re-split its input internally
+    would silently cap the batch and make large `chunk_size` values
+    useless).
     """
 
     def test_kernel_gets_at_most_chunk_size_grid_points(self):
@@ -342,6 +357,64 @@ class TestCallerSideChunking(unittest.TestCase):
 
         n_grid = int(q.maxshrink * q.grid)
         self.assertEqual(observed, [n_grid])
+
+    def test_matmul_batch_sizes_match_chunk_size(self):
+        # The configured chunk_size must be the ACTUAL batch size of the
+        # correction matmuls: a kernel re-splitting its input internally
+        # (e.g. an old default of 64) would silently cap the batch and make
+        # chunk_size > 64 a no-op for speed while keeping the memory cost.
+        rows, cols, grid, maxshrink = 4, 8, 20, 0.8
+        n_grid = int(maxshrink * grid)  # 16
+        num_of_iters = 15  # fixed inside _optimize_gptq_adjusted
+        # (chunk_size, expected per-call matmul batch sizes: each grid chunk
+        # drives one call of exactly `num_of_iters` same-size matmuls)
+        cases = (
+            (7, [[7] * num_of_iters, [7] * num_of_iters, [2] * num_of_iters]),
+            (n_grid, [[n_grid] * num_of_iters]),
+            (128, [[n_grid] * num_of_iters]),
+        )
+        for chunk_size, expected_calls in cases:
+            with self.subTest(chunk_size=chunk_size):
+                torch.manual_seed(0)
+                x = torch.randn(rows, cols)
+                Hinv = _make_spd_inverse(cols)
+                q = _make_quantizer(
+                    "mse_for_gptq",
+                    chunk_size=chunk_size,
+                    grid=grid,
+                    maxshrink=maxshrink,
+                )
+                q.scale, q.zero, xmin, xmax = q._compute_scale_zero_bounds(x)
+
+                real_matmul = torch.matmul
+                real_iterate = iterate_GPTQ_batched
+                matmul_batches = []
+                call_batches = []
+
+                def spy_matmul(a, b):
+                    if a.dim() == 3:  # the batched correction matmul only
+                        matmul_batches.append(a.shape[0])
+                    return real_matmul(a, b)
+
+                def spy_iterate(scale_all, zero_all, *args, **kwargs):
+                    start = len(matmul_batches)
+                    result = real_iterate(scale_all, zero_all, *args, **kwargs)
+                    call_batches.append(matmul_batches[start:])
+                    return result
+
+                with (
+                    mock.patch.object(torch, "matmul", spy_matmul),
+                    mock.patch.object(
+                        quant_module, "iterate_GPTQ_batched", spy_iterate
+                    ),
+                ):
+                    q._optimize_gptq_adjusted(x, Hinv, None, xmin, xmax)
+
+                # Each grid chunk drives exactly one kernel call, whose
+                # matmul batch size equals the chunk's slice size; batch
+                # sizes are grouped per call so two adjacent same-size
+                # chunks cannot be merged.
+                self.assertEqual(call_batches, expected_calls)
 
 
 class TestChunkSizeConfig(unittest.TestCase):

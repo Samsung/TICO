@@ -54,91 +54,65 @@ def iterate_GPTQ(scale, zero, maxq, W, Hinv, max_num_of_iters=50):
     return cur_Q, cur_weights
 
 
-def iterate_GPTQ_batched(
-    scale_all,
-    zero_all,
-    maxq,
-    W,
-    Hinv,
-    max_num_of_iters=50,
-    chunk_size=64,
-):
+def iterate_GPTQ_batched(scale_all, zero_all, maxq, W, Hinv, max_num_of_iters=50):
     """Batched version of :func:`iterate_GPTQ` for grid-search parallelisation.
 
-    Runs ``iterate_GPTQ`` for *many* (scale, zero) grid points simultaneously,
-    exploiting the fact that ``W`` and ``Hinv`` are shared across all grid
-    points — only ``scale`` and ``zero`` differ.
+    Runs ``iterate_GPTQ`` for *many* (scale, zero) grid points simultaneously
+    in a SINGLE batch, exploiting the fact that ``W`` and ``Hinv`` are shared
+    across all grid points — only ``scale`` and ``zero`` differ.
 
-    The grid dimension is processed in chunks of ``chunk_size`` to bound peak
-    memory (roughly ``chunk_size * rows * cols * 2`` float tensors of live
-    temporaries per chunk).  Within each chunk the iteration loop uses batched
-    matmuls (``[chunk, rows, cols] @ [cols, cols]``) which PyTorch broadcasts
-    over the batch dimension, keeping the GPU saturated.  Results are
+    The whole supplied grid is processed as one matmul batch of size
+    ``scale_all.shape[0]``: the iteration loop uses batched matmuls
+    (``[k, rows, cols] @ [cols, cols]``) which PyTorch broadcasts over the
+    batch dimension, keeping the GPU saturated, and peak memory is
+    O(k * rows * cols).  Callers that need to bound peak memory must slice the
+    grid and call this function once per chunk (as
+    ``Quantizer._optimize_gptq_adjusted`` does with its ``chunk_size`` knob);
+    this kernel deliberately does NOT re-split its input.  Results are
     numerically equivalent to running :func:`iterate_GPTQ` per grid point but
     not bit-exact (batched and 2-D matmul kernels may differ).
 
     Args:
-        scale_all:   ``[n_grid, channels, 1]`` per-grid-point scales.
-        zero_all:    ``[n_grid, channels, 1]`` per-grid-point zeros.
+        scale_all:   ``[k, channels, 1]`` per-grid-point scales.
+        zero_all:    ``[k, channels, 1]`` per-grid-point zeros.
         maxq:        Maximum quantized value (scalar).
         W:           ``[channels, columns]`` shared weight matrix.
         Hinv:        ``[columns, columns]`` shared inverse Hessian.
         max_num_of_iters: Number of GPTQ correction iterations.
-        chunk_size:  Number of grid points to process simultaneously.
 
     Returns:
-        ``(cur_Q, pre_Q)`` where both have shape
-        ``[n_grid, channels, columns]``: the final quantization of each
-        grid point's iterated weights, and those weights themselves.  Note
-        that the returned tensors span the whole grid: peak memory is
-        O(n_grid * rows * cols) regardless of ``chunk_size``.  Callers that
-        only need a per-grid-point reduction should slice the grid and call
-        this per chunk so the results can be consumed and freed chunk by
-        chunk.
+        ``(cur_Q, cur_weights)`` where both have shape
+        ``[k, channels, columns]``: the final quantization of each grid
+        point's iterated weights, and those weights themselves.
     """
-    if chunk_size < 1:
-        raise ValueError(f"chunk_size must be >= 1. got {chunk_size}")
-
-    n_grid = scale_all.shape[0]
+    k = scale_all.shape[0]
 
     # Precompute shared quantities once (identical for every grid point).
     mults = torch.pow(torch.diag(Hinv), -1)  # [columns]
     Hinv_U = torch.triu(Hinv, diagonal=1)  # [columns, columns]
 
-    results_Q = []
-    results_W = []
+    # Expand the shared weights to [k, channels, columns].
+    cur_weights = W.unsqueeze(0).expand(k, -1, -1).clone()
+    init_weights = W.unsqueeze(0).expand(k, -1, -1).clone()
 
-    for s in range(0, n_grid, chunk_size):
-        e = min(s + chunk_size, n_grid)
-        sc = scale_all[s:e]  # [chunk, channels, 1]
-        zo = zero_all[s:e]  # [chunk, channels, 1]
-        k = e - s
+    for _ in range(max_num_of_iters):
+        # quantize broadcasts scale/zero over [k, channels, columns]
+        cur_Q = quantize(cur_weights, scale_all, zero_all, maxq)
 
-        # Expand the shared weights to [chunk, channels, columns].
-        cur_weights = W.unsqueeze(0).expand(k, -1, -1).clone()
-        init_weights = W.unsqueeze(0).expand(k, -1, -1).clone()
+        # d_W: [k, channels, columns]  (mults broadcasts on last dim)
+        d_W = torch.mul((cur_weights - cur_Q), mults)
 
-        for _ in range(max_num_of_iters):
-            # quantize broadcasts scale/zero over [chunk, channels, columns]
-            cur_Q = quantize(cur_weights, sc, zo, maxq)
-
-            # d_W: [chunk, channels, columns]  (mults broadcasts on last dim)
-            d_W = torch.mul((cur_weights - cur_Q), mults)
-
-            # Batched matmul: [chunk, ch, cols] @ [cols, cols] -> [chunk, ch, cols]
-            cur_weights = init_weights - torch.matmul(d_W, Hinv_U)
-            del d_W, cur_Q
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
-
-        # Final quantization of the converged weights.
-        cur_Q = quantize(cur_weights, sc, zo, maxq)
-
-        results_Q.append(cur_Q)
-        results_W.append(cur_weights)
-
-        del init_weights, sc, zo
+        # Batched matmul: [k, ch, cols] @ [cols, cols] -> [k, ch, cols]
+        cur_weights = init_weights - torch.matmul(d_W, Hinv_U)
+        del d_W, cur_Q
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
 
-    return torch.cat(results_Q, dim=0), torch.cat(results_W, dim=0)
+    # Final quantization of the converged weights.
+    cur_Q = quantize(cur_weights, scale_all, zero_all, maxq)
+
+    del init_weights
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+    return cur_Q, cur_weights

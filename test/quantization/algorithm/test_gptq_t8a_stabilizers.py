@@ -309,7 +309,6 @@ class TestMseTolerance(unittest.TestCase):
             x_,
             Hinv_,
             max_num_of_iters=15,
-            chunk_size=64,
         ):
             n_grid = scale_all.shape[0]
             base = calls["grid_points"]
