@@ -1017,9 +1017,13 @@ def relative_score_ci95(
     """Return a paired-bootstrap 95% interval of the relative score.
 
     Questions are resampled with replacement and both scores of a question stay
-    together, so the interval reflects the question sample and the per-question
-    judge spread. A fixed seed keeps the summary reproducible. Returns ``None``
-    when fewer than two questions were judged.
+    together. The interval is conditional on the observed judge scores: it
+    covers question-sampling uncertainty only, not judge run-to-run variability
+    or position bias. A fixed seed keeps the summary reproducible.
+
+    Returns ``None`` when fewer than two questions were judged, or when any
+    resample has a zero baseline sum. Such resamples have no relative score,
+    and dropping them would leave an interval of a different distribution.
     """
     count = len(candidate_scores)
     if count < 2:
@@ -1030,10 +1034,8 @@ def relative_score_ci95(
         picks = [rng.randrange(count) for _ in range(count)]
         baseline_sum = sum(baseline_scores[i] for i in picks)
         if baseline_sum == 0:
-            continue
+            return None
         values.append(sum(candidate_scores[i] for i in picks) / baseline_sum * 100.0)
-    if not values:
-        return None
     values.sort()
     low = values[int(0.025 * (len(values) - 1))]
     high = values[int(math.ceil(0.975 * (len(values) - 1)))]

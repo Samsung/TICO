@@ -336,6 +336,20 @@ class TestLlavaBenchJudgeEvalUtils(unittest.TestCase):
         self.assertIsNone(summary["candidate_relative_score_ci95"])
         self.assertIsNone(summary["order_disagreement"])
 
+    def test_summary_omits_interval_when_a_resample_has_no_baseline_score(self):
+        """Zero-baseline resamples must not be dropped to fabricate an interval."""
+        reviews = [
+            {"score_baseline": 0.0, "score_candidate": 5.0, "winner": "candidate"}
+        ] * 49 + [
+            {"score_baseline": 1.0, "score_candidate": 5.0, "winner": "candidate"}
+        ]
+        summary = judge_utils.summarize_reviews(
+            reviews=reviews, config=LlavaBenchJudgeConfig()
+        )
+        self.assertIsNone(summary["candidate_relative_score_ci95"])
+        # The point value is still defined and unchanged.
+        self.assertAlmostEqual(summary["candidate_relative_score"], 25000.0)
+
     def test_swapped_merge_records_order_winners_for_the_summary(self):
         """A winner that flips with answer order should be counted."""
 

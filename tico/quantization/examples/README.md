@@ -584,18 +584,22 @@ the same prompt, image cap, judge model, and sample set.
 The summary also reports how much to trust that number:
 
 - `candidate_relative_score_ci95` is a paired-bootstrap 95% interval over the
-  judged questions, computed with a fixed seed. With the default 50 questions
-  the interval is wide, so compare two runs by their intervals, not by the
-  point values.
+  judged questions, computed with a fixed seed. It describes the
+  question-sampling uncertainty of this one run, given the judge scores that
+  were observed. It does not include judge run-to-run variability or position
+  bias. It is `null` when fewer than two questions were judged or when the
+  baseline scores are too close to zero to resample.
 - `order_disagreement` counts the questions whose winner changed when the two
   answers were shown in the opposite order. A high count means the judge model
-  is position-sensitive; a larger judge model lowers it but does not narrow the
-  interval, which is set by the question sample.
+  is position-sensitive. It is a separate diagnostic and is not part of the
+  interval.
 
-Scoring FP and quantized answers separately against the reference answers
-compares two wide intervals. Prefer the FP-baseline command above for a
-quantization regression signal, because each quantized answer is judged
-directly against the FP answer to the same question.
+Do not decide whether two runs differ by checking if their intervals overlap.
+Runs on the same questions share most of their question-to-question variation,
+so two overlapping intervals can still hide a consistent difference. For a
+quantization regression signal, use the FP-baseline command above: each
+quantized answer is judged directly against the FP answer to the same question,
+and the interval of that run applies to the comparison itself.
 
 #### Reusing existing answer files
 
