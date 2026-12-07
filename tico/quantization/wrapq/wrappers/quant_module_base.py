@@ -513,12 +513,15 @@ class QuantModuleBase(nn.Module, ABC):
         if final_qscheme is not None:
             final_kw["qscheme"] = final_qscheme
 
-        # Mask sentinels must keep their full range. New clipping/reconstruction
-        # policies opt out of automatic mask selection without changing legacy
-        # observers. An explicit incompatible override is a configuration error.
-        if name in {"attn_mask", "attention_mask", "causal_mask"} and not getattr(
-            obs_type, "supports_attention_mask", True
-        ):
+        # Preserve the full range of finite mask sentinels, including masked
+        # logits at mask_add immediately before softmax. Observer classes can
+        # opt out of these sites. An explicit incompatible override is an error.
+        if name in {
+            "attn_mask",
+            "attention_mask",
+            "causal_mask",
+            "mask_add",
+        } and not getattr(obs_type, "supports_attention_mask", True):
             if user_observer is not _UNSPEC:
                 raise ValueError(
                     f"Observer {obs_type.__name__} does not support attention mask site {name!r}."

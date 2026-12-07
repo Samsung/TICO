@@ -17,6 +17,7 @@ registration rules live in the [quantization overview](../README.md).
 - [Matmul-aware calibration](#matmul-aware-calibration)
 - [Observation sources](#observation-sources)
 - [Wrapper design](#3-wrapper-design)
+- [Attention mask observer policy](#attention-mask-observer-policy)
 - [LLaMA attention and cache](#llama-attention-and-cache)
 - [Gemma4 grouped attention boundaries](#gemma4-grouped-attention-boundaries)
 - [Simple API usage](#4-simple-api-usage)
@@ -432,9 +433,8 @@ quantized = convert(prepared)
 
 The observer supports symmetric/asymmetric per-tensor affine policies and the
 existing per-channel weight policies with an explicit `channel_axis`.
-Activation builders still produce per-tensor grids. Role-based builders keep
-attention masks on the existing safe observer; a global OCTAV activation policy
-is not a request to optimize the mask histogram.
+Activation builders still produce per-tensor grids and follow the
+[attention mask observer policy](#attention-mask-observer-policy).
 
 Histograms store INT64 counts and actual FP64 sample sums in each bin, plus a
 separate count for exactly zero samples. Bins are left inclusive and right
@@ -791,6 +791,17 @@ Reprepare and recalibrate when adopting these statistics or changing an axis
 policy; do not reinterpret old head-local row grids as grouped grids. Frozen
 scalar affine grids remain pointwise compatible. Eager support for a policy
 alone does not establish its Circle or target-backend support.
+
+### Attention mask observer policy
+
+Automatic selection uses MinMax when the selected observer lacks attention mask
+support. This protects the finite range at `attn_mask`, `attention_mask`,
+`causal_mask`, and `mask_add`, which observes masked logits immediately before
+softmax. Dataset MSE, OCTAV, and both matmul-aware observers use the fallback.
+MinMax receives the resolved dtype, qscheme, and channel axis and drops
+algorithm-specific settings. Explicitly selecting an incompatible observer at
+one of these sites raises a configuration error. Legacy `mse` retains its
+existing selection behavior. MinMax still requires a finite range to freeze.
 
 ### LLaMA attention and cache
 

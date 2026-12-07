@@ -51,6 +51,8 @@ class DatasetMSEObserver(AffineObserverBase):
             the budget. Residuals, squares, and accumulated SSE use float64.
     """
 
+    supports_attention_mask = False
+
     candidate_min: torch.Tensor
     candidate_max: torch.Tensor
     candidate_scale: torch.Tensor
