@@ -1016,11 +1016,13 @@ def get_quantizer_configure_kwargs(
     Build the keyword arguments for a GPTQ quantizer's ``configure()`` call.
 
     ``chunk_size`` is forwarded only when the quantizer's ``configure()``
-    accepts it: the shared core :class:`Quantizer` does (it bounds the batched
-    GPTQ-adjusted grid search used for ``mse="mse_for_gptq"``/
-    ``"smse_for_gptq"``), while quantizers created by custom ``gptq_factory``
-    implementations may not and must keep their own default instead of raising
-    ``TypeError``. This mirrors the signature-based kwarg forwarding of
+    accepts it: the shared core :class:`Quantizer` does (``None``, the
+    default, runs the original sequential grid search; a positive integer
+    bounds the batched GPTQ-adjusted grid search used for
+    ``mse="mse_for_gptq"``/``"smse_for_gptq"``), while quantizers created by
+    custom ``gptq_factory`` implementations may not and must keep their own
+    default instead of raising ``TypeError``. This mirrors the
+    signature-based kwarg forwarding of
     ``GPTQConfig._create_factory_from_class_path``.
 
     Parameters:

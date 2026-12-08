@@ -94,19 +94,19 @@ class GPTQConfig(BaseConfig):
     # 1e-5 is the recommended opt-in setting.
     mse_tolerance: float = 0.0
 
-    # Number of grid points processed simultaneously in the batched
-    # iterate_GPTQ grid search used by mse="mse_for_gptq"/"smse_for_gptq".
-    # Larger values are faster on GPU at the cost of memory (peak extra
-    # ~ chunk_size x rows x cols x 2 float tensors); 1 is closest to the
-    # original sequential grid search. The winner selection is unchanged by
-    # this knob. The winner comparison and tie-breaking rules are unchanged,
-    # but batched and 2-D matmul kernels differ in float rounding, so the
-    # selected grid point may differ from the sequential search when
-    # candidate errors are close. Applies to the classic GPTQConfig path
-    # (also forwarded by UniversalGPTQConfig when its resolved quantizer
-    # accepts the knob, and by Qwen3VLGPTQConfig); `Gemma4GPTQConfig`
-    # rejects non-default values.
-    chunk_size: int = 64
+    # None (the default) keeps the original sequential per-grid-point
+    # iterate_GPTQ grid search used by mse="mse_for_gptq"/"smse_for_gptq"
+    # (pre-batching numerics and memory profile).  A positive integer opts
+    # into the batched grid search with that many grid points per chunk:
+    # larger values are faster on GPU at the cost of memory (peak extra
+    # ~ chunk_size x rows x cols x 6 float tensors). The winner comparison
+    # and tie-breaking rules are unchanged, but batched and 2-D matmul
+    # kernels differ in float rounding, so the selected grid point may
+    # differ from the sequential search when candidate errors are close.
+    # Applies to the classic GPTQConfig path (also forwarded by
+    # UniversalGPTQConfig when its resolved quantizer accepts the knob, and
+    # by Qwen3VLGPTQConfig); `Gemma4GPTQConfig` rejects non-default values.
+    chunk_size: int | None = None
 
     # GPTQ.fasterquant params (algorithm hyperparams)
     percdamp: float = 0.01
@@ -153,10 +153,15 @@ class GPTQConfig(BaseConfig):
             raise ValueError(
                 f"mse_tolerance must be in [0, 1). got {self.mse_tolerance}"
             )
-        if isinstance(self.chunk_size, bool) or not isinstance(self.chunk_size, int):
-            raise TypeError(f"chunk_size must be int. got {type(self.chunk_size)}")
-        if self.chunk_size <= 0:
-            raise ValueError(f"chunk_size must be positive. got {self.chunk_size}")
+        if self.chunk_size is not None:
+            if isinstance(self.chunk_size, bool) or not isinstance(
+                self.chunk_size, int
+            ):
+                raise TypeError(
+                    f"chunk_size must be int or None. got {type(self.chunk_size)}"
+                )
+            if self.chunk_size <= 0:
+                raise ValueError(f"chunk_size must be positive. got {self.chunk_size}")
         if self.actorder_precision is not None:
             # `<= 0.0` alone lets NaN and +inf through; +inf additionally
             # turns the bucketing grid into NaN sort keys even for a finite

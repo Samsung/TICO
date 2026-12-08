@@ -37,6 +37,11 @@ Covers:
   guarantee instead: both paths must select a candidate whose error matches
   the other path's winner (and the sequential best) within float32
   tolerance — no materially worse candidate may win.
+* The ``chunk_size=None`` default (opt-in batching): it must run the
+  original sequential per-grid-point ``iterate_GPTQ`` grid search — never
+  the batched kernel — reproducing the pre-batching numerics and memory
+  profile, and the opt-in batched search must not land on a materially
+  worse candidate than the sequential default.
 * ``chunk_size`` config validation and the guards rejecting the knob in
   the configs whose quantizer path drops it.
 """
@@ -114,9 +119,26 @@ def _make_quantizer(
         maxshrink=maxshrink,
         sensitivity=sensitivity,
         mse_tolerance=mse_tolerance,
-        **({} if chunk_size is None else {"chunk_size": chunk_size}),
+        chunk_size=chunk_size,
     )
     return q
+
+
+def _selected_error(q, x, Hinv):
+    """Error of ``q``'s selected candidate via the 2-D kernel.
+
+    Same formula as the ``mse_for_gptq`` branch of
+    ``_optimize_gptq_adjusted`` (which fixes ``max_num_of_iters=15``).
+    """
+    qv, pre_qv = iterate_GPTQ(
+        q.scale.unsqueeze(1),
+        q.zero.unsqueeze(1),
+        q.maxq,
+        x,
+        Hinv,
+        max_num_of_iters=15,
+    )
+    return torch.sum(((qv - pre_qv) / torch.diag(Hinv)) ** 2, 1)
 
 
 class TestIterateGPTQBatchedParity(unittest.TestCase):
@@ -259,20 +281,7 @@ class TestGPTQAdjustedWinnerParity(unittest.TestCase):
                     self._assert_parity(mse, 1e-5, chunk_size, 5)
 
     def _selected_error(self, q, x, Hinv):
-        """Error of ``q``'s selected candidate via the 2-D kernel.
-
-        Same formula as the ``mse_for_gptq`` branch of
-        ``_optimize_gptq_adjusted`` (which fixes ``max_num_of_iters=15``).
-        """
-        qv, pre_qv = iterate_GPTQ(
-            q.scale.unsqueeze(1),
-            q.zero.unsqueeze(1),
-            q.maxq,
-            x,
-            Hinv,
-            max_num_of_iters=15,
-        )
-        return torch.sum(((qv - pre_qv) / torch.diag(Hinv)) ** 2, 1)
+        return _selected_error(q, x, Hinv)
 
     def test_winner_parity_4bit_stable_inputs(self):
         # Exact winner parity at 4 bits on seeded (deterministic) inputs
@@ -512,11 +521,86 @@ class TestCallerSideChunking(unittest.TestCase):
                 self.assertEqual(call_batches, expected_calls)
 
 
+class TestSequentialDefault(unittest.TestCase):
+    """`chunk_size=None` (the default) restores the sequential grid search.
+
+    Backward compatibility: without an explicit chunk_size, the GPTQ-adjusted
+    grid search must run the pre-batching per-grid-point `iterate_GPTQ` loop
+    (via `_grid_search`) and never call the batched kernel, so existing
+    `mse_for_gptq`/`smse_for_gptq` users keep their pre-T8b numerics and
+    memory profile unless they explicitly opt into batching.
+    """
+
+    def _make_problem(self, seed):
+        torch.manual_seed(seed)
+        rows, cols = 6, 16
+        x = torch.randn(rows, cols)
+        # Exact tie channel, as in the parity tests.
+        x[0] = 0.0
+        Hinv = _make_spd_inverse(cols)
+        q = _make_quantizer("mse_for_gptq")  # chunk_size defaults to None
+        q.scale, q.zero, xmin, xmax = q._compute_scale_zero_bounds(x)
+        return q, x, Hinv, xmin, xmax
+
+    def test_default_runs_sequential_kernel_only(self):
+        q, x, Hinv, xmin, xmax = self._make_problem(3)
+        n_grid = int(q.maxshrink * q.grid)
+        real_seq = iterate_GPTQ
+        seq_calls = []
+
+        def spy_seq(*args, **kwargs):
+            seq_calls.append(1)
+            return real_seq(*args, **kwargs)
+
+        with (
+            mock.patch.object(quant_module, "iterate_GPTQ", spy_seq),
+            mock.patch.object(quant_module, "iterate_GPTQ_batched") as spy_batched,
+        ):
+            q._optimize_gptq_adjusted(x, Hinv, None, xmin, xmax)
+
+        self.assertEqual(len(seq_calls), n_grid)
+        spy_batched.assert_not_called()
+        # A winner was actually selected.
+        self.assertTrue(torch.all(q.scale != 0))
+
+    def test_default_matches_the_pre_t8b_sequential_implementation(self):
+        # The default path must reproduce the pre-T8b sequential search
+        # bit-exactly: same kernel, same per-grid-point reduction order.
+        q, x, Hinv, xmin, xmax = self._make_problem(3)
+        q_ref = _make_quantizer("mse_for_gptq")
+        q_ref.scale, q_ref.zero, _, _ = q_ref._compute_scale_zero_bounds(x)
+        _sequential_grid_search(q_ref, x, Hinv, None, xmin, xmax)
+        self.assertTrue(torch.equal(q.scale, q_ref.scale))
+        self.assertTrue(torch.equal(q.zero, q_ref.zero))
+
+    def test_batched_opt_in_not_worse_than_sequential_default(self):
+        # The opt-in batched search may flip near-tied winners (documented
+        # limitation), so the asserted guarantee is the selection rule: both
+        # paths must land on a candidate whose recomputed error matches the
+        # other path's within the float32 tolerance of the two kernels.
+        for chunk_size in (1, 64):
+            with self.subTest(chunk_size=chunk_size):
+                q_seq, x, Hinv, xmin, xmax = self._make_problem(3)
+                q_seq._optimize_gptq_adjusted(x, Hinv, None, xmin, xmax)
+                q_bat = _make_quantizer("mse_for_gptq", chunk_size=chunk_size)
+                q_bat.scale, q_bat.zero, xmin_b, xmax_b = (
+                    q_bat._compute_scale_zero_bounds(x)
+                )
+                q_bat._optimize_gptq_adjusted(x, Hinv, None, xmin_b, xmax_b)
+                torch.testing.assert_close(
+                    _selected_error(q_bat, x, Hinv),
+                    _selected_error(q_seq, x, Hinv),
+                    rtol=1e-3,
+                    atol=1e-8,
+                )
+
+
 class TestChunkSizeConfig(unittest.TestCase):
     def test_default_validates(self):
         conf = GPTQConfig()
         conf.validate()
-        self.assertEqual(conf.chunk_size, 64)
+        # None (the default) keeps the original sequential grid search.
+        self.assertIsNone(conf.chunk_size)
 
     def test_positive_values_validate(self):
         for value in (1, 2, 8, 64, 10000):
@@ -531,7 +615,7 @@ class TestChunkSizeConfig(unittest.TestCase):
 
     def test_non_int_raises(self):
         # bool is excluded from the accepted int family.
-        bad_values: list[Any] = [1.5, "8", None, True, False]
+        bad_values: list[Any] = [1.5, "8", True, False]
         for value in bad_values:
             with self.subTest(value=value):
                 with self.assertRaises(TypeError):

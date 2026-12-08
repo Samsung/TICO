@@ -283,7 +283,9 @@ class TestMseTolerance(unittest.TestCase):
         `iterate_GPTQ_batched` is patched so the per-grid-point error equals
         ``errors[i]`` (falling back to 5.0), which pins the winner to a known
         grid index. The path shares `_update_best_params` with the plain MSE
-        search, so the tolerance must apply identically.
+        search, so the tolerance must apply identically. `chunk_size=64` is
+        passed explicitly because the default (`None`) runs the original
+        sequential path, which never calls the batched kernel.
         """
         q = Quantizer()
         q.configure(
@@ -294,6 +296,7 @@ class TestMseTolerance(unittest.TestCase):
             grid=10,
             maxshrink=0.8,
             mse_tolerance=mse_tolerance,
+            chunk_size=64,
         )
         x = torch.tensor([[-0.7, 0.3, 0.5]])
         xmin = torch.tensor([-0.7])
