@@ -531,14 +531,14 @@ class TestSequentialDefault(unittest.TestCase):
     memory profile unless they explicitly opt into batching.
     """
 
-    def _make_problem(self, seed):
+    def _make_problem(self, seed, bits=8):
         torch.manual_seed(seed)
         rows, cols = 6, 16
         x = torch.randn(rows, cols)
         # Exact tie channel, as in the parity tests.
         x[0] = 0.0
         Hinv = _make_spd_inverse(cols)
-        q = _make_quantizer("mse_for_gptq")  # chunk_size defaults to None
+        q = _make_quantizer("mse_for_gptq", bits=bits)  # chunk_size defaults to None
         q.scale, q.zero, xmin, xmax = q._compute_scale_zero_bounds(x)
         return q, x, Hinv, xmin, xmax
 
@@ -566,8 +566,18 @@ class TestSequentialDefault(unittest.TestCase):
     def test_default_matches_the_pre_t8b_sequential_implementation(self):
         # The default path must reproduce the pre-T8b sequential search
         # bit-exactly: same kernel, same per-grid-point reduction order.
-        q, x, Hinv, xmin, xmax = self._make_problem(3)
-        q_ref = _make_quantizer("mse_for_gptq")
+        # 4-bit inputs are used so that at least one channel selects a
+        # NON-initial grid point (the 8-bit fixture happens to select the
+        # first/MinMax grid point everywhere, which would let the comparison
+        # below pass vacuously against the untouched MinMax qparams).
+        q, x, Hinv, xmin, xmax = self._make_problem(3, bits=4)
+        init_scale = q.scale.clone()
+        # Actually run the search under test on q.
+        q._optimize_gptq_adjusted(x, Hinv, None, xmin, xmax)
+        # Guard against the vacuous pass: some channel must have moved off
+        # the first (MinMax) grid point.
+        self.assertGreater(int(torch.sum(q.scale != init_scale)), 0)
+        q_ref = _make_quantizer("mse_for_gptq", bits=4)
         q_ref.scale, q_ref.zero, _, _ = q_ref._compute_scale_zero_bounds(x)
         _sequential_grid_search(q_ref, x, Hinv, None, xmin, xmax)
         self.assertTrue(torch.equal(q.scale, q_ref.scale))
