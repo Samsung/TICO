@@ -229,15 +229,18 @@ class TestGradientEvents(unittest.TestCase):
         model.train()
         projection.eval()
         enable_calibration(model)
-        before = [
-            (
-                parameter.detach().clone(),
-                parameter.requires_grad,
-                parameter.grad,
-                parameter.grad.clone(),
+        before = []
+        for parameter in model.parameters():
+            gradient = parameter.grad
+            assert gradient is not None
+            before.append(
+                (
+                    parameter.detach().clone(),
+                    parameter.requires_grad,
+                    gradient,
+                    gradient.clone(),
+                )
             )
-            for parameter in model.parameters()
-        ]
         flags = [module.training for module in model.modules()]
         tokens = torch.tensor([0, 1])
         _calibrate(model, [tokens])
@@ -322,7 +325,7 @@ class TestGradientEvents(unittest.TestCase):
 
     def test_callback_graphs_released_before_next_sample(self):
         model = _prepare_sites()
-        losses = []
+        losses: list[weakref.ReferenceType[torch.Tensor]] = []
 
         def forward(prepared, sample):
             gc.collect()
@@ -429,7 +432,7 @@ class TestGradientEvents(unittest.TestCase):
 
     def test_retained_disconnected_exception_does_not_retain_runner_graphs(self):
         model = _prepare_sites()
-        losses = []
+        losses: list[weakref.ReferenceType[torch.Tensor]] = []
 
         def loss(output, sample):
             disconnected = torch.ones((), requires_grad=True)
@@ -442,6 +445,7 @@ class TestGradientEvents(unittest.TestCase):
         except RuntimeError as exc:
             failure = exc
         self.assertIsNotNone(failure)
+        assert failure is not None
         self.assertIn("disconnected", str(failure))
         self.assertIsNotNone(failure.__traceback__)
         gc.collect()
