@@ -519,7 +519,10 @@ mapping must match exactly. Implicit counterpart broadcasting is unsupported.
 Decode `Tq=1<Tkv` is supported. Missing or mismatched payloads, ranks,
 contraction extents, devices and non-finite operands raise diagnostics. Sources
 advertise only the context kinds actually supplied; unsupported sites fail
-preflight before reset or replay.
+preflight before reset or replay. `QuantModuleBase` owns both halves of that
+declaration: `_runtime_observation_sources(contexts=...)` records the context
+keys an observer's delivery path supplies, and `_fq_context_gated()` returns the
+operand uncollected while an active step requires context.
 
 Llama, Gemma4 text and Qwen-VL text attention supply these payloads for both of
 their layouts and support prefill and connected decode. The unrolled layout

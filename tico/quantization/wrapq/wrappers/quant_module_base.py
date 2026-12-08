@@ -174,12 +174,22 @@ class QuantModuleBase(nn.Module, ABC):
         return ()
 
     def _runtime_observation_sources(
-        self, observers: Optional[Iterable[ObserverBase]] = None
+        self,
+        observers: Optional[Iterable[ObserverBase]] = None,
+        *,
+        contexts: Optional[Mapping[ObserverBase, frozenset[str]]] = None,
     ) -> tuple[RuntimeObservationSource, ...]:
-        """Declare known runtime sites; never infer source kinds from names."""
+        """Declare known runtime sites; never infer source kinds from names.
+
+        `contexts` maps an observer to the context keys its delivery path
+        supplies; every other local site declares no context.
+        """
         selected = set(self._all_observers() if observers is None else observers)
+        declared = contexts or {}
         return tuple(
-            RuntimeObservationSource(name, observer)
+            RuntimeObservationSource(
+                name, observer, declared.get(observer, frozenset())
+            )
             for name, observer in self.named_observers(recurse=False)
             if observer in selected
         )
@@ -361,6 +371,21 @@ class QuantModuleBase(nn.Module, ABC):
         if self._mode is Mode.QUANT:
             return obs.fake_quant(x)
         return x  # NO_QUANT
+
+    def _fq_context_gated(
+        self, x: torch.Tensor, obs: ObserverBase, context_key: str
+    ) -> torch.Tensor:
+        """Fake-quant or collect, deferring when context is required.
+
+        When an active calibration step needs `context_key`, the tensor is
+        returned unchanged so the wrapper can collect it later, at the delivery
+        point that also owns the borrowed counterpart operand. Other observers
+        and quantized execution keep the original collection and
+        fake-quantization location; deferring never changes arithmetic.
+        """
+        if self._requires_observation_context(obs, context_key):
+            return x
+        return self._fq(x, obs)
 
     @abstractmethod
     def _all_observers(self) -> Iterable[ObserverBase]:

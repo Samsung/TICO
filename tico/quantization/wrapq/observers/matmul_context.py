@@ -28,7 +28,11 @@ class LinearInputContext:
 
 @dataclass(frozen=True)
 class AttentionKeyContext:
-    """K[B,Hkv,Tkv,D] pairs with post-RoPE query[B,Hkv*kv_rep,Tq,D]."""
+    """K[B,Hkv,Tkv,D] pairs with post-RoPE query[B,Hkv*kv_rep,Tq,D].
+
+    Unrolled callers may deliver one KV head `[B,1,Tkv,D]` with its `kv_rep`
+    grouped counterparts; the observer merges the slices of one forward.
+    """
 
     query: torch.Tensor
     kv_rep: int
@@ -36,7 +40,12 @@ class AttentionKeyContext:
 
 @dataclass(frozen=True)
 class AttentionValueContext:
-    """V[B,Hkv,Tkv,Dv] pairs with probabilities[B,Hkv*kv_rep,Tq,Tkv]."""
+    """V[B,Hkv,Tkv,Dv] pairs with probabilities[B,Hkv*kv_rep,Tq,Tkv].
+
+    Unrolled callers may deliver one KV head `[B,1,Tkv,Dv]` with the grouped
+    probabilities `[B,kv_rep,Tq,Tkv]` its matmuls consumed; the observer merges
+    the slices of one forward.
+    """
 
     probabilities: torch.Tensor
     kv_rep: int

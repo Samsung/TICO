@@ -30,7 +30,6 @@ from tico.quantization.config.llama_attention import (
 )
 from tico.quantization.config.ptq import ExportMode, PTQConfig
 from tico.quantization.wrapq.mode import Mode
-from tico.quantization.wrapq.observers.base import ObserverBase
 from tico.quantization.wrapq.observers.matmul_context import (
     AttentionKeyContext,
     AttentionValueContext,
@@ -49,10 +48,7 @@ from tico.quantization.wrapq.wrappers.llama.position import (
     is_binary_attention_mask,
 )
 from tico.quantization.wrapq.wrappers.ptq_wrapper import PTQWrapper
-from tico.quantization.wrapq.wrappers.quant_module_base import (
-    QuantModuleBase,
-    RuntimeObservationSource,
-)
+from tico.quantization.wrapq.wrappers.quant_module_base import QuantModuleBase
 from tico.quantization.wrapq.wrappers.registry import try_register
 
 CacheOutputMode = Literal["present", "delta"]
@@ -371,18 +367,6 @@ class QuantLlamaAttention(QuantModuleBase):
             self.obs_present_key.fake_quant(key_value[0]),
             self.obs_present_value.fake_quant(key_value[1]),
         )
-
-    def _fq_present_operand(
-        self, x: torch.Tensor, observer: ObserverBase
-    ) -> torch.Tensor:
-        """Defer context-dependent CALIB delivery until its counterpart exists.
-
-        Other observers and QUANT execution retain the original collection and
-        fake-quantization location. Deferred collection never changes arithmetic.
-        """
-        if self._requires_observation_context(observer, "attention_matmul"):
-            return x
-        return self._fq(x, observer)
 
     def _get_layer_kv_from_cache(
         self,
@@ -720,21 +704,27 @@ class QuantLlamaAttention(QuantModuleBase):
         current_k_i, current_v_i = self._apply_compute_grid((new_k_i, new_v_i))
 
         if past_k_i is None:
-            present_k_i = self._fq_present_operand(current_k_i, self.obs_present_key)
-            present_v_i = self._fq_present_operand(current_v_i, self.obs_present_value)
+            present_k_i = self._fq_context_gated(
+                current_k_i, self.obs_present_key, "attention_matmul"
+            )
+            present_v_i = self._fq_context_gated(
+                current_v_i, self.obs_present_value, "attention_matmul"
+            )
             return present_k_i, present_v_i
 
         assert past_v_i is not None
         compute_past_k_i, compute_past_v_i = self._apply_compute_grid(
             (past_k_i, past_v_i)
         )
-        present_k_i = self._fq_present_operand(
+        present_k_i = self._fq_context_gated(
             torch.cat([compute_past_k_i, current_k_i], dim=1),
             self.obs_present_key,
+            "attention_matmul",
         )
-        present_v_i = self._fq_present_operand(
+        present_v_i = self._fq_context_gated(
             torch.cat([compute_past_v_i, current_v_i], dim=1),
             self.obs_present_value,
+            "attention_matmul",
         )
         return present_k_i, present_v_i
 
@@ -1027,21 +1017,27 @@ class QuantLlamaAttention(QuantModuleBase):
         new_v = self._fq(current_v, self.obs_new_v)
 
         if past_key_value is None:
-            present_k = self._fq_present_operand(current_k, self.obs_present_key)
-            present_v = self._fq_present_operand(current_v, self.obs_present_value)
+            present_k = self._fq_context_gated(
+                current_k, self.obs_present_key, "attention_matmul"
+            )
+            present_v = self._fq_context_gated(
+                current_v, self.obs_present_value, "attention_matmul"
+            )
         else:
             past_k, past_v = past_key_value
             compute_past_k, compute_past_v = self._apply_compute_grid((past_k, past_v))
             compute_current_k, compute_current_v = self._apply_compute_grid(
                 (current_k, current_v)
             )
-            present_k = self._fq_present_operand(
+            present_k = self._fq_context_gated(
                 torch.cat([compute_past_k, compute_current_k], dim=2),
                 self.obs_present_key,
+                "attention_matmul",
             )
-            present_v = self._fq_present_operand(
+            present_v = self._fq_context_gated(
                 torch.cat([compute_past_v, compute_current_v], dim=2),
                 self.obs_present_value,
+                "attention_matmul",
             )
 
         if self._requires_observation_context(self.obs_present_key, "attention_matmul"):
@@ -1190,19 +1186,18 @@ class QuantLlamaAttention(QuantModuleBase):
         raise RuntimeError(f"Invalid attention layout: {self.attn_options.layout!r}")
 
     def observation_sources(self):
-        """Declare local observations delivered by this wrapper during forward."""
-        compute_operands = {self.obs_present_key, self.obs_present_value}
-        return tuple(
-            RuntimeObservationSource(
-                name,
-                observer,
-                (
-                    frozenset({"attention_matmul"})
-                    if observer in compute_operands
-                    else frozenset()
-                ),
-            )
-            for name, observer in self.named_observers(recurse=False)
+        """Declare local observations delivered by this wrapper during forward.
+
+        The attention compute operands additionally supply the `attention_matmul`
+        counterpart required by matmul-aware activation observers; storage and
+        shared-source tensors never advertise that context.
+        """
+        attention_matmul = frozenset({"attention_matmul"})
+        return self._runtime_observation_sources(
+            contexts={
+                self.obs_present_key: attention_matmul,
+                self.obs_present_value: attention_matmul,
+            }
         )
 
     def _all_observers(self):

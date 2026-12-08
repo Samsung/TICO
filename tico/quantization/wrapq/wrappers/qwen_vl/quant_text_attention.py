@@ -29,7 +29,6 @@ from tico.quantization.config.qwen3_vl_attention import (
 )
 from tico.quantization.wrapq.mode import Mode
 from tico.quantization.wrapq.observers.affine_base import AffineObserverBase
-from tico.quantization.wrapq.observers.base import ObserverBase
 from tico.quantization.wrapq.observers.matmul_context import (
     AttentionKeyContext,
     AttentionValueContext,
@@ -37,10 +36,7 @@ from tico.quantization.wrapq.observers.matmul_context import (
 from tico.quantization.wrapq.observers.mx import MXObserver
 from tico.quantization.wrapq.utils.utils import join_name
 from tico.quantization.wrapq.wrappers.ptq_wrapper import PTQWrapper
-from tico.quantization.wrapq.wrappers.quant_module_base import (
-    QuantModuleBase,
-    RuntimeObservationSource,
-)
+from tico.quantization.wrapq.wrappers.quant_module_base import QuantModuleBase
 from tico.quantization.wrapq.wrappers.qwen_vl.export_adapters import (
     Qwen3VLTextAttentionDecodeExportAdapter,
     Qwen3VLTextAttentionPrefillExportAdapter,
@@ -323,18 +319,6 @@ class QuantQwen3VLTextAttention(QuantModuleBase):
             self.obs_present_key.fake_quant(key_value[0]),
             self.obs_present_value.fake_quant(key_value[1]),
         )
-
-    def _fq_present_operand(
-        self, x: torch.Tensor, observer: ObserverBase
-    ) -> torch.Tensor:
-        """Defer context-dependent CALIB delivery until its counterpart exists.
-
-        Other observers and QUANT execution retain the original collection and
-        fake-quantization location. Deferred collection never changes arithmetic.
-        """
-        if self._requires_observation_context(observer, "attention_matmul"):
-            return x
-        return self._fq(x, observer)
 
     def _rot(self, t: torch.Tensor, o_x1, o_x2, o_neg, o_cat) -> torch.Tensor:
         """Return rotate_half(t) as [-x2, x1] along the last dimension."""
@@ -753,16 +737,22 @@ class QuantQwen3VLTextAttention(QuantModuleBase):
         """Build Concat(C) from a raw-to-C current branch and an S-to-C read."""
         current_k, current_v = self._apply_compute_grid((raw_k, raw_v))
         if past is None:
-            return self._fq_present_operand(
-                current_k, self.obs_present_key
-            ), self._fq_present_operand(current_v, self.obs_present_value)
+            return self._fq_context_gated(
+                current_k, self.obs_present_key, "attention_matmul"
+            ), self._fq_context_gated(
+                current_v, self.obs_present_value, "attention_matmul"
+            )
         compute_past_k, compute_past_v = self._apply_compute_grid(past)
         # CALIB observes the full computation once, without padding filtering.
         # QUANT gives each operand and the Concat output the same C grid.
-        return self._fq_present_operand(
-            torch.cat((compute_past_k, current_k), dim=2), self.obs_present_key
-        ), self._fq_present_operand(
-            torch.cat((compute_past_v, current_v), dim=2), self.obs_present_value
+        return self._fq_context_gated(
+            torch.cat((compute_past_k, current_k), dim=2),
+            self.obs_present_key,
+            "attention_matmul",
+        ), self._fq_context_gated(
+            torch.cat((compute_past_v, current_v), dim=2),
+            self.obs_present_value,
+            "attention_matmul",
         )
 
     def _finalize_cache_output(
@@ -1086,20 +1076,15 @@ class QuantQwen3VLTextAttention(QuantModuleBase):
         """Declare local observations delivered by this wrapper during forward.
 
         The attention compute operands additionally supply the `attention_matmul`
-        counterpart required by matmul-aware activation observers.
+        counterpart required by matmul-aware activation observers; storage and
+        shared-source tensors never advertise that context.
         """
-        compute_operands = {self.obs_present_key, self.obs_present_value}
-        return tuple(
-            RuntimeObservationSource(
-                name,
-                observer,
-                (
-                    frozenset({"attention_matmul"})
-                    if observer in compute_operands
-                    else frozenset()
-                ),
-            )
-            for name, observer in self.named_observers(recurse=False)
+        attention_matmul = frozenset({"attention_matmul"})
+        return self._runtime_observation_sources(
+            contexts={
+                self.obs_present_key: attention_matmul,
+                self.obs_present_value: attention_matmul,
+            }
         )
 
     def _all_observers(self) -> Iterable:

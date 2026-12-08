@@ -37,10 +37,7 @@ from tico.quantization.wrapq.wrappers.gemma4.export_adapters import (
     Gemma4TextAttentionPrefillExportAdapter,
 )
 from tico.quantization.wrapq.wrappers.ptq_wrapper import PTQWrapper
-from tico.quantization.wrapq.wrappers.quant_module_base import (
-    QuantModuleBase,
-    RuntimeObservationSource,
-)
+from tico.quantization.wrapq.wrappers.quant_module_base import QuantModuleBase
 from tico.quantization.wrapq.wrappers.registry import try_register
 
 if TYPE_CHECKING:
@@ -740,18 +737,12 @@ class QuantGemma4TextAttention(QuantModuleBase):
         counterpart required by matmul-aware activation observers. Storage
         (`new_*`) and shared-source tensors never advertise that context.
         """
-        compute_operands = {self.obs_present_key, self.obs_present_value}
-        return tuple(
-            RuntimeObservationSource(
-                name,
-                observer,
-                (
-                    frozenset({"attention_matmul"})
-                    if observer in compute_operands
-                    else frozenset()
-                ),
-            )
-            for name, observer in self.named_observers(recurse=False)
+        attention_matmul = frozenset({"attention_matmul"})
+        return self._runtime_observation_sources(
+            contexts={
+                self.obs_present_key: attention_matmul,
+                self.obs_present_value: attention_matmul,
+            }
         )
 
     def _prepare_calibration(self) -> None:
@@ -933,24 +924,12 @@ class QuantGemma4TextAttention(QuantModuleBase):
             )
         return key_value
 
-    def _fq_present_operand(
-        self, x: torch.Tensor, observer: ObserverBase
-    ) -> torch.Tensor:
-        """Defer context-dependent CALIB delivery until its counterpart exists.
-
-        Other observers and QUANT execution retain the original collection and
-        fake-quantization location. Deferred collection never changes arithmetic,
-        and the deferred tensor is always the compute-policy operand that the
-        attention matmul consumes.
-        """
-        if self._requires_observation_context(observer, "attention_matmul"):
-            return x
-        return self._fq(x, observer)
-
     def _cache_to_compute(self, key_value: LayerKV) -> LayerKV:
         """Convert the declared storage domain directly into attention's grid."""
-        return self._fq_present_operand(key_value[0], self.obs_present_key), (
-            self._fq_present_operand(key_value[1], self.obs_present_value)
+        return self._fq_context_gated(
+            key_value[0], self.obs_present_key, "attention_matmul"
+        ), self._fq_context_gated(
+            key_value[1], self.obs_present_value, "attention_matmul"
         )
 
     def _cache_object_past(self, cache: Any, q_len: int) -> Optional[LayerKV]:
@@ -1046,8 +1025,12 @@ class QuantGemma4TextAttention(QuantModuleBase):
         if past is None:
             storage = new_key_value
             compute = (
-                self._fq_present_operand(current_k, self.obs_present_key),
-                self._fq_present_operand(current_v, self.obs_present_value),
+                self._fq_context_gated(
+                    current_k, self.obs_present_key, "attention_matmul"
+                ),
+                self._fq_context_gated(
+                    current_v, self.obs_present_value, "attention_matmul"
+                ),
             )
         else:
             past = self._read_cache_key_value(past)
@@ -1059,11 +1042,15 @@ class QuantGemma4TextAttention(QuantModuleBase):
                 current_k = self._fq(current_k, self.obs_present_key)
                 current_v = self._fq(current_v, self.obs_present_value)
             compute = (
-                self._fq_present_operand(
-                    torch.cat((read_k, current_k), dim=-2), self.obs_present_key
+                self._fq_context_gated(
+                    torch.cat((read_k, current_k), dim=-2),
+                    self.obs_present_key,
+                    "attention_matmul",
                 ),
-                self._fq_present_operand(
-                    torch.cat((read_v, current_v), dim=-2), self.obs_present_value
+                self._fq_context_gated(
+                    torch.cat((read_v, current_v), dim=-2),
+                    self.obs_present_value,
+                    "attention_matmul",
                 ),
             )
             storage = (
