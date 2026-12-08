@@ -19,8 +19,10 @@ This module tests the UniversalGPTQQuantizer from universal_gptq_quantizer.py
 which implements a model-agnostic GPTQ quantization approach.
 """
 
+import functools
 import types
 import unittest
+from unittest import mock
 
 import torch
 import torch.nn as nn
@@ -29,6 +31,7 @@ from tico.quantization.algorithm.gptq.gptq import GPTQ
 from tico.quantization.algorithm.universal_gptq.quantizer import (
     _ForwardState,
     find_multicall_modules,
+    get_quantizer_configure_kwargs,
     GPTQFactory,
     UniversalGPTQQuantizer,
 )
@@ -2145,6 +2148,156 @@ class TestGPTAQNativeIORegression(unittest.TestCase):
                 f"Module {type(module).__name__} has spurious instance-level "
                 "'forward' after find_multicall_modules.",
             )
+
+
+class TestQuantizerConfigureKwargs(unittest.TestCase):
+    """`chunk_size` forwarding from the Universal path to quantizer.configure().
+
+    The Universal path runs the shared core Quantizer (through both the
+    default GPTQ and GPTQv2 factories), whose batched GPTQ-adjusted grid
+    search reads the `chunk_size` knob. The knob must reach
+    `quantizer.configure()` for quantizers that accept it, while custom
+    `gptq_factory` quantizers that do not accept it keep their own default
+    when the knob is left at its default (no ``TypeError``) and raise
+    ``ValueError`` when it is set to a non-default value (reject, don't
+    silently ignore).
+    """
+
+    def test_shared_quantizer_receives_chunk_size(self):
+        from tico.quantization.algorithm.gptq.quant import Quantizer
+
+        config = UniversalGPTQConfig(chunk_size=8)
+        quantizer = Quantizer()
+        kwargs = get_quantizer_configure_kwargs(
+            config, "model.layers.0.mlp.down_proj", None, quantizer
+        )
+        self.assertEqual(kwargs["chunk_size"], 8)
+        # Every forwarded kwarg is accepted by the shared Quantizer.
+        quantizer.configure(**kwargs)
+        self.assertEqual(quantizer.chunk_size, 8)
+
+    def test_custom_quantizer_default_chunk_size_is_omitted(self):
+        class LegacyQuantizer:
+            """Quantizer whose configure() predates the chunk_size knob."""
+
+            def __init__(self):
+                self.bits = None
+
+            def configure(
+                self, bits, perchannel=False, sym=True, mse=None, sensitivity=None
+            ):
+                self.bits = bits
+
+        # Default chunk_size (None): omit the argument so the legacy
+        # quantizer keeps its own default instead of raising TypeError.
+        config = UniversalGPTQConfig()
+        quantizer = LegacyQuantizer()
+        kwargs = get_quantizer_configure_kwargs(config, "model.fc", None, quantizer)
+        self.assertNotIn("chunk_size", kwargs)
+        # Must be callable without a TypeError from an unknown kwarg.
+        quantizer.configure(**kwargs)
+        self.assertEqual(quantizer.bits, config.weight_bits)
+
+    def test_custom_quantizer_non_default_chunk_size_raises(self):
+        class LegacyQuantizer:
+            """Quantizer whose configure() predates the chunk_size knob."""
+
+            def configure(
+                self, bits, perchannel=False, sym=True, mse=None, sensitivity=None
+            ):
+                self.bits = bits
+
+        # Non-default chunk_size on a quantizer that does not accept it:
+        # fail loudly instead of silently ignoring (the user may have set
+        # the knob precisely to bound peak memory consumption).
+        config = UniversalGPTQConfig(chunk_size=8)
+        quantizer = LegacyQuantizer()
+        with self.assertRaises(ValueError) as cm:
+            get_quantizer_configure_kwargs(config, "model.fc", None, quantizer)
+        self.assertIn("chunk_size", str(cm.exception))
+        self.assertIn("LegacyQuantizer", str(cm.exception))
+
+    def test_custom_quantizer_with_own_chunk_size_default_keeps_it(self):
+        class CustomDefaultQuantizer:
+            """Quantizer accepting chunk_size with its own non-None default."""
+
+            def __init__(self):
+                self.bits = None
+                self.chunk_size = 16
+
+            def configure(
+                self,
+                bits,
+                perchannel=False,
+                sym=True,
+                mse=None,
+                sensitivity=None,
+                chunk_size=16,
+            ):
+                self.bits = bits
+                self.chunk_size = chunk_size
+
+        quantizer = CustomDefaultQuantizer()
+        # Default config: the argument must be omitted ENTIRELY, so the
+        # quantizer's own default (16) survives. Explicitly forwarding None
+        # here would have silently overridden the quantizer's own default.
+        default_config = UniversalGPTQConfig()
+        kwargs = get_quantizer_configure_kwargs(
+            default_config, "model.fc", None, quantizer
+        )
+        self.assertNotIn("chunk_size", kwargs)
+        quantizer.configure(**kwargs)
+        self.assertEqual(quantizer.chunk_size, 16)
+        self.assertEqual(quantizer.bits, default_config.weight_bits)
+
+        # A non-default config value is still forwarded on top of it.
+        kwargs = get_quantizer_configure_kwargs(
+            UniversalGPTQConfig(chunk_size=8), "model.fc", None, quantizer
+        )
+        self.assertEqual(kwargs["chunk_size"], 8)
+        quantizer.configure(**kwargs)
+        self.assertEqual(quantizer.chunk_size, 8)
+
+    @torch.inference_mode()
+    def test_finish_collection_forwards_chunk_size_end_to_end(self):
+        # End-to-end: quantize a small model through the Universal path with
+        # mse="mse_for_gptq" and a non-default chunk_size, and verify every
+        # configure() call made by finish_collection() received the knob.
+        from tico.quantization.algorithm.gptq.quant import Quantizer
+
+        input_dim = 16
+        model = FiveLinearModel(input_dim)
+        model.eval()
+        calibration_data = [(torch.randn(2, input_dim),) for _ in range(2)]
+
+        config = UniversalGPTQConfig(
+            weight_bits=8,
+            mse="mse_for_gptq",
+            chunk_size=3,
+            show_progress=False,
+        )
+        quantizer = UniversalGPTQQuantizer(config)
+        prepared_model = quantizer.prepare(model)
+        for batch in calibration_data:
+            prepared_model(*batch)
+
+        real_configure = Quantizer.configure
+        recorded = []
+
+        # functools.wraps keeps the real signature visible: the forwarding
+        # helper inspects configure()'s parameters to decide whether to
+        # forward chunk_size, and must not see the spy's signature.
+        @functools.wraps(real_configure)
+        def spy_configure(self, *args, **kwargs):
+            recorded.append(kwargs)
+            return real_configure(self, *args, **kwargs)
+
+        with mock.patch.object(Quantizer, "configure", spy_configure):
+            quantizer.convert(prepared_model)
+
+        self.assertTrue(recorded, "finish_collection() should call configure()")
+        for kwargs in recorded:
+            self.assertEqual(kwargs.get("chunk_size"), 3)
 
 
 if __name__ == "__main__":

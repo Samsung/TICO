@@ -32,6 +32,7 @@ Example:
 
 import datetime
 import gc
+import inspect
 import re
 import types
 from collections import defaultdict
@@ -1005,6 +1006,70 @@ def get_sensitivity(
         return None
 
 
+def get_quantizer_configure_kwargs(
+    gptq_config: UniversalGPTQConfig,
+    full_module_name: str,
+    sensitivity: torch.Tensor | None,
+    quantizer: Any,
+) -> dict[str, Any]:
+    """
+    Build the keyword arguments for a GPTQ quantizer's ``configure()`` call.
+
+    ``chunk_size`` is forwarded only when the user set it to a non-default
+    value AND the quantizer's ``configure()`` accepts it: the shared core
+    :class:`Quantizer` does (a positive integer bounds the batched
+    GPTQ-adjusted grid search used for ``mse="mse_for_gptq"``/
+    ``"smse_for_gptq"``). When ``chunk_size`` is left at its default
+    (``None``), the argument is omitted entirely so every quantizer —
+    including quantizers created by custom ``gptq_factory`` implementations,
+    whether or not their ``configure()`` accepts ``chunk_size`` — keeps its
+    own default behavior exactly as before this knob existed; explicitly
+    forwarding ``None`` would override a custom quantizer's own non-``None``
+    ``chunk_size`` default. When the quantizer does not accept
+    ``chunk_size`` and the configured value is non-default, ``ValueError``
+    is raised rather than silently ignoring it. This mirrors the
+    signature-based kwarg forwarding of
+    ``GPTQConfig._create_factory_from_class_path`` and the
+    ``GPTQConfig._reject_unsupported_knobs`` policy.
+
+    Parameters:
+        gptq_config: GPTQ configuration with quantization parameters.
+        full_module_name: Hierarchical module path used for bit-width overrides.
+        sensitivity: Sensitivity tensor for this module, or None.
+        quantizer: The quantizer object that will be configured.
+
+    Returns:
+        Keyword arguments for ``quantizer.configure(...)``.
+
+    Raises:
+        ValueError: If the quantizer does not accept ``chunk_size`` while
+            ``gptq_config.chunk_size`` is set to a non-default value.
+    """
+    kwargs: dict[str, Any] = {
+        "bits": resolve_weight_bits(gptq_config, full_module_name=full_module_name),
+        "perchannel": gptq_config.perchannel,
+        "sym": gptq_config.symmetric,
+        "mse": gptq_config.mse,
+        "sensitivity": sensitivity,
+    }
+    if gptq_config.chunk_size is None:
+        # Default: omit the argument entirely so custom-factory quantizers
+        # keep their own chunk_size default (the shared core Quantizer's
+        # default is None as well). Also avoids the signature inspection.
+        return kwargs
+
+    if "chunk_size" not in inspect.signature(quantizer.configure).parameters:
+        raise ValueError(
+            f"chunk_size={gptq_config.chunk_size} is not supported by the "
+            f"resolved quantizer {type(quantizer).__name__}: its configure() "
+            f"does not accept chunk_size, so the value would be silently "
+            f"ignored. Use chunk_size=None (the default sequential grid "
+            f"search) or a quantizer that supports the batched grid search."
+        )
+    kwargs["chunk_size"] = gptq_config.chunk_size
+    return kwargs
+
+
 def finish_collection(
     module: nn.Module,
     replay_mode: REPLAY_MODE,
@@ -1068,17 +1133,15 @@ def finish_collection(
 
     # Configure the quantizer before running fasterquant
     gptq_data.gptq.quantizer.configure(
-        bits=resolve_weight_bits(
+        **get_quantizer_configure_kwargs(
             gptq_config,
             full_module_name=gptq_data.full_module_name,
-        ),
-        perchannel=gptq_config.perchannel,
-        sym=gptq_config.symmetric,
-        mse=gptq_config.mse,
-        sensitivity=get_sensitivity(
-            gptq_config.sensitivity,
-            full_module_name=gptq_data.full_module_name,
-        ),
+            sensitivity=get_sensitivity(
+                gptq_config.sensitivity,
+                full_module_name=gptq_data.full_module_name,
+            ),
+            quantizer=gptq_data.gptq.quantizer,
+        )
     )
 
     # Quantize weights

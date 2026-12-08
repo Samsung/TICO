@@ -14,7 +14,7 @@
 
 import inspect
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from typing import Any, Callable, TYPE_CHECKING, Union
 
 import torch
@@ -94,6 +94,20 @@ class GPTQConfig(BaseConfig):
     # 1e-5 is the recommended opt-in setting.
     mse_tolerance: float = 0.0
 
+    # None (the default) keeps the original sequential per-grid-point
+    # iterate_GPTQ grid search used by mse="mse_for_gptq"/"smse_for_gptq"
+    # (pre-batching numerics and memory profile).  A positive integer opts
+    # into the batched grid search with that many grid points per chunk:
+    # larger values are faster on GPU at the cost of memory (peak extra
+    # ~ chunk_size x rows x cols x 6 float tensors). The winner comparison
+    # and tie-breaking rules are unchanged, but batched and 2-D matmul
+    # kernels differ in float rounding, so the selected grid point may
+    # differ from the sequential search when candidate errors are close.
+    # Applies to the classic GPTQConfig path (also forwarded by
+    # UniversalGPTQConfig when its resolved quantizer accepts the knob, and
+    # by Qwen3VLGPTQConfig); `Gemma4GPTQConfig` rejects non-default values.
+    chunk_size: int | None = None
+
     # GPTQ.fasterquant params (algorithm hyperparams)
     percdamp: float = 0.01
     groupsize: int = -1
@@ -139,6 +153,15 @@ class GPTQConfig(BaseConfig):
             raise ValueError(
                 f"mse_tolerance must be in [0, 1). got {self.mse_tolerance}"
             )
+        if self.chunk_size is not None:
+            if isinstance(self.chunk_size, bool) or not isinstance(
+                self.chunk_size, int
+            ):
+                raise TypeError(
+                    f"chunk_size must be int or None. got {type(self.chunk_size)}"
+                )
+            if self.chunk_size <= 0:
+                raise ValueError(f"chunk_size must be positive. got {self.chunk_size}")
         if self.actorder_precision is not None:
             # `<= 0.0` alone lets NaN and +inf through; +inf additionally
             # turns the bucketing grid into NaN sort keys even for a finite
@@ -151,25 +174,34 @@ class GPTQConfig(BaseConfig):
                     f"None. got {self.actorder_precision}"
                 )
 
-    def _reject_stabilizer_knobs(self, quantizer_label: str, guidance: str) -> None:
-        """Reject non-default stabilizer knobs unsupported by this config.
+    # Knobs that only the classic GPTQConfig/GPTQQuantizer path applies.
+    _STABILIZER_AND_PERF_KNOBS = ("mse_tolerance", "actorder_precision", "chunk_size")
 
-        ``mse_tolerance`` and ``actorder_precision`` are only applied by the
-        classic ``GPTQConfig``/``GPTQQuantizer`` path. Subclasses whose
-        quantizer drops these fields must call this from ``validate()`` so an
-        explicitly set option fails loudly instead of being silently ignored.
+    def _reject_unsupported_knobs(
+        self,
+        quantizer_label: str,
+        guidance: str,
+        knobs: tuple[str, ...] = _STABILIZER_AND_PERF_KNOBS,
+    ) -> None:
+        """Reject non-default knobs unsupported by this config.
+
+        The named ``GPTQConfig`` fields are only applied by the classic
+        ``GPTQConfig``/``GPTQQuantizer`` path (unless a subclass explicitly
+        forwards them). Subclasses whose quantizer drops a field must name
+        it in ``knobs`` when calling this from ``validate()`` so an
+        explicitly set option fails loudly instead of being silently
+        ignored. Each knob is compared against its ``GPTQConfig`` field
+        default so the guard cannot drift when a default changes.
         """
-        if self.mse_tolerance != 0.0:
-            raise ValueError(
-                f"mse_tolerance is not supported by the {quantizer_label} "
-                f"quantizer. got {self.mse_tolerance}. {guidance}"
-            )
-        if self.actorder_precision is not None:
-            raise ValueError(
-                f"actorder_precision is not supported by the "
-                f"{quantizer_label} quantizer. got {self.actorder_precision}. "
-                f"{guidance}"
-            )
+        defaults = {field.name: field.default for field in fields(self)}
+        for knob in knobs:
+            default = defaults[knob]
+            value = getattr(self, knob)
+            if value != default:
+                raise ValueError(
+                    f"{knob} is not supported by the {quantizer_label} "
+                    f"quantizer. got {value}. {guidance}"
+                )
 
 
 @dataclass
@@ -272,14 +304,23 @@ class UniversalGPTQConfig(GPTQConfig):
         # First validate parent class
         super().validate()
 
-        # The universal executor drops both stabilizer knobs before they can
+        # The universal executor drops the stabilizer knobs before they can
         # reach the GPTQ implementation (GPTQProtocol has no parameters for
         # them), so a non-default value would be silently ignored even though
         # the default factory instantiates the classic GPTQ class that does
-        # support them. Reject instead of silently ignoring; remove this guard
-        # once GPTQProtocol carries the parameters through.
-        self._reject_stabilizer_knobs(
-            "universal GPTQ", "Use GPTQConfig for the classic quantizer."
+        # support them. Reject instead of silently ignoring; remove this
+        # guard once GPTQProtocol carries the parameters through.
+        # chunk_size is NOT rejected at config-validation time: whether the
+        # knob is supported depends on the per-module quantizer resolved from
+        # the (possibly custom) gptq_factory, which is unknown here.
+        # finish_collection() forwards it to quantizer.configure() whenever
+        # the resolved quantizer accepts it; if it does not, the default
+        # keeps the quantizer's own behavior and a non-default value raises
+        # ValueError from get_quantizer_configure_kwargs().
+        self._reject_unsupported_knobs(
+            "universal GPTQ",
+            "Use GPTQConfig for the classic quantizer.",
+            knobs=("mse_tolerance", "actorder_precision"),
         )
 
         if not isinstance(self.gptq_v2_alpha, (int, float)):

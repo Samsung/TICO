@@ -53,7 +53,8 @@ GPTQ quantizer.
 | `symmetric` | `False` | Symmetric quantization grid. |
 | `mse` | `None` | MSE-based quantizer tuning; one of `"mse"`, `"smse"`, `"mse_for_gptq"`, `"smse_for_gptq"` (see [MSE](#mse) below). |
 | `sensitivity` | `None` | `{module_name: tensor}` sensitivities for the `smse*` modes. |
-| `mse_tolerance` | `0.0` | Relative tolerance for MSE grid-search winner selection: a candidate scale/zero replaces the incumbent only when its error improves by more than this relative tolerance (`err < best * (1 - mse_tolerance)`). This reduces sensitivity to small numerical perturbations, but does not guarantee identical selected candidates, quantization parameters, or quantized weights across runs, batch sizes, or devices. Candidates near the replacement threshold may still change the selection outcome. `0.0` preserves the original strict `err < best` comparison; `1e-5` is the recommended opt-in value. Applies to the classic layer-by-layer GPTQ quantizer; `UniversalGPTQConfig`, `Gemma4GPTQConfig`, and `Qwen3VLGPTQConfig` reject non-default values. |
+| `mse_tolerance` | `0.0` | Relative tolerance for the MSE grid-search winner: a candidate scale/zero replaces the incumbent only if `err < best * (1 - mse_tolerance)`. This reduces sensitivity to small numerical perturbations, but does not guarantee identical selected candidates, quantization parameters, or quantized weights across runs, execution shapes (including `chunk_size`), or devices; candidates near the replacement threshold may still change the selection outcome. `0.0` keeps the strict `err < best` comparison; `1e-5` is the recommended opt-in value. Applies to the classic layer-by-layer GPTQ quantizer; `UniversalGPTQConfig`, `Gemma4GPTQConfig`, and `Qwen3VLGPTQConfig` reject non-default values. |
+| `chunk_size` | `None` | `None` (the default) runs the original sequential `iterate_GPTQ` grid search used for `mse="mse_for_gptq"`/`"smse_for_gptq"`, preserving the pre-batching numerics and memory profile. A positive integer opts into the batched grid search, processing that many grid points per chunk: larger values are faster on GPU at the cost of memory (peak extra ~ `chunk_size × rows × cols × 6` float tensors: at the kernel's peak the initial weights, the iterated weights, their quantization, the correction delta and the matmul output coexist); `64` is the recommended opt-in value. The knob preserves the winner comparison and tie-breaking rules, but batched and 2-D matmul kernels differ in floating-point rounding, so the selected grid point may differ from the sequential search when candidate errors are close (see `mse_tolerance`). Applies to the classic layer-by-layer GPTQ quantizer (also forwarded by `UniversalGPTQConfig` when its resolved quantizer accepts the knob, and by `Qwen3VLGPTQConfig`; on the Universal path the default omits the argument entirely, so a custom-factory quantizer keeps its own `chunk_size` default, and a non-default value raises `ValueError` if the resolved quantizer does not accept the knob); `Gemma4GPTQConfig` rejects non-default (non-`None`) values. |
 | `percdamp` | `0.01` | Hessian damping, relative to the mean diagonal. |
 | `groupsize` | `-1` | Group size for grouped quantization; `-1` disables grouping. |
 | `actorder` | `True` | Process columns in order of decreasing Hessian diagonal (activation order). |
@@ -66,9 +67,9 @@ GPTQ quantizer.
 
 > Note: `GPTQConfig` currently has no artifact-cache manifest; knobs are
 > tracked only as dataclass fields. If a GPTQ artifact cache is introduced,
-> every quantization-relevant `GPTQConfig` field — including `mse_tolerance`
-> and `actorder_precision` — must be part of its invalidation manifest so
-> that a knob change cannot silently reuse cached artifacts.
+> every quantization-relevant `GPTQConfig` field — including `mse_tolerance`,
+> `actorder_precision`, and `chunk_size` — must be part of its invalidation
+> manifest so that a knob change cannot silently reuse cached artifacts.
 
 ### How to use GPTQQuantizer
 

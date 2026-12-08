@@ -286,6 +286,7 @@ class GPTQQuantizer(BaseQuantizer):
                         mse=gptq_conf.mse,
                         sensitivity=cur_sensitivity,
                         mse_tolerance=gptq_conf.mse_tolerance,
+                        chunk_size=gptq_conf.chunk_size,
                     )
 
                 # Hook to collect (inp, out) for GPTQ
@@ -468,6 +469,7 @@ class GPTQQuantizer(BaseQuantizer):
             mse=gptq_conf.mse,
             sensitivity=cur_sensitivity,
             mse_tolerance=gptq_conf.mse_tolerance,
+            chunk_size=gptq_conf.chunk_size,
         )
 
         # Hook to collect (inp, out) for GPTQ
