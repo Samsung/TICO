@@ -27,13 +27,20 @@ from tico.quantization.wrapq.mode import Mode
 from tico.quantization.wrapq.observers.affine_base import AffineObserverBase
 from tico.quantization.wrapq.observers.base import ObserverBase
 from tico.quantization.wrapq.observers.identity import IdentityObserver
+from tico.quantization.wrapq.observers.matmul_context import (
+    AttentionKeyContext,
+    AttentionValueContext,
+)
 from tico.quantization.wrapq.utils.utils import get_model_arg, join_name
 from tico.quantization.wrapq.wrappers.gemma4.export_adapters import (
     Gemma4TextAttentionDecodeExportAdapter,
     Gemma4TextAttentionPrefillExportAdapter,
 )
 from tico.quantization.wrapq.wrappers.ptq_wrapper import PTQWrapper
-from tico.quantization.wrapq.wrappers.quant_module_base import QuantModuleBase
+from tico.quantization.wrapq.wrappers.quant_module_base import (
+    QuantModuleBase,
+    RuntimeObservationSource,
+)
 from tico.quantization.wrapq.wrappers.registry import try_register
 
 if TYPE_CHECKING:
@@ -727,7 +734,25 @@ class QuantGemma4TextAttention(QuantModuleBase):
         self._validate_cache_conversion()
 
     def observation_sources(self):
-        return self._runtime_observation_sources()
+        """Declare local observations delivered by this wrapper during forward.
+
+        The attention compute operands additionally supply the `attention_matmul`
+        counterpart required by matmul-aware activation observers. Storage
+        (`new_*`) and shared-source tensors never advertise that context.
+        """
+        compute_operands = {self.obs_present_key, self.obs_present_value}
+        return tuple(
+            RuntimeObservationSource(
+                name,
+                observer,
+                (
+                    frozenset({"attention_matmul"})
+                    if observer in compute_operands
+                    else frozenset()
+                ),
+            )
+            for name, observer in self.named_observers(recurse=False)
+        )
 
     def _prepare_calibration(self) -> None:
         self._validate_cache_observers()
@@ -908,10 +933,24 @@ class QuantGemma4TextAttention(QuantModuleBase):
             )
         return key_value
 
+    def _fq_present_operand(
+        self, x: torch.Tensor, observer: ObserverBase
+    ) -> torch.Tensor:
+        """Defer context-dependent CALIB delivery until its counterpart exists.
+
+        Other observers and QUANT execution retain the original collection and
+        fake-quantization location. Deferred collection never changes arithmetic,
+        and the deferred tensor is always the compute-policy operand that the
+        attention matmul consumes.
+        """
+        if self._requires_observation_context(observer, "attention_matmul"):
+            return x
+        return self._fq(x, observer)
+
     def _cache_to_compute(self, key_value: LayerKV) -> LayerKV:
         """Convert the declared storage domain directly into attention's grid."""
-        return self._fq(key_value[0], self.obs_present_key), self._fq(
-            key_value[1], self.obs_present_value
+        return self._fq_present_operand(key_value[0], self.obs_present_key), (
+            self._fq_present_operand(key_value[1], self.obs_present_value)
         )
 
     def _cache_object_past(self, cache: Any, q_len: int) -> Optional[LayerKV]:
@@ -1007,8 +1046,8 @@ class QuantGemma4TextAttention(QuantModuleBase):
         if past is None:
             storage = new_key_value
             compute = (
-                self._fq(current_k, self.obs_present_key),
-                self._fq(current_v, self.obs_present_value),
+                self._fq_present_operand(current_k, self.obs_present_key),
+                self._fq_present_operand(current_v, self.obs_present_value),
             )
         else:
             past = self._read_cache_key_value(past)
@@ -1020,8 +1059,10 @@ class QuantGemma4TextAttention(QuantModuleBase):
                 current_k = self._fq(current_k, self.obs_present_key)
                 current_v = self._fq(current_v, self.obs_present_value)
             compute = (
-                self._fq(torch.cat((read_k, current_k), dim=-2), self.obs_present_key),
-                self._fq(
+                self._fq_present_operand(
+                    torch.cat((read_k, current_k), dim=-2), self.obs_present_key
+                ),
+                self._fq_present_operand(
                     torch.cat((read_v, current_v), dim=-2), self.obs_present_value
                 ),
             )
@@ -1172,6 +1213,13 @@ class QuantGemma4TextAttention(QuantModuleBase):
         attn_weights_parts: list[torch.Tensor] = []
         attn_out_parts: list[torch.Tensor] = []
 
+        needs_key_context = self._requires_observation_context(
+            self.obs_present_key, "attention_matmul"
+        )
+        needs_value_context = self._requires_observation_context(
+            self.obs_present_value, "attention_matmul"
+        )
+
         for kv_idx in range(num_kv_heads):
             key_i = key_states[:, kv_idx, :, :]
             value_i = value_states[:, kv_idx, :, :]
@@ -1206,6 +1254,32 @@ class QuantGemma4TextAttention(QuantModuleBase):
                 attn_weights_parts.append(weights_heads[:, rep_idx, :, :])
                 attn_out_parts.append(output_heads[:, rep_idx, :, :])
 
+            # One canonical KV head and all of its GQA query heads. Deliver the
+            # compute-policy operands the two matmuls above consumed, including
+            # every past/current column for V. These call-local counterparts are
+            # never cached on the wrapper.
+            if needs_key_context:
+                self._fq(
+                    key_states[:, kv_idx : kv_idx + 1, :, :],
+                    self.obs_present_key,
+                    context={
+                        "attention_matmul": AttentionKeyContext(
+                            query_states[
+                                :, kv_idx * kv_rep : (kv_idx + 1) * kv_rep, :, :
+                            ],
+                            kv_rep,
+                        )
+                    },
+                )
+            if needs_value_context:
+                self._fq(
+                    value_states[:, kv_idx : kv_idx + 1, :, :],
+                    self.obs_present_value,
+                    context={
+                        "attention_matmul": AttentionValueContext(weights_heads, kv_rep)
+                    },
+                )
+
         attn_weights = self._fq(
             torch.stack(attn_weights_parts, dim=1),
             self.obs_attn_weights,
@@ -1234,6 +1308,13 @@ class QuantGemma4TextAttention(QuantModuleBase):
         )
         kv_rep = self.num_key_value_groups
 
+        if self._requires_observation_context(self.obs_present_key, "attention_matmul"):
+            self._fq(
+                key_states,
+                self.obs_present_key,
+                context={"attention_matmul": AttentionKeyContext(query_states, kv_rep)},
+            )
+
         if kv_rep != 1:
             key_for_attention = key_states.repeat_interleave(kv_rep, dim=1)
             value_for_attention = value_states.repeat_interleave(kv_rep, dim=1)
@@ -1256,6 +1337,17 @@ class QuantGemma4TextAttention(QuantModuleBase):
             )
         attn_weights = self._fq(attn_weights, self.obs_softmax)
         attn_weights = self._fq(attn_weights, self.obs_attn_weights)
+
+        if self._requires_observation_context(
+            self.obs_present_value, "attention_matmul"
+        ):
+            self._fq(
+                value_states,
+                self.obs_present_value,
+                context={
+                    "attention_matmul": AttentionValueContext(attn_weights, kv_rep)
+                },
+            )
 
         attn_out_h = self._fq(
             attn_weights @ value_for_attention,

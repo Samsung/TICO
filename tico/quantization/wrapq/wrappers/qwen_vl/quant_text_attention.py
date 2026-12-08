@@ -29,10 +29,18 @@ from tico.quantization.config.qwen3_vl_attention import (
 )
 from tico.quantization.wrapq.mode import Mode
 from tico.quantization.wrapq.observers.affine_base import AffineObserverBase
+from tico.quantization.wrapq.observers.base import ObserverBase
+from tico.quantization.wrapq.observers.matmul_context import (
+    AttentionKeyContext,
+    AttentionValueContext,
+)
 from tico.quantization.wrapq.observers.mx import MXObserver
 from tico.quantization.wrapq.utils.utils import join_name
 from tico.quantization.wrapq.wrappers.ptq_wrapper import PTQWrapper
-from tico.quantization.wrapq.wrappers.quant_module_base import QuantModuleBase
+from tico.quantization.wrapq.wrappers.quant_module_base import (
+    QuantModuleBase,
+    RuntimeObservationSource,
+)
 from tico.quantization.wrapq.wrappers.qwen_vl.export_adapters import (
     Qwen3VLTextAttentionDecodeExportAdapter,
     Qwen3VLTextAttentionPrefillExportAdapter,
@@ -315,6 +323,18 @@ class QuantQwen3VLTextAttention(QuantModuleBase):
             self.obs_present_key.fake_quant(key_value[0]),
             self.obs_present_value.fake_quant(key_value[1]),
         )
+
+    def _fq_present_operand(
+        self, x: torch.Tensor, observer: ObserverBase
+    ) -> torch.Tensor:
+        """Defer context-dependent CALIB delivery until its counterpart exists.
+
+        Other observers and QUANT execution retain the original collection and
+        fake-quantization location. Deferred collection never changes arithmetic.
+        """
+        if self._requires_observation_context(observer, "attention_matmul"):
+            return x
+        return self._fq(x, observer)
 
     def _rot(self, t: torch.Tensor, o_x1, o_x2, o_neg, o_cat) -> torch.Tensor:
         """Return rotate_half(t) as [-x2, x1] along the last dimension."""
@@ -733,15 +753,15 @@ class QuantQwen3VLTextAttention(QuantModuleBase):
         """Build Concat(C) from a raw-to-C current branch and an S-to-C read."""
         current_k, current_v = self._apply_compute_grid((raw_k, raw_v))
         if past is None:
-            return self._fq(current_k, self.obs_present_key), self._fq(
-                current_v, self.obs_present_value
-            )
+            return self._fq_present_operand(
+                current_k, self.obs_present_key
+            ), self._fq_present_operand(current_v, self.obs_present_value)
         compute_past_k, compute_past_v = self._apply_compute_grid(past)
         # CALIB observes the full computation once, without padding filtering.
         # QUANT gives each operand and the Concat output the same C grid.
-        return self._fq(
+        return self._fq_present_operand(
             torch.cat((compute_past_k, current_k), dim=2), self.obs_present_key
-        ), self._fq(
+        ), self._fq_present_operand(
             torch.cat((compute_past_v, current_v), dim=2), self.obs_present_value
         )
 
@@ -804,10 +824,18 @@ class QuantQwen3VLTextAttention(QuantModuleBase):
         # that the head dimension is one for this decomposed path.
         attn_mask = attention_mask.squeeze(1)
 
+        needs_key_context = self._requires_observation_context(
+            self.obs_present_key, "attention_matmul"
+        )
+        needs_value_context = self._requires_observation_context(
+            self.obs_present_value, "attention_matmul"
+        )
+
         for kv_i in range(self.num_kv_heads):
             # (B, K, H)
             k_i = present_k[:, kv_i, :, :]
             v_i = present_v[:, kv_i, :, :]
+            probability_parts: list[torch.Tensor] = []
 
             for rep_i in range(self.kv_rep):
                 q_idx = kv_i * self.kv_rep + rep_i
@@ -824,12 +852,44 @@ class QuantQwen3VLTextAttention(QuantModuleBase):
                     q_i.dtype
                 )
                 attn_i = self._fq(attn_i, self.obs_softmax)
+                if needs_value_context:
+                    probability_parts.append(attn_i)
 
                 # out: (B, S, H)
                 out_i = self._fq(attn_i @ v_i, self.obs_attn_out)
 
                 attn_weights_parts.append(attn_i)
                 attn_out_parts.append(out_i)
+
+            # One canonical KV head and all of its GQA query heads. Deliver
+            # each operand once, including all past/current key columns for V.
+            # These call-local counterparts are never cached on the wrapper.
+            if needs_key_context:
+                self._fq(
+                    present_k[:, kv_i : kv_i + 1, :, :],
+                    self.obs_present_key,
+                    context={
+                        "attention_matmul": AttentionKeyContext(
+                            q_rot[
+                                :,
+                                kv_i * self.kv_rep : (kv_i + 1) * self.kv_rep,
+                                :,
+                                :,
+                            ],
+                            self.kv_rep,
+                        )
+                    },
+                )
+            if needs_value_context:
+                self._fq(
+                    present_v[:, kv_i : kv_i + 1, :, :],
+                    self.obs_present_value,
+                    context={
+                        "attention_matmul": AttentionValueContext(
+                            torch.stack(probability_parts, dim=1), self.kv_rep
+                        )
+                    },
+                )
 
         # Stack heads back: (B, n_h, S, K) / (B, S, n_h, H)
         attn_weights = self._fq(
@@ -856,6 +916,13 @@ class QuantQwen3VLTextAttention(QuantModuleBase):
         q_len: int,
     ):
         """Run a Hugging Face-like batched attention path for reference testing."""
+        if self._requires_observation_context(self.obs_present_key, "attention_matmul"):
+            self._fq(
+                present_k,
+                self.obs_present_key,
+                context={"attention_matmul": AttentionKeyContext(q_rot, self.kv_rep)},
+            )
+
         if self.kv_rep != 1:
             present_k_for_attn = present_k.repeat_interleave(self.kv_rep, dim=1)
             present_v_for_attn = present_v.repeat_interleave(self.kv_rep, dim=1)
@@ -874,6 +941,17 @@ class QuantQwen3VLTextAttention(QuantModuleBase):
         )
         attn_weights = self._fq(attn_weights, self.obs_softmax)
         attn_weights = self._fq(attn_weights, self.obs_attn_weights)
+
+        if self._requires_observation_context(
+            self.obs_present_value, "attention_matmul"
+        ):
+            self._fq(
+                present_v,
+                self.obs_present_value,
+                context={
+                    "attention_matmul": AttentionValueContext(attn_weights, self.kv_rep)
+                },
+            )
 
         attn_out_h = self._fq(
             attn_weights @ present_v_for_attn,
@@ -1005,8 +1083,24 @@ class QuantQwen3VLTextAttention(QuantModuleBase):
         return outputs
 
     def observation_sources(self):
-        """Declare local observations delivered by this wrapper during forward."""
-        return self._runtime_observation_sources()
+        """Declare local observations delivered by this wrapper during forward.
+
+        The attention compute operands additionally supply the `attention_matmul`
+        counterpart required by matmul-aware activation observers.
+        """
+        compute_operands = {self.obs_present_key, self.obs_present_value}
+        return tuple(
+            RuntimeObservationSource(
+                name,
+                observer,
+                (
+                    frozenset({"attention_matmul"})
+                    if observer in compute_operands
+                    else frozenset()
+                ),
+            )
+            for name, observer in self.named_observers(recurse=False)
+        )
 
     def _all_observers(self) -> Iterable:
         yield from (

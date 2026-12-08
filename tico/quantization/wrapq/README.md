@@ -498,8 +498,8 @@ They support per-tensor symmetric/asymmetric activation grids. `num_grid` and
 | Wrapper site | Selector | Borrowed counterpart | Reconstruction loss |
 |---|---|---|---|
 | `QuantLinear.act_in` | `mse_matmul` | Current `module.weight[O,K]` | `sum((E @ W.T)**2)` for `X[...,K]` |
-| Llama `present_key` | `mse_batched_matmul` | Corresponding post-RoPE query | Sum of `Q @ E_K.T` SSE over batches, KV heads and their query heads |
-| Llama `present_value` | `mse_batched_matmul` | Corresponding attention probabilities | Sum of `P @ E_V` SSE over batches, KV heads and their query heads |
+| Attention `present_key` | `mse_batched_matmul` | Corresponding post-RoPE query | Sum of `Q @ E_K.T` SSE over batches, KV heads and their query heads |
+| Attention `present_value` | `mse_batched_matmul` | Corresponding attention probabilities | Sum of `P @ E_V` SSE over batches, KV heads and their query heads |
 
 Here `E = X - Q_candidate(X)` uses the actual affine fake-quantization kernel,
 including rounding, clamp, zero point and output dtype. The direct matmuls keep
@@ -521,7 +521,8 @@ contraction extents, devices and non-finite operands raise diagnostics. Sources
 advertise only the context kinds actually supplied; unsupported sites fail
 preflight before reset or replay.
 
-Both Llama layouts support prefill and connected decode. The unrolled layout
+Llama, Gemma4 text and Qwen-VL text attention supply these payloads for both of
+their layouts and support prefill and connected decode. The unrolled layout
 collects one canonical `[B,1,Tkv,D]` operand per KV head, pairing all of its query
 heads at once. K collection uses post-RoPE Q. V collection waits until the actual
 P is available with every past-plus-current `Tkv` column. Only an active
@@ -529,7 +530,8 @@ context-requiring calibration step changes collection timing. Ordinary observers
 keep their collection multiplicity and quantized execution keeps its existing
 quantization locations. `new_k/new_v` retain their separate storage grids.
 Linear output/weight, storage K/V, RoPE and masks are unsupported matmul sites.
-Gemma and Qwen attention context producers are outside this feature's scope.
+Gemma4 vision attention declares no matmul-aware site because it keeps no
+persistent KV operand.
 
 Reconstruction arithmetic and accumulated SSE use FP64. Scoring multiplies
 matrix tiles containing multiple activation and counterpart rows. When the
