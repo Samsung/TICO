@@ -401,13 +401,17 @@ class TestCallerSideChunking(unittest.TestCase):
         # correction matmuls: a kernel re-splitting its input internally
         # (e.g. an old default of 64) would silently cap the batch and make
         # chunk_size > 64 a no-op for speed while keeping the memory cost.
-        rows, cols, grid, maxshrink = 4, 8, 20, 0.8
-        n_grid = int(maxshrink * grid)  # 16
+        rows, cols, grid, maxshrink = 4, 8, 100, 0.8
+        n_grid = int(maxshrink * grid)  # 80: the production default grid
         num_of_iters = 15  # fixed inside _optimize_gptq_adjusted
         # (chunk_size, expected per-call matmul batch sizes: each grid chunk
-        # drives one call of exactly `num_of_iters` same-size matmuls)
+        # drives one call of exactly `num_of_iters` same-size matmuls).
+        # chunk_size=64/70 make a re-introduced internal batch cap of 64
+        # observable: a capped kernel would split the 70/80-size batches.
         cases = (
-            (7, [[7] * num_of_iters, [7] * num_of_iters, [2] * num_of_iters]),
+            (7, [[7] * num_of_iters] * 11 + [[3] * num_of_iters]),
+            (64, [[64] * num_of_iters, [16] * num_of_iters]),
+            (70, [[70] * num_of_iters, [10] * num_of_iters]),
             (n_grid, [[n_grid] * num_of_iters]),
             (128, [[n_grid] * num_of_iters]),
         )
