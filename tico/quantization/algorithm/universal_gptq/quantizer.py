@@ -1015,15 +1015,19 @@ def get_quantizer_configure_kwargs(
     """
     Build the keyword arguments for a GPTQ quantizer's ``configure()`` call.
 
-    ``chunk_size`` is forwarded when the quantizer's ``configure()`` accepts
-    it: the shared core :class:`Quantizer` does (``None``, the default, runs
-    the original sequential grid search; a positive integer bounds the batched
+    ``chunk_size`` is forwarded only when the user set it to a non-default
+    value AND the quantizer's ``configure()`` accepts it: the shared core
+    :class:`Quantizer` does (a positive integer bounds the batched
     GPTQ-adjusted grid search used for ``mse="mse_for_gptq"``/
-    ``"smse_for_gptq"``). When the quantizer does not accept ``chunk_size``
-    (quantizers created by custom ``gptq_factory`` implementations may not),
-    the default value is omitted so the quantizer keeps its own default
-    instead of raising ``TypeError``, while a non-default value raises
-    ``ValueError`` rather than being silently ignored. This mirrors the
+    ``"smse_for_gptq"``). When ``chunk_size`` is left at its default
+    (``None``), the argument is omitted entirely so every quantizer —
+    including quantizers created by custom ``gptq_factory`` implementations,
+    whether or not their ``configure()`` accepts ``chunk_size`` — keeps its
+    own default behavior exactly as before this knob existed; explicitly
+    forwarding ``None`` would override a custom quantizer's own non-``None``
+    ``chunk_size`` default. When the quantizer does not accept
+    ``chunk_size`` and the configured value is non-default, ``ValueError``
+    is raised rather than silently ignoring it. This mirrors the
     signature-based kwarg forwarding of
     ``GPTQConfig._create_factory_from_class_path`` and the
     ``GPTQConfig._reject_unsupported_knobs`` policy.
@@ -1048,9 +1052,13 @@ def get_quantizer_configure_kwargs(
         "mse": gptq_config.mse,
         "sensitivity": sensitivity,
     }
-    if "chunk_size" in inspect.signature(quantizer.configure).parameters:
-        kwargs["chunk_size"] = gptq_config.chunk_size
-    elif gptq_config.chunk_size is not None:
+    if gptq_config.chunk_size is None:
+        # Default: omit the argument entirely so custom-factory quantizers
+        # keep their own chunk_size default (the shared core Quantizer's
+        # default is None as well). Also avoids the signature inspection.
+        return kwargs
+
+    if "chunk_size" not in inspect.signature(quantizer.configure).parameters:
         raise ValueError(
             f"chunk_size={gptq_config.chunk_size} is not supported by the "
             f"resolved quantizer {type(quantizer).__name__}: its configure() "
@@ -1058,6 +1066,7 @@ def get_quantizer_configure_kwargs(
             f"ignored. Use chunk_size=None (the default sequential grid "
             f"search) or a quantizer that supports the batched grid search."
         )
+    kwargs["chunk_size"] = gptq_config.chunk_size
     return kwargs
 
 

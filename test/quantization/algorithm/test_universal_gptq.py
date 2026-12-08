@@ -2217,6 +2217,47 @@ class TestQuantizerConfigureKwargs(unittest.TestCase):
         self.assertIn("chunk_size", str(cm.exception))
         self.assertIn("LegacyQuantizer", str(cm.exception))
 
+    def test_custom_quantizer_with_own_chunk_size_default_keeps_it(self):
+        class CustomDefaultQuantizer:
+            """Quantizer accepting chunk_size with its own non-None default."""
+
+            def __init__(self):
+                self.bits = None
+                self.chunk_size = 16
+
+            def configure(
+                self,
+                bits,
+                perchannel=False,
+                sym=True,
+                mse=None,
+                sensitivity=None,
+                chunk_size=16,
+            ):
+                self.bits = bits
+                self.chunk_size = chunk_size
+
+        quantizer = CustomDefaultQuantizer()
+        # Default config: the argument must be omitted ENTIRELY, so the
+        # quantizer's own default (16) survives. Explicitly forwarding None
+        # here would have silently overridden the quantizer's own default.
+        default_config = UniversalGPTQConfig()
+        kwargs = get_quantizer_configure_kwargs(
+            default_config, "model.fc", None, quantizer
+        )
+        self.assertNotIn("chunk_size", kwargs)
+        quantizer.configure(**kwargs)
+        self.assertEqual(quantizer.chunk_size, 16)
+        self.assertEqual(quantizer.bits, default_config.weight_bits)
+
+        # A non-default config value is still forwarded on top of it.
+        kwargs = get_quantizer_configure_kwargs(
+            UniversalGPTQConfig(chunk_size=8), "model.fc", None, quantizer
+        )
+        self.assertEqual(kwargs["chunk_size"], 8)
+        quantizer.configure(**kwargs)
+        self.assertEqual(quantizer.chunk_size, 8)
+
     @torch.inference_mode()
     def test_finish_collection_forwards_chunk_size_end_to_end(self):
         # End-to-end: quantize a small model through the Universal path with
