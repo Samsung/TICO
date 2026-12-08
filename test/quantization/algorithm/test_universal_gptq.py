@@ -2157,8 +2157,10 @@ class TestQuantizerConfigureKwargs(unittest.TestCase):
     default GPTQ and GPTQv2 factories), whose batched GPTQ-adjusted grid
     search reads the `chunk_size` knob. The knob must reach
     `quantizer.configure()` for quantizers that accept it, while custom
-    `gptq_factory` quantizers that do not accept it must keep their own
-    default (no ``TypeError``).
+    `gptq_factory` quantizers that do not accept it keep their own default
+    when the knob is left at its default (no ``TypeError``) and raise
+    ``ValueError`` when it is set to a non-default value (reject, don't
+    silently ignore).
     """
 
     def test_shared_quantizer_receives_chunk_size(self):
@@ -2174,7 +2176,7 @@ class TestQuantizerConfigureKwargs(unittest.TestCase):
         quantizer.configure(**kwargs)
         self.assertEqual(quantizer.chunk_size, 8)
 
-    def test_custom_quantizer_without_chunk_size_is_untouched(self):
+    def test_custom_quantizer_default_chunk_size_is_omitted(self):
         class LegacyQuantizer:
             """Quantizer whose configure() predates the chunk_size knob."""
 
@@ -2186,13 +2188,34 @@ class TestQuantizerConfigureKwargs(unittest.TestCase):
             ):
                 self.bits = bits
 
-        config = UniversalGPTQConfig(chunk_size=8)
+        # Default chunk_size (None): omit the argument so the legacy
+        # quantizer keeps its own default instead of raising TypeError.
+        config = UniversalGPTQConfig()
         quantizer = LegacyQuantizer()
         kwargs = get_quantizer_configure_kwargs(config, "model.fc", None, quantizer)
         self.assertNotIn("chunk_size", kwargs)
         # Must be callable without a TypeError from an unknown kwarg.
         quantizer.configure(**kwargs)
         self.assertEqual(quantizer.bits, config.weight_bits)
+
+    def test_custom_quantizer_non_default_chunk_size_raises(self):
+        class LegacyQuantizer:
+            """Quantizer whose configure() predates the chunk_size knob."""
+
+            def configure(
+                self, bits, perchannel=False, sym=True, mse=None, sensitivity=None
+            ):
+                self.bits = bits
+
+        # Non-default chunk_size on a quantizer that does not accept it:
+        # fail loudly instead of silently ignoring (the user may have set
+        # the knob precisely to bound peak memory consumption).
+        config = UniversalGPTQConfig(chunk_size=8)
+        quantizer = LegacyQuantizer()
+        with self.assertRaises(ValueError) as cm:
+            get_quantizer_configure_kwargs(config, "model.fc", None, quantizer)
+        self.assertIn("chunk_size", str(cm.exception))
+        self.assertIn("LegacyQuantizer", str(cm.exception))
 
     @torch.inference_mode()
     def test_finish_collection_forwards_chunk_size_end_to_end(self):

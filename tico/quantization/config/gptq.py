@@ -310,10 +310,13 @@ class UniversalGPTQConfig(GPTQConfig):
         # the default factory instantiates the classic GPTQ class that does
         # support them. Reject instead of silently ignoring; remove this
         # guard once GPTQProtocol carries the parameters through.
-        # chunk_size is NOT rejected: finish_collection() forwards it to
-        # quantizer.configure() whenever the resolved quantizer accepts it
-        # (custom-factory quantizers that do not accept it keep their own
-        # default).
+        # chunk_size is NOT rejected at config-validation time: whether the
+        # knob is supported depends on the per-module quantizer resolved from
+        # the (possibly custom) gptq_factory, which is unknown here.
+        # finish_collection() forwards it to quantizer.configure() whenever
+        # the resolved quantizer accepts it; if it does not, the default
+        # keeps the quantizer's own behavior and a non-default value raises
+        # ValueError from get_quantizer_configure_kwargs().
         self._reject_unsupported_knobs(
             "universal GPTQ",
             "Use GPTQConfig for the classic quantizer.",
