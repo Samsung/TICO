@@ -362,9 +362,12 @@ This protection covers calibration statistics only. Installed grids are
 separate registered buffers: `_cached_scale` and
 `_frozen_minimum`/`_frozen_maximum` follow the module dtype, while `_cached_zp`
 keeps its integer dtype. A dtype move after freezing therefore re-rounds eager
-fake quantization to the new dtype and does not request recalibration. Measured
-grid selection is unchanged for MinMax, MSE and Dataset MSE, so this limits the
-precision of the frozen representation rather than the chosen grid.
+fake quantization to the new dtype and does not request recalibration for a
+per-tensor grid. Measured grid selection is unchanged for MinMax, MSE and
+Dataset MSE, so this limits the precision of the frozen representation rather
+than the chosen grid. A per-channel grid instead rejects the lowered scale dtype
+on the next `fake_quant()` or `compute_qparams()` call and tells you to reset
+and recalibrate; see [Freezing and checkpoints](#freezing-and-checkpoints).
 
 Use the shared runner so runtime activations receive the two replay passes:
 
@@ -565,9 +568,13 @@ For attention Key, use the head dimension. For Value, use the full present KV
 sequence length (past and current tokens). Smaller budgets still use bounded
 scoring. Each observer emits a `UserWarning` on the first over-budget contraction
 during scoring in a calibration cycle, and `reset()` clears that warning state.
-The warning names the observer's site-qualified label: the fully qualified
-module path when the model was wrapped by `prepare()` or `PTQWrapHelper`, and
-the local role name otherwise.
+The warning names the observer's site-qualified label: the path of the
+observer's owner module combined with the observer's local role name. That path
+is the full module path when the model was wrapped by `prepare()` or
+`PTQWrapHelper`, and is relative to the scope of a wrapper you build by hand;
+either way it matches a `PTQConfig.overrides` key. The label identifies the
+owner module, not one specific delivery site, because one observer can feed
+several sites of its owner module.
 
 `search_chunk_size` limits the element count of each newly allocated scoring
 work tensor. Borrowed inputs and existing candidate/statistic buffers are
@@ -659,8 +666,11 @@ execution needs no reservoir, but mid-calibration reservoir resumption is not
 promised.
 
 Installed grids are observer buffers, so a module dtype move after freezing
-re-rounds eager fake quantization to the new dtype without requesting
-recalibration; see [Dataset MSE calibration](#dataset-mse-calibration).
+re-rounds eager fake quantization to the new dtype. For a per-tensor grid this
+does not request recalibration; see
+[Dataset MSE calibration](#dataset-mse-calibration). A per-channel grid instead
+rejects the lowered scale dtype when frozen execution or `compute_qparams()`
+runs, with a message telling you to reset and recalibrate.
 
 New wrappers implement `_all_observers`/`local_observer_groups`, optional subtree
 capabilities, `_prepare_calibration` for local parameters, and pure

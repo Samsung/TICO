@@ -24,6 +24,7 @@ import torch.nn as nn
 from torch import Tensor
 
 from tico.quantization.config.ptq import PTQConfig
+from tico.quantization.wrapq.utils.utils import join_name
 from tico.quantization.wrapq.wrappers.fairseq.quant_mha import (
     QuantFairseqMultiheadAttention,
 )
@@ -73,10 +74,14 @@ class QuantFairseqEncoderLayer(QuantModuleBase):
         assert hasattr(fp_layer, "fc2") and isinstance(fp_layer.fc2, nn.Module)
 
         self.self_attn = QuantFairseqMultiheadAttention(
-            fp_layer.self_attn, qcfg=attn_cfg, fp_name=f"{fp_name}.self_attn"
+            fp_layer.self_attn, qcfg=attn_cfg, fp_name=join_name(fp_name, "self_attn")
         )
-        self.fc1 = PTQWrapper(fp_layer.fc1, qcfg=fc1_cfg, fp_name=f"{fp_name}.fc1")
-        self.fc2 = PTQWrapper(fp_layer.fc2, qcfg=fc2_cfg, fp_name=f"{fp_name}.fc2")
+        self.fc1 = PTQWrapper(
+            fp_layer.fc1, qcfg=fc1_cfg, fp_name=join_name(fp_name, "fc1")
+        )
+        self.fc2 = PTQWrapper(
+            fp_layer.fc2, qcfg=fc2_cfg, fp_name=join_name(fp_name, "fc2")
+        )
 
         # LayerNorms
         assert hasattr(fp_layer, "self_attn_layer_norm") and isinstance(
@@ -88,12 +93,12 @@ class QuantFairseqEncoderLayer(QuantModuleBase):
         self.self_attn_layer_norm = PTQWrapper(
             fp_layer.self_attn_layer_norm,
             qcfg=attn_ln_cfg,
-            fp_name=f"{fp_name}.self_attn_layer_norm",
+            fp_name=join_name(fp_name, "self_attn_layer_norm"),
         )
         self.final_layer_norm = PTQWrapper(
             fp_layer.final_layer_norm,
             qcfg=final_ln_cfg,
-            fp_name=f"{fp_name}.final_layer_norm",
+            fp_name=join_name(fp_name, "final_layer_norm"),
         )
 
         # Activation function

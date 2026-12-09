@@ -138,7 +138,11 @@ class ObserverBase(nn.Module, ABC):
     @property
     def diagnostic_name(self) -> str:
         """Site-qualified observer label when known, else the local role name."""
-        return self.site_label or self.name
+        # ``site_label`` is assigned after construction rather than derived in
+        # ``__init__``, so an observer pickled before the label existed restores
+        # without the attribute. Read it defensively to keep diagnostics working
+        # for such checkpoints.
+        return getattr(self, "site_label", None) or self.name
 
     def collection_steps(self) -> tuple[CollectionStep, ...]:
         """Declare stable, ordered steps. Override to opt into explicit collection.

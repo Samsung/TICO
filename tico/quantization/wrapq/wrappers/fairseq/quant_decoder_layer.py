@@ -24,6 +24,7 @@ import torch
 from torch import nn, Tensor
 
 from tico.quantization.config.ptq import PTQConfig
+from tico.quantization.wrapq.utils.utils import join_name
 from tico.quantization.wrapq.wrappers.fairseq.quant_mha import (
     QuantFairseqMultiheadAttention,
 )
@@ -69,16 +70,9 @@ class QuantFairseqDecoderLayer(QuantModuleBase):
             getattr(fp_layer, "cross_self_attention", False)
         )
 
-        # Generate prefix
-        def _safe_prefix(name: Optional[str]) -> str:
-            # Avoid "None.*" strings causing collisions
-            return (
-                name
-                if (name is not None and name != "None" and name != "")
-                else f"{self.__class__.__name__}_{id(self)}"
-            )
-
-        prefix = _safe_prefix(fp_name)
+        # Child names are relative when this layer was built without a qualified
+        # ``fp_name``; ``join_name`` never fabricates a "None." prefix, so the
+        # resulting observer labels stay pasteable into ``PTQConfig.overrides``.
         # Self-attn (PTQ) ---------------------------------------------------
         # Use our MHA wrapper with identical API to the FP module.
         attn_cfg = qcfg.child("self_attn") if qcfg else None
@@ -86,7 +80,7 @@ class QuantFairseqDecoderLayer(QuantModuleBase):
             fp_layer.self_attn, nn.Module
         )
         self.self_attn = QuantFairseqMultiheadAttention(
-            fp_layer.self_attn, qcfg=attn_cfg, fp_name=f"{prefix}.self_attn"
+            fp_layer.self_attn, qcfg=attn_cfg, fp_name=join_name(fp_name, "self_attn")
         )
 
         # Optional attention LayerNorm applied to self-attn output (scale_attn)
@@ -107,7 +101,7 @@ class QuantFairseqDecoderLayer(QuantModuleBase):
         assert enc_attn_mod is not None
         enc_cfg = qcfg.child("encoder_attn") if qcfg else None
         self.encoder_attn = QuantFairseqMultiheadAttention(
-            enc_attn_mod, qcfg=enc_cfg, fp_name=f"{prefix}.encoder_attn"
+            enc_attn_mod, qcfg=enc_cfg, fp_name=join_name(fp_name, "encoder_attn")
         )
 
         # Feed-forward (PTQ) ------------------------------------------------
@@ -115,8 +109,12 @@ class QuantFairseqDecoderLayer(QuantModuleBase):
         fc2_cfg = qcfg.child("fc2") if qcfg else None
         assert hasattr(fp_layer, "fc1") and isinstance(fp_layer.fc1, nn.Module)
         assert hasattr(fp_layer, "fc2") and isinstance(fp_layer.fc2, nn.Module)
-        self.fc1 = PTQWrapper(fp_layer.fc1, qcfg=fc1_cfg, fp_name=f"{fp_name}.fc1")
-        self.fc2 = PTQWrapper(fp_layer.fc2, qcfg=fc2_cfg, fp_name=f"{fp_name}.fc2")
+        self.fc1 = PTQWrapper(
+            fp_layer.fc1, qcfg=fc1_cfg, fp_name=join_name(fp_name, "fc1")
+        )
+        self.fc2 = PTQWrapper(
+            fp_layer.fc2, qcfg=fc2_cfg, fp_name=join_name(fp_name, "fc2")
+        )
 
         # LayerNorms
         enc_attn_ln_cfg = qcfg.child("encoder_attn_layer_norm") if qcfg else None
@@ -134,17 +132,17 @@ class QuantFairseqDecoderLayer(QuantModuleBase):
         self.encoder_attn_layer_norm = PTQWrapper(
             fp_layer.encoder_attn_layer_norm,
             qcfg=enc_attn_ln_cfg,
-            fp_name=f"{fp_name}.encoder_attn_layer_norm",
+            fp_name=join_name(fp_name, "encoder_attn_layer_norm"),
         )
         self.self_attn_layer_norm = PTQWrapper(
             fp_layer.self_attn_layer_norm,
             qcfg=attn_ln_cfg,
-            fp_name=f"{fp_name}.self_attn_layer_norm",
+            fp_name=join_name(fp_name, "self_attn_layer_norm"),
         )
         self.final_layer_norm = PTQWrapper(
             fp_layer.final_layer_norm,
             qcfg=final_ln_cfg,
-            fp_name=f"{fp_name}.final_layer_norm",
+            fp_name=join_name(fp_name, "final_layer_norm"),
         )
 
         # Optional FFN intermediate LayerNorm (scale_fc), FP

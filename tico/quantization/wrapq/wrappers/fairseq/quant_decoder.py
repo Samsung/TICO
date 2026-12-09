@@ -26,6 +26,7 @@ import torch.nn.functional as F
 from torch import nn, Tensor
 
 from tico.quantization.config.ptq import PTQConfig
+from tico.quantization.wrapq.utils.utils import join_name
 from tico.quantization.wrapq.wrappers.ptq_wrapper import PTQWrapper
 from tico.quantization.wrapq.wrappers.quant_module_base import QuantModuleBase
 from tico.quantization.wrapq.wrappers.registry import try_register
@@ -104,16 +105,9 @@ class QuantFairseqDecoder(QuantModuleBase):
         fp_layers = list(fp_decoder.layers)  # type: ignore[arg-type]
         self.layers = nn.ModuleList()
 
-        # Safe prefix to avoid None-based name collisions in KV cache keys
-        def _safe_prefix(name: Optional[str]) -> str:
-            return (
-                name
-                if (name is not None and name != "" and name != "None")
-                else f"{self.__class__.__name__}_{id(self)}"
-            )
-
-        prefix = _safe_prefix(fp_name)
-
+        # Child layer names stay relative when this decoder was built without a
+        # qualified ``fp_name`` so that published observer labels remain valid
+        # ``PTQConfig.overrides`` keys instead of embedding a memory address.
         # Prepare child PTQConfig namespaces: layers/<idx>
         layers_qcfg = qcfg.child("layers") if qcfg else None
         for i, layer in enumerate(fp_layers):
@@ -122,7 +116,7 @@ class QuantFairseqDecoder(QuantModuleBase):
             # If there's no registered wrapper for a layer type, keep it FP.
             try:
                 wrapped = PTQWrapper(
-                    layer, qcfg=child_cfg, fp_name=f"{prefix}.layers.{i}"
+                    layer, qcfg=child_cfg, fp_name=join_name(fp_name, f"layers.{i}")
                 )
             except NotImplementedError:
                 wrapped = layer  # keep as-is (FP)

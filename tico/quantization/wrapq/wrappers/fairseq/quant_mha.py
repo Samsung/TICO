@@ -25,6 +25,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from tico.quantization.config.ptq import PTQConfig
+from tico.quantization.wrapq.utils.utils import join_name
 from tico.quantization.wrapq.wrappers.ptq_wrapper import PTQWrapper
 from tico.quantization.wrapq.wrappers.quant_module_base import QuantModuleBase
 from tico.quantization.wrapq.wrappers.registry import try_register
@@ -100,11 +101,17 @@ class QuantFairseqMultiheadAttention(QuantModuleBase):
         assert isinstance(fp_attn.v_proj, nn.Module) and isinstance(
             fp_attn.out_proj, nn.Module
         )
-        self.q_proj = PTQWrapper(fp_attn.q_proj, qcfg=qc, fp_name=f"{fp_name}.q_proj")
-        self.k_proj = PTQWrapper(fp_attn.k_proj, qcfg=kc, fp_name=f"{fp_name}.k_proj")
-        self.v_proj = PTQWrapper(fp_attn.v_proj, qcfg=vc, fp_name=f"{fp_name}.v_proj")
+        self.q_proj = PTQWrapper(
+            fp_attn.q_proj, qcfg=qc, fp_name=join_name(fp_name, "q_proj")
+        )
+        self.k_proj = PTQWrapper(
+            fp_attn.k_proj, qcfg=kc, fp_name=join_name(fp_name, "k_proj")
+        )
+        self.v_proj = PTQWrapper(
+            fp_attn.v_proj, qcfg=vc, fp_name=join_name(fp_name, "v_proj")
+        )
         self.out_proj = PTQWrapper(
-            fp_attn.out_proj, qcfg=oc, fp_name=f"{fp_name}.out_proj"
+            fp_attn.out_proj, qcfg=oc, fp_name=join_name(fp_name, "out_proj")
         )
 
         # scale & static causal mask
@@ -133,6 +140,14 @@ class QuantFairseqMultiheadAttention(QuantModuleBase):
         self.obs_softmax = mk("softmax")
         self.obs_attn_out = mk("attn_out")
 
+        # KV slot namespace inside the model-wide shared ``incremental_state`` dict.
+        # This is a runtime cache key, not a diagnostic or configuration path: it
+        # must stay unique per module instance, so a wrapper built without
+        # ``fp_name`` falls back to an instance-scoped name. Two wrapper trees that
+        # both lack ``fp_name`` therefore must not share one ``incremental_state``
+        # dict; layers inside a single decoder stay distinct through their
+        # ``layers.<i>`` ancestry, which keeps the fallback out of any qualified
+        # wrapper and out of exported artifacts.
         safe_name = (
             fp_name if (fp_name not in (None, "", "None")) else f"QuantFsMHA_{id(self)}"
         )

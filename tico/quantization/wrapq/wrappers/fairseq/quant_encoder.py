@@ -26,6 +26,7 @@ import torch.nn as nn
 from torch import Tensor
 
 from tico.quantization.config.ptq import PTQConfig
+from tico.quantization.wrapq.utils.utils import join_name
 from tico.quantization.wrapq.wrappers.ptq_wrapper import PTQWrapper
 from tico.quantization.wrapq.wrappers.quant_module_base import QuantModuleBase
 from tico.quantization.wrapq.wrappers.registry import try_register
@@ -103,7 +104,9 @@ class QuantFairseqEncoder(QuantModuleBase):
         for i, layer in enumerate(fp_layers):
             child_cfg = layers_qcfg.child(str(i)) if layers_qcfg else None
             self.layers.append(
-                PTQWrapper(layer, qcfg=child_cfg, fp_name=f"{fp_name}.layers.{i}")
+                PTQWrapper(
+                    layer, qcfg=child_cfg, fp_name=join_name(fp_name, f"layers.{i}")
+                )
             )
 
         # Version buffer (keep for state_dict parity)

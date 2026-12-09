@@ -452,8 +452,11 @@ class QuantModuleBase(nn.Module, ABC):
         Instantiate an observer named `name`.
 
         The observer keeps the local role name for configuration resolution and
-        checkpoint policies. When this wrapper knows its `fp_name`, the qualified
-        site path is attached to the display-only `site_label` for diagnostics.
+        checkpoint policies. When this wrapper knows its `fp_name`, the owner
+        module's path combined with the role name is attached to the display-only
+        `site_label`, and the configuration errors raised here report the same
+        path. That path names the observer's owner module, not a particular
+        delivery site: one observer can feed several sites of its owner.
 
         Precedence for observer, dtype, qscheme, and other kwargs is:
             1. explicit observer override in PTQConfig.overrides
@@ -481,6 +484,13 @@ class QuantModuleBase(nn.Module, ABC):
         if replace_role:
             role_cfg = {}
 
+        # Path used in diagnostics and published as the observer's ``site_label``.
+        # It is the owner module's path plus the local role name, i.e. exactly the
+        # key a user edits in ``PTQConfig.overrides``. Observers created without a
+        # wrapped owner keep the bare role name so the message stays pasteable into
+        # the config of the wrapper they belong to.
+        site = name if self.fp_name is None else join_name(self.fp_name, name)
+
         def pick3(user_val: Any, wrap_val: Any, role_val: Any) -> Any:
             return (
                 user_val
@@ -494,7 +504,7 @@ class QuantModuleBase(nn.Module, ABC):
         obs_cls = pick3(user_observer, wrapper_observer, role_observer)
 
         if obs_cls is _UNSPEC:
-            raise ValueError(f"No observer class configured for observer {name!r}.")
+            raise ValueError(f"No observer class configured for observer {site!r}.")
 
         obs_type = cast(type[ObserverBase], obs_cls)
 
@@ -520,7 +530,7 @@ class QuantModuleBase(nn.Module, ABC):
 
             if dtype_is_unsigned(final_dtype) and final_qscheme.is_symmetric():
                 raise ValueError(
-                    f"Invalid quantization config for observer {name!r}: unsigned "
+                    f"Invalid quantization config for observer {site!r}: unsigned "
                     f"dtype {final_dtype!r} cannot be paired with symmetric "
                     f"qscheme {final_qscheme!r}."
                 )
@@ -554,7 +564,8 @@ class QuantModuleBase(nn.Module, ABC):
         } and not getattr(obs_type, "supports_attention_mask", True):
             if user_observer is not _UNSPEC:
                 raise ValueError(
-                    f"Observer {obs_type.__name__} does not support attention mask site {name!r}."
+                    f"Observer {obs_type.__name__} does not support attention mask "
+                    f"site {site!r}."
                 )
             obs_type = MinMaxObserver
             final_kw = {
@@ -565,7 +576,7 @@ class QuantModuleBase(nn.Module, ABC):
 
         observer = obs_type(**final_kw, name=name)
         if self.fp_name is not None:
-            observer.site_label = join_name(self.fp_name, name)
+            observer.site_label = site
         return observer
 
     def extra_repr(self) -> str:

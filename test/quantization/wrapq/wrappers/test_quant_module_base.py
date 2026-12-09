@@ -36,10 +36,12 @@ from typing import Dict
 
 import torch.nn as nn
 from tico.quantization.config.ptq import PTQConfig
+from tico.quantization.config.specs import affine
 from tico.quantization.wrapq.dtypes import DType
 from tico.quantization.wrapq.mode import Mode
 from tico.quantization.wrapq.observers.affine_base import AffineObserverBase
 from tico.quantization.wrapq.observers.base import ObserverBase
+from tico.quantization.wrapq.observers.dataset_mse import DatasetMSEObserver
 from tico.quantization.wrapq.observers.ema import EMAObserver
 from tico.quantization.wrapq.observers.minmax import MinMaxObserver
 from tico.quantization.wrapq.qscheme import QScheme
@@ -231,6 +233,36 @@ class LabeledQM(QuantModuleBase):
         return (self.obs,)
 
 
+class ConflictQM(QuantModuleBase):
+    """Toy wrapper whose wrapper defaults pair an unsigned dtype with symmetry."""
+
+    def __init__(self, qcfg: PTQConfig | None = None, *, fp_name: str | None = None):
+        super().__init__(qcfg, fp_name=fp_name)
+        self.obs = self._make_obs(
+            "act_in", dtype=DType.uint(8), qscheme=QScheme.PER_TENSOR_SYMM
+        )
+
+    def forward(self, x):
+        return self._fq(x * 2.0, self.obs)
+
+    def _all_observers(self):
+        return (self.obs,)
+
+
+class MaskQM(QuantModuleBase):
+    """Toy wrapper exposing an attention-mask site to `_make_obs`."""
+
+    def __init__(self, qcfg: PTQConfig | None = None, *, fp_name: str | None = None):
+        super().__init__(qcfg, fp_name=fp_name)
+        self.obs = self._make_obs("attn_mask")
+
+    def forward(self, x):
+        return self._fq(x * 2.0, self.obs)
+
+    def _all_observers(self):
+        return (self.obs,)
+
+
 class TestObserverSiteLabel(unittest.TestCase):
     """Diagnostics-only site label attached by `_make_obs`."""
 
@@ -265,6 +297,40 @@ class TestObserverSiteLabel(unittest.TestCase):
         self.assertEqual(fingerprint(), before)
         self.assertNotIn("site_label", before[0])
         self.assertNotIn("site_label", before[1])
+
+    def test_observer_without_site_label_attribute_still_diagnoses(self):
+        # Recipes export whole-module checkpoints, so an object pickled before
+        # site labels existed is restored without running the label assignment.
+        observer = LabeledQM(fp_name="a.b").obs
+        del observer.__dict__["site_label"]
+
+        self.assertEqual(observer.diagnostic_name, "act_in")
+
+    def test_dtype_conflict_error_names_the_editable_site(self):
+        with self.assertRaises(ValueError) as ctx:
+            ConflictQM(fp_name="a.b")
+        self.assertIn("'a.b.act_in'", str(ctx.exception))
+
+        with self.assertRaises(ValueError) as ctx:
+            ConflictQM()
+        message = str(ctx.exception)
+        self.assertIn("'act_in'", message)
+        self.assertNotIn("None.", message)
+
+    def test_mask_site_rejection_error_names_the_editable_site(self):
+        qcfg = make_affine_ptq_config(
+            overrides={"attn_mask": affine(DType.uint(8), observer=DatasetMSEObserver)}
+        )
+
+        with self.assertRaises(ValueError) as ctx:
+            MaskQM(qcfg, fp_name="a.b")
+        self.assertIn("'a.b.attn_mask'", str(ctx.exception))
+
+        with self.assertRaises(ValueError) as ctx:
+            MaskQM(qcfg)
+        message = str(ctx.exception)
+        self.assertIn("'attn_mask'", message)
+        self.assertNotIn("None.", message)
 
 
 class ChildQM(QuantModuleBase):
