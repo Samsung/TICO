@@ -98,6 +98,65 @@ class ChannelWrapper(QuantModuleBase):
         return self._fq(x, self.obs_act, context=context)
 
 
+class ContextGateWrapper(QuantModuleBase):
+    """Two local sites: one context-requiring observer and one plain observer."""
+
+    def __init__(self):
+        super().__init__()
+        self.obs_ctx = ContextObserver(name="ctx")
+        self.obs_plain = CountingObserver(name="plain")
+
+    def _all_observers(self):
+        return (self.obs_ctx, self.obs_plain)
+
+    def observation_sources(self):
+        return self._runtime_observation_sources(
+            contexts={self.obs_ctx: frozenset({"gain"})}
+        )
+
+
+class TestContextSourceDeclaration(unittest.TestCase):
+    def test_contexts_are_advertised_only_for_the_declared_observer(self):
+        wrapper = ContextGateWrapper()
+
+        sources = {source.site: source for source in wrapper.observation_sources()}
+
+        self.assertEqual(sources["ctx"].available_context, frozenset({"gain"}))
+        self.assertEqual(sources["plain"].available_context, frozenset())
+
+    def test_declaration_without_contexts_keeps_the_empty_default(self):
+        wrapper = ContextGateWrapper()
+
+        sources = wrapper._runtime_observation_sources()
+
+        self.assertEqual([source.site for source in sources], ["ctx", "plain"])
+        self.assertTrue(
+            all(source.available_context == frozenset() for source in sources)
+        )
+
+    def test_context_gate_defers_only_the_context_requiring_observer(self):
+        wrapper = ContextGateWrapper()
+        wrapper.enable_calibration()
+        wrapper.obs_ctx.begin_step("weighted_range")
+        values = torch.tensor([-2.0, 3.0], requires_grad=True)
+
+        self.assertIs(
+            wrapper._fq_context_gated(values, wrapper.obs_ctx, "gain"), values
+        )
+        self.assertFalse(hasattr(wrapper.obs_ctx, "seen_context"))
+
+        self.assertIs(
+            wrapper._fq_context_gated(values, wrapper.obs_plain, "gain"), values
+        )
+        self.assertEqual(wrapper.obs_plain.update_count, 1)
+
+        context = {"gain": torch.tensor(2.0)}
+        self.assertIs(wrapper._fq(values, wrapper.obs_ctx, context=context), values)
+
+        self.assertIs(wrapper.obs_ctx.seen_context, context)
+        self.assertEqual(wrapper.obs_plain.update_count, 1)
+
+
 class TestObservationSources(unittest.TestCase):
     def _completed_channel_wrapper(self):
         wrapper = ChannelWrapper()

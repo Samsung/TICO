@@ -506,7 +506,7 @@ Supported observer names (case-insensitive):
 | `ema` | `EMAObserver` | `momentum` (float, 0–1, default 0.9) |
 | `mse` | `MSEObserver` | `num_grid` (default 80), `num_zp_grid` (default 41), `alternating_search` (default true), `max_alternating_iters` (default 4), `search_chunk_size` (default 1048576) |
 | `mse_matmul` | `MSEMatMulObserver` | `num_grid`, `search_chunk_size` (Dataset MSE defaults); Linear `act_in` only |
-| `mse_batched_matmul` | `MSEBatchedMatMulObserver` | Same kwargs; Llama compute `present_key` / `present_value` only |
+| `mse_batched_matmul` | `MSEBatchedMatMulObserver` | Same kwargs; Llama, Gemma4 text and Qwen-VL text attention compute `present_key` / `present_value` only |
 | `mse_octav` | `MSEOCTAVObserver` | `num_bins` (bounded dtype-dependent default), `max_iters` (default 100), `tolerance` (default 1e-6), `histogram_chunk_size` (default 65536) |
 | `dataset_mse` | `DatasetMSEObserver` | `num_grid` (integer ≥ 2, default 80), `search_chunk_size` (positive integer, default 1048576) |
 | `percentile` | `PercentileObserver` | `percentile` (float, default 99.99), `lower_percentile`, `upper_percentile`, `max_samples` (int, default 131072), `samples_per_batch` (int, default 4096), `seed` (int, default 0) |
