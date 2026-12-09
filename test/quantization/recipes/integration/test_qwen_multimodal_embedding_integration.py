@@ -320,7 +320,10 @@ class QwenMultimodalEmbeddingIntegrationTest(unittest.TestCase):
     @torch.no_grad()
     def test_native_multimodal_output_to_actual_prefill_input_grid(self):
         ids = torch.tensor([[15, 0, 14, 14, 14, 14, 2, 0]])
-        images = torch.linspace(-0.73, 0.91, 32).reshape(4, 8)
+        # Binary-exact visual samples avoid CPU-dependent linspace rounding at
+        # this rounding-sensitive decoder handoff. Halfway values are covered
+        # separately by the embedding/rotation oracle tests above.
+        images = torch.arange(-16, 16, dtype=torch.float32).reshape(4, 8) / 16
         for rotation in (False, True):
             with self.subTest(rotation=rotation), tempfile.TemporaryDirectory() as tmp:
                 fixture = build_quantized_qwen(rotation=rotation)
@@ -370,6 +373,7 @@ class QwenMultimodalEmbeddingIntegrationTest(unittest.TestCase):
                     codes, fixture.decoder_input_grid.quantize(decoded)
                 )
                 consumer_float = dequantize_array(codes, hidden)
+                self.assertTrue(np.any(consumer_float[0, 2:6] != decoded[0, 2:6]))
                 inputs = [consumer_float, sample.kwargs["attention_mask"].numpy()]
                 inputs.extend(
                     value.numpy() for value in sample.kwargs["position_embeddings"]
