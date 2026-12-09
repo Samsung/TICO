@@ -22,6 +22,10 @@ import torch
 from tico.quantization import calibrate, convert, prepare
 from tico.quantization.config import affine, PTQConfig
 from tico.quantization.wrapq.dtypes import INT16
+from tico.quantization.wrapq.observers.matmul_context import (
+    AttentionKeyContext,
+    AttentionValueContext,
+)
 from tico.quantization.wrapq.observers.minmax import MinMaxObserver
 from tico.quantization.wrapq.observers.mse_matmul import MSEBatchedMatMulObserver
 from tico.quantization.wrapq.wrappers.gemma4.rope import prepare_gemma4_rope_sin
@@ -131,17 +135,23 @@ def _prefill_and_decode(model, sample) -> None:
     """Run one prefill and one connected single-token decode step."""
     hidden, (cos, sin) = sample
     batch, length = hidden.shape[:2]
+    prefill_mask = torch.triu(
+        torch.full((batch, 1, length, length), -120.0), diagonal=1
+    )
+    prefill_mask[..., 0] -= 1.5
     _, _, present = model(
         hidden,
         (cos, sin),
-        attention_mask=torch.zeros(batch, 1, length, length),
+        attention_mask=prefill_mask,
         use_cache=True,
         cache_output_mode="present",
     )
+    decode_mask = torch.zeros(batch, 1, 1, length + 1)
+    decode_mask[..., 0] = -1.5
     model(
         hidden[:, -1:],
         (cos[:, -1:], sin[:, -1:]),
-        attention_mask=torch.zeros(batch, 1, 1, length + 1),
+        attention_mask=decode_mask,
         past_key_value=present,
         use_cache=True,
         cache_output_mode="present",
@@ -162,7 +172,15 @@ class TestQuantGemma4TextAttentionMatmulCalibration(unittest.TestCase):
                 samples = _samples(wrapper)
 
                 report, calls, groups = capture_attention_matmul(
-                    prepared, wrapper, samples, _prefill_and_decode
+                    prepared,
+                    wrapper,
+                    samples,
+                    _prefill_and_decode,
+                    layout=layout,
+                    num_kv_heads=NUM_KV_HEADS,
+                    kv_rep=KV_REP,
+                    # Gemma4 unrolled matmuls flatten the GQA heads into rows.
+                    query_heads_per_matmul=KV_REP,
                 )
                 self.assertEqual(report.runtime_passes, 2)
                 grouped = group_by_observer(calls)
@@ -228,6 +246,116 @@ class TestQuantGemma4TextAttentionMatmulCalibration(unittest.TestCase):
                     torch.testing.assert_close(
                         state.zero_point, observer.candidate_zp[0][chosen]
                     )
+                with torch.no_grad():
+                    _prefill_and_decode(prepared, samples[0])
+
+    def test_same_shaped_incorrect_context_is_rejected(self):
+        module = "tico.quantization.wrapq.wrappers.gemma4.quant_text_attention"
+        for profile, layout in LAYOUTS:
+            for constructor, operand in (
+                (AttentionKeyContext, "Q"),
+                (AttentionValueContext, "P"),
+            ):
+                with self.subTest(profile=profile, layout=layout, operand=operand):
+                    prepared = _prepared(profile=profile)
+                    wrapper = prepared.wrapped
+
+                    def incorrect_context(counterpart, kv_rep):
+                        # Replace only the borrowed payload; actual Q/P remain
+                        # unchanged and execute the original attention arithmetic.
+                        return constructor(torch.zeros_like(counterpart), kv_rep)
+
+                    with patch(
+                        module + "." + constructor.__name__,
+                        side_effect=incorrect_context,
+                    ):
+                        with self.assertRaisesRegex(
+                            RuntimeError, "attention operand mismatch: " + operand
+                        ) as raised:
+                            capture_attention_matmul(
+                                prepared,
+                                wrapper,
+                                _samples(wrapper),
+                                _prefill_and_decode,
+                                layout=layout,
+                                num_kv_heads=NUM_KV_HEADS,
+                                kv_rep=KV_REP,
+                                query_heads_per_matmul=KV_REP,
+                            )
+                    self.assertIsInstance(raised.exception.__cause__, AssertionError)
+
+    def test_probability_context_from_another_kv_group_is_rejected(self):
+        # Batched P contains every group, so a whole-group permutation preserves
+        # shape and valid probabilities while changing only the head association.
+        prepared = _prepared(profile="reference_eval")
+        wrapper = prepared.wrapped
+        with patch(
+            "tico.quantization.wrapq.wrappers.gemma4.quant_text_attention.AttentionValueContext",
+            side_effect=lambda probabilities, rep: AttentionValueContext(
+                probabilities.roll(KV_REP, dims=1), rep
+            ),
+        ):
+            with self.assertRaisesRegex(
+                RuntimeError, "attention operand mismatch: P"
+            ) as raised:
+                capture_attention_matmul(
+                    prepared,
+                    wrapper,
+                    _samples(wrapper),
+                    _prefill_and_decode,
+                    layout="batched",
+                    num_kv_heads=NUM_KV_HEADS,
+                    kv_rep=KV_REP,
+                    query_heads_per_matmul=KV_REP,
+                )
+            self.assertIsInstance(raised.exception.__cause__, AssertionError)
+
+    def test_wrong_kv_query_group_is_rejected(self):
+        module = "tico.quantization.wrapq.wrappers.gemma4.quant_text_attention"
+        for profile, layout in LAYOUTS:
+            with self.subTest(profile=profile, layout=layout):
+                prepared = _prepared(profile=profile)
+                wrapper = prepared.wrapped
+                attention = getattr(wrapper, "_forward_" + layout)
+
+                def attention_with_wrong_group(**kwargs):
+                    all_queries = kwargs["query_states"]
+                    delivery = 0
+
+                    def incorrect_context(query, kv_rep):
+                        nonlocal delivery
+                        if layout == "batched":
+                            replacement = all_queries.roll(KV_REP, dims=1)
+                        else:
+                            other_group = (delivery + 1) % NUM_KV_HEADS
+                            start = other_group * KV_REP
+                            replacement = all_queries[:, start : start + KV_REP].clone()
+                            delivery += 1
+                        self.assertEqual(replacement.shape, query.shape)
+                        return AttentionKeyContext(replacement, kv_rep)
+
+                    with patch(
+                        module + ".AttentionKeyContext", side_effect=incorrect_context
+                    ):
+                        return attention(**kwargs)
+
+                with patch.object(
+                    wrapper, "_forward_" + layout, attention_with_wrong_group
+                ):
+                    with self.assertRaisesRegex(
+                        RuntimeError, "attention operand mismatch: Q"
+                    ) as raised:
+                        capture_attention_matmul(
+                            prepared,
+                            wrapper,
+                            _samples(wrapper),
+                            _prefill_and_decode,
+                            layout=layout,
+                            num_kv_heads=NUM_KV_HEADS,
+                            kv_rep=KV_REP,
+                            query_heads_per_matmul=KV_REP,
+                        )
+                self.assertIsInstance(raised.exception.__cause__, AssertionError)
 
     def test_storage_sites_are_not_context_sources(self):
         for profile, layout in LAYOUTS:
