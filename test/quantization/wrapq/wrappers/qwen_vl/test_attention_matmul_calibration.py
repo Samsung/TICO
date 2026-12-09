@@ -23,6 +23,10 @@ from tico.quantization import calibrate, convert, prepare
 from tico.quantization.config import affine, PTQConfig
 from tico.quantization.recipes.debug.cpu_fixtures import fixture_context
 from tico.quantization.wrapq.dtypes import INT16
+from tico.quantization.wrapq.observers.matmul_context import (
+    AttentionKeyContext,
+    AttentionValueContext,
+)
 from tico.quantization.wrapq.observers.minmax import MinMaxObserver
 from tico.quantization.wrapq.observers.mse_matmul import MSEBatchedMatMulObserver
 from tico.quantization.wrapq.utils.version import has_transformers_for
@@ -94,12 +98,25 @@ def _inputs(batch: int, length: int):
 def _prefill_and_decode(model, sample) -> None:
     """Run one prefill and one connected single-token decode step."""
     hidden, (cos, sin) = sample
+    batch, length = hidden.shape[:2]
+    # Additive column biases make the PV operand sensitive to mask handling,
+    # including the consumed prefix during connected decode.
+    prefill_mask = (-0.5 * torch.arange(length, dtype=hidden.dtype)).expand(
+        batch, 1, length, length
+    )
     _, _, present = model(
-        hidden, (cos, sin), use_cache=True, cache_output_mode="present"
+        hidden,
+        (cos, sin),
+        attention_mask=prefill_mask,
+        use_cache=True,
+        cache_output_mode="present",
     )
     model(
         hidden[:, :1],
         (cos[:, :1], sin[:, :1]),
+        attention_mask=(-0.5 * torch.arange(length + 1, dtype=hidden.dtype)).expand(
+            batch, 1, 1, length + 1
+        ),
         past_key_values=present,
         use_cache=True,
         cache_output_mode="present",
@@ -124,7 +141,14 @@ class TestQuantQwenTextAttentionMatmulCalibration(unittest.TestCase):
                 samples = _samples()
 
                 report, calls, groups = capture_attention_matmul(
-                    prepared, wrapper, samples, _prefill_and_decode
+                    prepared,
+                    wrapper,
+                    samples,
+                    _prefill_and_decode,
+                    layout=layout,
+                    num_kv_heads=NUM_KV_HEADS,
+                    kv_rep=KV_REP,
+                    query_heads_per_matmul=1,
                 )
                 self.assertEqual(report.runtime_passes, 2)
                 grouped = group_by_observer(calls)
@@ -136,9 +160,8 @@ class TestQuantQwenTextAttentionMatmulCalibration(unittest.TestCase):
                 # step, in the pass that collects the candidate error.
                 collected = nonempty_groups(groups)
                 self.assertEqual(len(collected), 4)
-                # The unrolled layout runs one matmul per KV head, so a forward
-                # delivers the operand head by head; the batched layout delivers
-                # the whole grouped-query operand at once.
+                # The unrolled layout runs QK/PV per query head but delivers
+                # context once per KV group; batched delivery covers all heads.
                 per_forward = NUM_KV_HEADS if layout == "unrolled" else 1
                 counts = {
                     wrapper.obs_present_key: per_forward,
@@ -190,6 +213,89 @@ class TestQuantQwenTextAttentionMatmulCalibration(unittest.TestCase):
                     torch.testing.assert_close(
                         state.zero_point, observer.candidate_zp[0][chosen]
                     )
+
+                with torch.no_grad():
+                    _prefill_and_decode(prepared, samples[0])
+
+    def _assert_zero_context_rejected(self, context_type, label):
+        for profile, layout in LAYOUTS:
+            with self.subTest(profile=profile, layout=layout):
+                prepared = _prepared(profile=profile)
+                wrapper = prepared.wrapped
+                target = f"{type(wrapper).__module__}.{context_type.__name__}"
+                with patch(
+                    target,
+                    side_effect=lambda counterpart, rep: context_type(
+                        torch.zeros_like(counterpart), rep
+                    ),
+                ):
+                    with self.assertRaisesRegex(
+                        RuntimeError, f"attention operand mismatch: {label}"
+                    ) as raised:
+                        capture_attention_matmul(
+                            prepared,
+                            wrapper,
+                            _samples(),
+                            _prefill_and_decode,
+                            layout=layout,
+                            num_kv_heads=NUM_KV_HEADS,
+                            kv_rep=KV_REP,
+                            query_heads_per_matmul=1,
+                        )
+                    self.assertIsInstance(raised.exception.__cause__, AssertionError)
+
+    def test_same_shaped_zero_key_context_is_rejected(self):
+        self._assert_zero_context_rejected(AttentionKeyContext, "Q")
+
+    def test_same_shaped_zero_value_context_is_rejected(self):
+        self._assert_zero_context_rejected(AttentionValueContext, "P")
+
+    def test_query_context_from_another_kv_group_is_rejected(self):
+        for profile, layout in LAYOUTS:
+            with self.subTest(profile=profile, layout=layout):
+                prepared = _prepared(profile=profile)
+                wrapper = prepared.wrapped
+                method_name = "_forward_" + layout
+                original_forward = getattr(wrapper, method_name)
+
+                def wrong_group_forward(**kwargs):
+                    queries = kwargs["q_rot"]
+                    group_index = 0
+
+                    def wrong_group_context(query, rep):
+                        nonlocal group_index
+                        if layout == "batched":
+                            replacement = queries.roll(KV_REP, dims=1)
+                        else:
+                            other = (group_index + 1) % NUM_KV_HEADS
+                            replacement = queries[
+                                :, other * KV_REP : (other + 1) * KV_REP
+                            ].clone()
+                            group_index += 1
+                        self.assertEqual(replacement.shape, query.shape)
+                        return AttentionKeyContext(replacement, rep)
+
+                    with patch(
+                        f"{type(wrapper).__module__}.AttentionKeyContext",
+                        side_effect=wrong_group_context,
+                    ):
+                        return original_forward(**kwargs)
+
+                with patch.object(wrapper, method_name, wrong_group_forward):
+                    with self.assertRaisesRegex(
+                        RuntimeError, "attention operand mismatch: Q"
+                    ) as raised:
+                        capture_attention_matmul(
+                            prepared,
+                            wrapper,
+                            _samples(),
+                            _prefill_and_decode,
+                            layout=layout,
+                            num_kv_heads=NUM_KV_HEADS,
+                            kv_rep=KV_REP,
+                            query_heads_per_matmul=1,
+                        )
+                    self.assertIsInstance(raised.exception.__cause__, AssertionError)
 
     def test_storage_sites_are_not_context_sources(self):
         for profile, layout in LAYOUTS:
