@@ -1721,11 +1721,15 @@ def _build_text_calib_inputs(
         n_samples: Number of calibration samples to generate.
         max_seq_len: Sequence length for each sample.
         seed: Random seed for reproducible sampling.
-        text_format: ``raw`` keeps the sampled corpus tokens as they are.
-            ``bos`` and ``chat_prefix`` put BOS, or the chat-template
-            continuation prefix of chat-prefix perplexity, in front of them.
-            The window start positions are the same for every format; the
-            corpus tokens are shortened at the end to keep ``max_seq_len``.
+        text_format: ``raw`` preserves the tokenizer's default special-token
+            behavior. ``bos`` and ``chat_prefix`` tokenize the corpus with
+            ``add_special_tokens=False`` and prepend BOS, or the chat-template
+            continuation prefix used by chat-prefix perplexity. When these
+            tokenizations produce identical corpus token streams, the same seed
+            selects the same corpus starts across formats. If default
+            tokenization adds special tokens, identical body starts across
+            formats are not guaranteed. Prefixed formats shorten the body at
+            the end so the complete input stays within ``max_seq_len``.
 
     Returns:
         A list of processor output objects, each containing input_ids.

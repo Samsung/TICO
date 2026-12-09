@@ -766,8 +766,8 @@ class TestBuildTextCalibInputs(unittest.TestCase):
             self.assertTrue(torch.equal(r1["input_ids"], r2["input_ids"]))
 
     @staticmethod
-    def _corpus_tokenizer(bos_token_id=2):
-        """Tokenizer stub: the corpus is 10..209, the chat prefix is 2, 5, 6."""
+    def _corpus_tokenizer(bos_token_id=2, auto_bos=False):
+        """Corpus 10..209 and chat prefix 2, 5, 6; optionally add implicit BOS."""
         calls = []
 
         class _Tokenizer:
@@ -777,6 +777,8 @@ class TestBuildTextCalibInputs(unittest.TestCase):
             def __call__(self, text, return_tensors="pt", **kwargs):
                 calls.append(kwargs)
                 ids = [2, 5, 6] if text == "<prefix>" else list(range(10, 210))
+                if auto_bos and kwargs.get("add_special_tokens", True):
+                    ids = [self.bos_token_id] + ids
                 return SimpleNamespace(input_ids=torch.tensor([ids]))
 
             def apply_chat_template(self, messages, **kwargs):
@@ -784,8 +786,8 @@ class TestBuildTextCalibInputs(unittest.TestCase):
 
         return _Tokenizer(), calls
 
-    def test_prefixed_formats_keep_window_starts_and_length(self):
-        """BOS / chat prefix go in front of the same corpus window start."""
+    def test_same_corpus_stream_keeps_window_starts_and_length(self):
+        """Without automatic special tokens, formats share corpus starts."""
         raw_tokenizer, _ = self._corpus_tokenizer()
         raw = _build_text_calib_inputs(
             processor=raw_tokenizer, text="corpus", n_samples=4, max_seq_len=16, seed=7
@@ -815,6 +817,53 @@ class TestBuildTextCalibInputs(unittest.TestCase):
             self.assertTrue(
                 all(call.get("add_special_tokens") is False for call in calls)
             )
+
+    def test_auto_bos_preserves_each_formats_tokenization_and_sampling(self):
+        """Different corpus streams preserve their own offsets and RNG ranges."""
+        corpus = list(range(10, 210))
+        # Seed 4 samples from 0..184 for the 201-token raw stream, and from
+        # 0..183 for the 200-token stream without automatic special tokens.
+        formats: tuple[tuple[str, list[int], list[int], list[int]], ...] = (
+            ("raw", [], [2] + corpus, [60, 77, 26, 184]),
+            ("bos", [2], corpus, [60, 77, 26, 101]),
+            ("chat_prefix", [2, 5, 6], corpus, [60, 77, 26, 101]),
+        )
+        body_starts = {}
+        for text_format, prefix, stream, starts in formats:
+            with self.subTest(text_format=text_format):
+                tokenizer, calls = self._corpus_tokenizer(auto_bos=True)
+                runs = [
+                    _build_text_calib_inputs(
+                        processor=tokenizer,
+                        text="corpus",
+                        n_samples=4,
+                        max_seq_len=16,
+                        seed=4,
+                        text_format=text_format,
+                    )
+                    for _ in range(2)
+                ]
+                expected_calls = {
+                    "raw": [{}, {}],
+                    "bos": [{"add_special_tokens": False}] * 2,
+                    "chat_prefix": [{"add_special_tokens": False}] * 4,
+                }
+                self.assertEqual(calls, expected_calls[text_format])
+                for sample, repeated, start in zip(*runs, starts):
+                    ids = sample["input_ids"]
+                    self.assertEqual(tuple(ids.shape), (1, 16))
+                    self.assertEqual(
+                        ids[0].tolist(),
+                        prefix + stream[start : start + 16 - len(prefix)],
+                    )
+                    self.assertTrue(torch.equal(ids, repeated["input_ids"]))
+                body_starts[text_format] = [
+                    int(sample["input_ids"][0, len(prefix)]) for sample in runs[0]
+                ]
+        # Default BOS changes corpus indexing and can change the sampled index
+        # too; matching seeds do not imply matching body starts across streams.
+        self.assertNotEqual(body_starts["raw"], body_starts["bos"])
+        self.assertEqual(body_starts["bos"], body_starts["chat_prefix"])
 
     def test_raw_format_is_unchanged_default(self):
         tokenizer, calls = self._corpus_tokenizer()

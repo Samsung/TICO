@@ -13,6 +13,7 @@ runtime:
   show_progress: true
 
 calibration:
+  text_format: chat_prefix
   datasets:
     - dataset: vqav2
       split: train
