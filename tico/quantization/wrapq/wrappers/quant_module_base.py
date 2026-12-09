@@ -361,7 +361,8 @@ class QuantModuleBase(nn.Module, ABC):
 
         Ordinary collection borrows a detached tensor and preserves computation.
         Gradient collection returns a per-invocation differentiable boundary;
-        the runner later delivers its snapshot and gradient together.
+        the runner checks it for mutation before differentiation and delivery,
+        then lends its detached view and matching gradient to the observer.
         """
         if self._mode is Mode.CALIB:
             if obs.collection_complete:

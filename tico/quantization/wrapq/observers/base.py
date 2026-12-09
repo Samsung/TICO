@@ -51,9 +51,10 @@ class CollectionStep:
 class Observation:
     """One completed observation, borrowed only for the statistics update.
 
-    Wrappers provide context; the runner supplies a detached activation snapshot
-    and matching detached gradient for gradient-requiring collection steps.
-    Neither the payload nor its context may be retained by statistics hooks.
+    Wrappers provide context; for gradient-requiring collection steps the runner
+    checks the retained per-occurrence boundary for mutation before differentiation
+    and delivery, then supplies its detached view and matching detached gradient.
+    Statistics hooks must not modify the activation or retain the payload/context.
     """
 
     tensor: torch.Tensor

@@ -17,10 +17,11 @@
 import gc
 import unittest
 import weakref
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import torch
 
+from tico.quantization import convert
 from tico.quantization.wrapq.calibration import run_calibration
 from tico.quantization.wrapq.lifecycle import enable_calibration, freeze_qparams
 from tico.quantization.wrapq.observers.base import CollectionStep
@@ -31,6 +32,8 @@ from tico.quantization.wrapq.wrappers.quant_module_base import (
 )
 from torch import nn
 from torch.utils.checkpoint import checkpoint
+
+from test.quantization.wrapq.test_calibration import prepared_fixture
 
 
 class RecordingGradientObserver(MinMaxObserver):
@@ -100,7 +103,8 @@ class GradientSites(QuantModuleBase):
                 return self._boundary(x)
         value = self._boundary(x)
         if self.operation == "inplace":
-            value.add_(7)
+            with torch.no_grad():
+                value.add_(7)
         if self.operation == "autograd_failure":
             return _FailBackward.apply(value)
         return value
@@ -309,7 +313,7 @@ class TestGradientEvents(unittest.TestCase):
             site.obs.pairs[0][1], model[2].weight, rtol=0, atol=0
         )
 
-    def test_forward_snapshot_survives_mutation_of_original_tensor(self):
+    def test_observed_boundary_survives_mutation_of_original_tensor(self):
         model = _prepare_sites()
         sample = torch.tensor([-2.0, 3.0])
 
@@ -352,19 +356,106 @@ class TestGradientEvents(unittest.TestCase):
         self.assert_gradients(model.obs, [2 * index for index in range(12)])
 
     def test_inplace_mutation_is_rejected_and_retry_is_fresh(self):
-        model = _prepare_sites("inplace")
-        x = torch.tensor([-2.0, 1.0])
-        with self.assertRaisesRegex(RuntimeError, "in.place|mutat"):
-            _calibrate(model, [x])
-        torch.testing.assert_close(x, torch.tensor([-2.0, 1.0]), rtol=0, atol=0)
-        self.assertFalse(model.obs.collection_complete)
-        with self.assertRaises(RuntimeError):
-            freeze_qparams(model)
-        model.operation = "single"
-        _calibrate(model, [x])
+        for requires_grad in (False, True):
+            with self.subTest(requires_grad=requires_grad):
+                model = _prepare_sites("inplace")
+                x = torch.tensor([-2.0, 1.0], requires_grad=requires_grad)
+                with self.assertRaisesRegex(
+                    RuntimeError, "in-place mutation of gradient observation boundary"
+                ):
+                    _calibrate(model, [x])
+                torch.testing.assert_close(x, torch.tensor([-2.0, 1.0]), rtol=0, atol=0)
+                self.assertFalse(model.obs.collection_complete)
+                with self.assertRaises(RuntimeError):
+                    freeze_qparams(model)
+                model.operation = "single"
+                _calibrate(model, [x])
+                self.assert_gradients(model.obs, [1])
+                torch.testing.assert_close(model.obs.pairs[0][0], x, rtol=0, atol=0)
+                freeze_qparams(model)
+
+    def test_backward_boundary_mutation_is_rejected_before_delivery_and_retry_is_fresh(
+        self,
+    ):
+        for requires_grad in (False, True):
+            with self.subTest(requires_grad=requires_grad):
+                model = prepared_fixture(GradientSites())
+                sample = torch.tensor([-2.0, 1.0], requires_grad=requires_grad)
+                hooks, hook_calls = [], []
+
+                def forward(prepared, value):
+                    boundary = prepared(value)
+                    reference = weakref.ref(boundary)
+
+                    def mutate_boundary(gradient):
+                        hook_calls.append(True)
+                        target = reference()
+                        assert target is not None
+                        with torch.no_grad():
+                            target.add_(7)
+                        return gradient
+
+                    hooks.append(boundary.register_hook(mutate_boundary))
+                    # A linear loss avoids an unrelated saved-tensor version error.
+                    return (2 * boundary).sum()
+
+                try:
+                    with self.assertRaisesRegex(
+                        RuntimeError,
+                        "in-place mutation of gradient observation boundary.*activation",
+                    ):
+                        _calibrate(model, [sample], forward=forward)
+                finally:
+                    # Differentiation happens after forward() returns.
+                    for hook in hooks:
+                        hook.remove()
+
+                self.assertEqual(hook_calls, [True])
+                self.assertEqual(model.obs.pairs, [])
+                self.assertFalse(model.obs.collection_complete)
+                for finalize in (freeze_qparams, convert):
+                    with self.assertRaisesRegex(RuntimeError, "failed collection"):
+                        finalize(model)
+                torch.testing.assert_close(
+                    sample.detach(), torch.tensor([-2.0, 1.0]), rtol=0, atol=0
+                )
+                self.assertEqual(sample.requires_grad, requires_grad)
+                self.assertIsNone(sample.grad)
+
+                _calibrate(model, [sample])
+                self.assertTrue(model.obs.collection_complete)
+                self.assert_gradients(model.obs, [1])
+                torch.testing.assert_close(
+                    model.obs.pairs[0][0], sample.detach(), rtol=0, atol=0
+                )
+                freeze_qparams(model)
+                convert(model)
+
+    def test_earlier_delivery_mutating_later_boundary_is_rejected(self):
+        model = _prepare_sites("reuse")
+        sample = torch.tensor([-2.0, 1.0])
+        observe = model.obs._observe
+
+        def mutate_later_boundary(observation):
+            observe(observation)
+            if len(model.obs.pairs) == 1:
+                boundary = model.boundaries[-1]()
+                assert boundary is not None
+                with torch.no_grad():
+                    boundary.add_(7)
+
+        with patch.object(model.obs, "_observe", side_effect=mutate_later_boundary):
+            with self.assertRaisesRegex(
+                RuntimeError,
+                "in-place mutation of gradient observation boundary.*right",
+            ):
+                _calibrate(model, [sample])
         self.assert_gradients(model.obs, [1])
-        torch.testing.assert_close(model.obs.pairs[0][0], x, rtol=0, atol=0)
-        freeze_qparams(model)
+        self.assertFalse(model.obs.collection_complete)
+        with self.assertRaisesRegex(RuntimeError, "failed collection"):
+            freeze_qparams(model)
+        _calibrate(model, [sample])
+        self.assert_gradients(model.obs, [1, 3])
 
     def test_forward_autograd_and_delivery_failures_release_session(self):
         for failure in ("forward", "autograd", "delivery"):

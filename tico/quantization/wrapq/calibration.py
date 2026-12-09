@@ -115,7 +115,6 @@ class _GradientEvent:
     occurrence: int
     pass_index: int
     tensor: torch.Tensor
-    activation: torch.Tensor
     context: Mapping[str, Any]
     version: int
 
@@ -144,12 +143,13 @@ def observe_gradient(
     *,
     site: str,
 ) -> torch.Tensor:
-    """Return one differentiable boundary and retain its exact forward snapshot.
+    """Return and retain one differentiable boundary per observation occurrence.
 
     A clone per occurrence separates branches even when their original tensor is
     identical. Existing connectivity is preserved; a local leaf starts the graph
-    only for floating activations with no upstream graph. All ownership ends with
-    the current callback, including on failure.
+    only for floating activations with no upstream graph. Version checks reject
+    boundary mutation before differentiation and before each detached delivery.
+    All ownership ends with the current sample, including on failure.
     """
     session = _gradient_session.get()
     if session is None or observer not in session.active:
@@ -180,8 +180,7 @@ def observe_gradient(
             f"Calibration {work.context(session.pass_index)}, source {site!r}: gradient activations must be real floating-point tensors."
         )
     # Starting a local graph never changes the caller's tensor flags/storage.
-    upstream = x if x.requires_grad else x.detach().clone().requires_grad_(True)
-    boundary = upstream.clone()
+    boundary = x.clone() if x.requires_grad else x.detach().clone().requires_grad_(True)
     session.events.append(
         _GradientEvent(
             work,
@@ -190,7 +189,6 @@ def observe_gradient(
             len(session.events) + 1,
             session.pass_index,
             boundary,
-            x.detach().clone(),
             dict(context),
             boundary._version,
         )
@@ -250,11 +248,18 @@ def _finish_gradient_sample(session: _GradientSession, loss: Any) -> None:
                 raise RuntimeError(
                     f"{context}: missing/disconnected gradient for source {event.site!r}, occurrence {event.occurrence}; connect every executed observation to the supplied loss."
                 )
+            # Backward code or an earlier observer delivery may have mutated it.
+            if event.tensor._version != event.version:
+                raise RuntimeError(
+                    f"{context}: in-place mutation of gradient observation boundary at {event.site!r} is unsupported."
+                )
             session.delivering = event
             try:
                 with torch.no_grad():
                     event.work.observer.observe(
-                        Observation(event.activation, event.context, gradient.detach())
+                        Observation(
+                            event.tensor.detach(), event.context, gradient.detach()
+                        )
                     )
             except Exception as exc:
                 raise RuntimeError(

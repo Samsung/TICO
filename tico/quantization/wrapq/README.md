@@ -509,6 +509,16 @@ Two steps collect the dataset objective:
    loss. Each completed event contributes mass `abs(dL/dx)` and first moment
    `abs(dL/dx) * x` to its fixed bin.
 
+Run gradient calibration in evaluation mode, for example by calling
+`prepared.eval()` before `calibrate()`. Evaluation mode does not disable autograd.
+If stochastic or stateful training behavior is intentional, the caller must
+reproduce the RNG and relevant execution state across replay passes.
+`calibrate()` preserves module training flags and does not reset that state
+automatically. Stochastic replay can produce different activations and may
+violate the fixed range established by the first pass. A seed set once at program
+startup does not guarantee equivalent stochastic executions across successive
+passes.
+
 The proxy is `sum_i abs(dL/dx_i) * quantization_error(x_i)**2`: a gradient-magnitude
 weighted OCTAV approximation, not exact task-loss minimization, a Hessian, or a
 Fisher objective. Gradients are not squared. Actual weighted sample sums replace
@@ -524,9 +534,13 @@ two branches creates two targets, so `left.sum() + 3 * right.sum()` delivers
 individual gradients 1 and 3. Boundaries preserve an existing upstream graph, so
 chained observations receive all downstream contributions. Without an existing
 floating graph, a local proxy starts one without mutating caller inputs or
-parameter flags. The runner snapshots each event's original activation values,
-computes all event gradients for that callback, then delivers each detached pair
-once. Missing/disconnected gradients are errors, distinct from numerical zeros.
+parameter flags. The runner retains each per-occurrence boundary, checks its
+version before differentiation, computes all event gradients for that callback,
+and checks each boundary again immediately before delivering its detached pair
+once. Changed boundaries raise a mutation error rather than delivering modified
+activations. The delivered activation is a borrowed detached view of the boundary;
+observers must not modify it. Missing/disconnected gradients are errors, distinct
+from numerical zeros.
 Events bind observer, active step, site and execution occurrence. They never
 match by shape or tensor identity, and no capture/replay gradient cache exists.
 
