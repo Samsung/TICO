@@ -765,6 +765,97 @@ class TestBuildTextCalibInputs(unittest.TestCase):
         for r1, r2 in zip(result1, result2):
             self.assertTrue(torch.equal(r1["input_ids"], r2["input_ids"]))
 
+    @staticmethod
+    def _corpus_tokenizer(bos_token_id=2):
+        """Tokenizer stub: the corpus is 10..209, the chat prefix is 2, 5, 6."""
+        calls = []
+
+        class _Tokenizer:
+            def __init__(self):
+                self.bos_token_id = bos_token_id
+
+            def __call__(self, text, return_tensors="pt", **kwargs):
+                calls.append(kwargs)
+                ids = [2, 5, 6] if text == "<prefix>" else list(range(10, 210))
+                return SimpleNamespace(input_ids=torch.tensor([ids]))
+
+            def apply_chat_template(self, messages, **kwargs):
+                return "<prefix>"
+
+        return _Tokenizer(), calls
+
+    def test_prefixed_formats_keep_window_starts_and_length(self):
+        """BOS / chat prefix go in front of the same corpus window start."""
+        raw_tokenizer, _ = self._corpus_tokenizer()
+        raw = _build_text_calib_inputs(
+            processor=raw_tokenizer, text="corpus", n_samples=4, max_seq_len=16, seed=7
+        )
+        for text_format, prefix in (("bos", [2]), ("chat_prefix", [2, 5, 6])):
+            tokenizer, calls = self._corpus_tokenizer()
+            result = _build_text_calib_inputs(
+                processor=tokenizer,
+                text="corpus",
+                n_samples=4,
+                max_seq_len=16,
+                seed=7,
+                text_format=text_format,
+            )
+            self.assertEqual(len(result), 4)
+            for sample, raw_sample in zip(result, raw):
+                ids = sample["input_ids"]
+                self.assertEqual(tuple(ids.shape), (1, 16))
+                self.assertEqual(ids[0, : len(prefix)].tolist(), prefix)
+                body = 16 - len(prefix)
+                self.assertTrue(
+                    torch.equal(
+                        ids[0, len(prefix) :], raw_sample["input_ids"][0, :body]
+                    )
+                )
+            # The prefix supplies the special tokens of the sequence.
+            self.assertTrue(
+                all(call.get("add_special_tokens") is False for call in calls)
+            )
+
+    def test_raw_format_is_unchanged_default(self):
+        tokenizer, calls = self._corpus_tokenizer()
+        result = _build_text_calib_inputs(
+            processor=tokenizer, text="corpus", n_samples=2, max_seq_len=16, seed=7
+        )
+        self.assertEqual(calls, [{}])
+        for sample in result:
+            self.assertGreaterEqual(int(sample["input_ids"][0, 0]), 10)
+
+    def test_prefixed_format_failures(self):
+        tokenizer, _ = self._corpus_tokenizer(bos_token_id=None)
+        with self.assertRaisesRegex(ValueError, "requires a tokenizer with"):
+            _build_text_calib_inputs(
+                processor=tokenizer,
+                text="corpus",
+                n_samples=1,
+                max_seq_len=16,
+                seed=7,
+                text_format="bos",
+            )
+        tokenizer, _ = self._corpus_tokenizer()
+        with self.assertRaisesRegex(ValueError, "leaves no room"):
+            _build_text_calib_inputs(
+                processor=tokenizer,
+                text="corpus",
+                n_samples=1,
+                max_seq_len=3,
+                seed=7,
+                text_format="chat_prefix",
+            )
+        with self.assertRaisesRegex(ValueError, "Unknown text calibration format"):
+            _build_text_calib_inputs(
+                processor=tokenizer,
+                text="corpus",
+                n_samples=1,
+                max_seq_len=16,
+                seed=7,
+                text_format="plain",
+            )
+
 
 class TestGetRequiredCocoEvalModules(unittest.TestCase):
     """Tests for _get_required_coco_eval_modules."""

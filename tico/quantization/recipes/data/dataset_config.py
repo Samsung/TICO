@@ -34,6 +34,26 @@ DEFAULT_CALIBRATION_DATASET = "vqav2"
 DEFAULT_CALIBRATION_N_SAMPLES = 128
 DEFAULT_CALIBRATION_SEED = 42
 
+# How text-only calibration windows are presented to the model.
+#   raw:         the sampled corpus tokens as they are (historical behavior)
+#   bos:         BOS followed by the sampled corpus tokens
+#   chat_prefix: the chat-template continuation prefix used by chat-prefix
+#                perplexity, followed by the sampled corpus tokens
+TEXT_CALIBRATION_FORMATS = ("raw", "bos", "chat_prefix")
+DEFAULT_TEXT_CALIBRATION_FORMAT = "raw"
+
+
+def validate_text_calibration_format(value: Any) -> str:
+    """Return a supported ``calibration.text_format`` value or raise."""
+    if value is None:
+        return DEFAULT_TEXT_CALIBRATION_FORMAT
+    if not isinstance(value, str) or value not in TEXT_CALIBRATION_FORMATS:
+        raise ValueError(
+            "calibration.text_format must be one of "
+            f"{list(TEXT_CALIBRATION_FORMATS)}, got {value!r}."
+        )
+    return value
+
 
 def _coerce_positive_int(value: Any, *, context: str) -> int:
     """Convert a configuration value to a positive integer."""

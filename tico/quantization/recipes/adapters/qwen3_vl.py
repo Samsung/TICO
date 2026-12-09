@@ -169,6 +169,7 @@ class Qwen3VLAdapter(ModelAdapter):
             allow_unregistered_dataset=bool(
                 calib.get("allow_unregistered_dataset", False)
             ),
+            text_format=calib.get("text_format"),
         )
 
     def forward_calibration(

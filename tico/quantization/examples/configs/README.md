@@ -188,6 +188,33 @@ Rules:
   matter.
 - Dataset-specific logic belongs in `recipes/data/`, not in config parsing.
 
+### Text window format in mixed VLM calibration
+
+Text-only entries of `calibration.datasets` (for example `wikitext2`) are random
+windows of the tokenized corpus. `calibration.text_format` selects how a window
+is presented to the model:
+
+| Value | Window content |
+|---|---|
+| `raw` (default) | The corpus tokens as they are. No BOS is added for tokenizers that add BOS only through their chat template. |
+| `bos` | BOS, then the corpus tokens. |
+| `chat_prefix` | The chat-template continuation prefix used by chat-prefix perplexity, then the corpus tokens. |
+
+The window start positions do not depend on the format; `bos` and `chat_prefix`
+drop corpus tokens at the end of the window to keep `seq_len`. Image-text
+samples always use the processor chat template and are not affected. A value
+other than `raw` is part of the GPTQ FP-input cache fingerprint.
+
+`raw` windows start mid-corpus without BOS, which is outside the normal operating
+regime of models such as Gemma4 whose tokenizer adds BOS only through the chat
+template. For Gemma4, `chat_prefix` matches the chat-prefix perplexity evaluator
+and the deployed prompt format:
+
+```yaml
+calibration:
+  text_format: chat_prefix
+```
+
 ### VLM per-dataset sample selection
 
 Mixed VLM calibration entries accept a `filter` block with two independent

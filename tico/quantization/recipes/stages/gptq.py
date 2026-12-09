@@ -27,7 +27,9 @@ from tico.quantization.recipes.data.dataset_config import (
     DEFAULT_CALIBRATION_DATASET,
     DEFAULT_CALIBRATION_N_SAMPLES,
     DEFAULT_CALIBRATION_SEED,
+    DEFAULT_TEXT_CALIBRATION_FORMAT,
     normalize_mixed_dataset_config,
+    validate_text_calibration_format,
 )
 from tico.quantization.recipes.stages.base import Stage
 from tico.quantization.recipes.utils import filter_dataclass_kwargs, stage_payload
@@ -211,6 +213,13 @@ class GPTQStage(Stage):
         # Top-level split reaches the loader only on the single-dataset path.
         if single_dataset:
             provenance["split"] = calibration_cfg.get("split")
+        # Recorded only when it differs from the historical raw windows, so
+        # fingerprints of existing configurations are unchanged.
+        text_format = validate_text_calibration_format(
+            calibration_cfg.get("text_format")
+        )
+        if text_format != DEFAULT_TEXT_CALIBRATION_FORMAT:
+            provenance["text_format"] = text_format
         return json.dumps(provenance, sort_keys=True, default=str)
 
     @classmethod

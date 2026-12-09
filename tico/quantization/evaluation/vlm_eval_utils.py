@@ -1708,6 +1708,7 @@ def _build_text_calib_inputs(
     n_samples: int,
     max_seq_len: int,
     seed: int,
+    text_format: str = "raw",
 ) -> List[Dict[str, Any]]:
     """
     Build calibration inputs from text by sampling random fixed-length sequences.
@@ -1720,13 +1721,47 @@ def _build_text_calib_inputs(
         n_samples: Number of calibration samples to generate.
         max_seq_len: Sequence length for each sample.
         seed: Random seed for reproducible sampling.
+        text_format: ``raw`` keeps the sampled corpus tokens as they are.
+            ``bos`` and ``chat_prefix`` put BOS, or the chat-template
+            continuation prefix of chat-prefix perplexity, in front of them.
+            The window start positions are the same for every format; the
+            corpus tokens are shortened at the end to keep ``max_seq_len``.
 
     Returns:
         A list of processor output objects, each containing input_ids.
     """
-    # Tokenize the full text
     tokenizer = processor.tokenizer if hasattr(processor, "tokenizer") else processor
-    input_ids = tokenizer(text, return_tensors="pt").input_ids
+    if text_format == "raw":
+        prefix_ids = None
+        input_ids = tokenizer(text, return_tensors="pt").input_ids
+    else:
+        if text_format == "bos":
+            bos = getattr(tokenizer, "bos_token_id", None)
+            if bos is None:
+                raise ValueError(
+                    "calibration.text_format='bos' requires a tokenizer with "
+                    "a BOS token."
+                )
+            prefix_ids = torch.tensor([[int(bos)]], dtype=torch.long)
+        elif text_format == "chat_prefix":
+            from tico.quantization.wrapq.utils.metrics import _render_chat_prefix
+
+            prefix_ids = tokenizer(
+                _render_chat_prefix(processor, tokenizer),
+                return_tensors="pt",
+                add_special_tokens=False,
+            ).input_ids
+        else:
+            raise ValueError(f"Unknown text calibration format: {text_format!r}")
+        if prefix_ids.shape[1] >= max_seq_len:
+            raise ValueError(
+                f"max_seq_len ({max_seq_len}) leaves no room for corpus tokens "
+                f"after the {prefix_ids.shape[1]}-token {text_format} prefix."
+            )
+        # The prefix supplies the special tokens, so the corpus has none.
+        input_ids = tokenizer(
+            text, return_tensors="pt", add_special_tokens=False
+        ).input_ids
 
     calib_inputs = []
     rng = random.Random(seed)
@@ -1743,6 +1778,9 @@ def _build_text_calib_inputs(
             end = start + max_seq_len
 
         sample_ids = input_ids[:, start:end]
+        if prefix_ids is not None:
+            body = sample_ids[:, : max_seq_len - prefix_ids.shape[1]]
+            sample_ids = torch.cat((prefix_ids.to(body.dtype), body), dim=1)
 
         # Build inputs dict similar to processor output
         inputs = {"input_ids": sample_ids}
@@ -1758,6 +1796,7 @@ def get_mixed_calib_inputs(
     seed: int = 42,
     allow_benchmark_overlap: bool = False,
     allow_unregistered_dataset: bool = False,
+    text_format: str = "raw",
 ) -> List[Dict[str, Any]]:
     """
     Build calibration inputs from multiple datasets.
@@ -1814,6 +1853,8 @@ def get_mixed_calib_inputs(
         allow_benchmark_overlap: Permit explicitly transductive calibration data.
         allow_unregistered_dataset: Permit calibration with a source that has no
             registered safety policy.
+        text_format: Presentation of text-only windows (``raw``, ``bos`` or
+            ``chat_prefix``); see ``_build_text_calib_inputs``.
 
     Returns:
         A list of processor output objects from all datasets.
@@ -1873,7 +1914,8 @@ def get_mixed_calib_inputs(
             continue
 
         if is_text_only:
-            # TODO: text only inputs should be changed with chat template
+            # ``text_format`` selects raw windows (default), BOS, or the
+            # chat-template continuation prefix; see _build_text_calib_inputs.
 
             # Loading whole dataset
             ds, adapter = get_dataset(
@@ -1912,6 +1954,7 @@ def get_mixed_calib_inputs(
                 n_samples=n_samples,
                 max_seq_len=max_seq_len,
                 seed=seed,
+                text_format=text_format,
             )
             calib_inputs.extend(text_inputs)
         else:

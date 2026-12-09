@@ -2326,6 +2326,20 @@ class TestCalibrationDatasetSpec(unittest.TestCase):
         self.assertIn("vqav2", spec)
         self.assertIn("128", spec)
 
+    def test_text_format_changes_spec_only_when_not_raw(self):
+        base = {"datasets": "wikitext2:2"}
+        base_spec = GPTQStage._calibration_dataset_spec(base)
+        self.assertEqual(
+            base_spec,
+            GPTQStage._calibration_dataset_spec({**base, "text_format": "raw"}),
+        )
+        self.assertNotEqual(
+            base_spec,
+            GPTQStage._calibration_dataset_spec({**base, "text_format": "bos"}),
+        )
+        with self.assertRaisesRegex(ValueError, "calibration.text_format"):
+            GPTQStage._calibration_dataset_spec({**base, "text_format": "plain"})
+
     def test_defaults_come_from_loader_module(self):
         """The spec defaults must mirror build_vlm_calibration_inputs()
         defaults via the shared constants, not hardcoded duplicates."""

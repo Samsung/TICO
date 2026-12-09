@@ -93,6 +93,8 @@ class TestGemma4AdapterStaticCalibration(unittest.TestCase):
         self.assertEqual(calls[0]["n_samples"], 2)
         self.assertEqual(calls[0]["max_seq_len"], 2048)
         self.assertEqual(calls[0]["seed"], 123)
+        # Unset calibration.text_format resolves to the loader default (raw).
+        self.assertIsNone(calls[0]["text_format"])
         self.assertFalse(image_processor.do_resize)
         self.assertEqual(image_processor.size, {"height": 224, "width": 224})
         self.assertEqual(image_processor.crop_size, {"height": 224, "width": 224})
