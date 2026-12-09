@@ -26,6 +26,7 @@ from tico.quantization.wrapq.mode import Mode
 from tico.quantization.wrapq.observers.base import Observation, ObserverBase
 from tico.quantization.wrapq.observers.minmax import MinMaxObserver
 from tico.quantization.wrapq.qscheme import QScheme
+from tico.quantization.wrapq.utils.utils import join_name
 
 
 @dataclass(frozen=True)
@@ -450,6 +451,10 @@ class QuantModuleBase(nn.Module, ABC):
         """
         Instantiate an observer named `name`.
 
+        The observer keeps the local role name for configuration resolution and
+        checkpoint policies. When this wrapper knows its `fp_name`, the qualified
+        site path is attached to the display-only `site_label` for diagnostics.
+
         Precedence for observer, dtype, qscheme, and other kwargs is:
             1. explicit observer override in PTQConfig.overrides
             2. wrapper defaults passed by the wrapper implementation
@@ -558,7 +563,10 @@ class QuantModuleBase(nn.Module, ABC):
                 if key in {"dtype", "qscheme", "channel_axis"}
             }
 
-        return obs_type(**final_kw, name=name)
+        observer = obs_type(**final_kw, name=name)
+        if self.fp_name is not None:
+            observer.site_label = join_name(self.fp_name, name)
+        return observer
 
     def extra_repr(self) -> str:
         return f"mode={self._mode.name.lower()}"

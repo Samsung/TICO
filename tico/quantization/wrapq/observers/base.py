@@ -118,6 +118,11 @@ class ObserverBase(nn.Module, ABC):
     ):
         super().__init__()
         self.name = name
+        # Diagnostics only: the fully qualified module path this observer was
+        # created for (set by QuantModuleBase._make_obs). Excluded from
+        # _policy(), state_dict and get_extra_state by design: it never
+        # participates in numerics or checkpoints.
+        self.site_label: Optional[str] = None
         self.dtype = dtype
         self.qscheme = qscheme
         self.channel_axis = channel_axis if qscheme.is_per_channel() else None
@@ -129,6 +134,11 @@ class ObserverBase(nn.Module, ABC):
         self._provenance: Optional[str] = None
         self._observed_shape: Optional[tuple[int, ...]] = None
         self._reset_collection_progress()
+
+    @property
+    def diagnostic_name(self) -> str:
+        """Site-qualified observer label when known, else the local role name."""
+        return self.site_label or self.name
 
     def collection_steps(self) -> tuple[CollectionStep, ...]:
         """Declare stable, ordered steps. Override to opt into explicit collection.

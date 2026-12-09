@@ -134,7 +134,7 @@ class MatmulObserverTest(unittest.TestCase):
         self.assertEqual(len(caught), 1)
         self.assertIs(caught[0].category, UserWarning)
         message = str(caught[0].message)
-        self.assertIn(f"Observer {observer.name!r}", message)
+        self.assertIn(f"Observer {observer.diagnostic_name!r}", message)
         self.assertIn(
             f"contraction extent {extent} exceeds search_chunk_size="
             f"{observer.search_chunk_size}",
@@ -143,6 +143,48 @@ class MatmulObserverTest(unittest.TestCase):
         self.assertIn("residual recomputation", message)
         self.assertIn("small FP64 matmul calls", message)
         self.assertIn("Increase search_chunk_size", message)
+
+    def test_budget_warning_uses_site_label_and_warns_once_per_cycle(self):
+        extent = 4
+        weight = torch.randn(3, extent)
+        samples = [
+            (torch.randn(2, extent), LinearInputContext(weight)),
+            (torch.randn(2, extent), LinearInputContext(weight)),
+        ]
+
+        # A directly constructed observer keeps the local role name and does not
+        # fabricate a module path.
+        plain = self._observer(search_chunk_size=3)
+        self.assertIsNone(plain.site_label)
+        with _capture_budget_warnings() as caught:
+            _collect(plain, samples)
+        self._assert_budget_warning(caught, plain, extent)
+        self.assertIn(f"Observer {plain.name!r}", str(caught[0].message))
+        self.assertNotIn("model.layers", str(caught[0].message))
+
+        labeled = self._observer(search_chunk_size=3)
+        labeled.site_label = "model.layers.1.self_attn.q_proj.act_in"
+        with _capture_budget_warnings() as caught:
+            _collect(labeled, samples)
+        self._assert_budget_warning(caught, labeled, extent)
+        self.assertIn(f"Observer {labeled.site_label!r}", str(caught[0].message))
+        self.assertNotIn(f"Observer {plain.name!r}", str(caught[0].message))
+        # Diagnostics only: the selected grid and scores are unaffected.
+        torch.testing.assert_close(
+            labeled.candidate_sse, plain.candidate_sse, rtol=0, atol=0
+        )
+        torch.testing.assert_close(
+            labeled.derive_candidate().scale,
+            plain.derive_candidate().scale,
+            rtol=0,
+            atol=0,
+        )
+
+        # reset() clears the warn-once state, so the next cycle warns once again.
+        labeled.reset()
+        with _capture_budget_warnings() as caught:
+            _collect(labeled, samples)
+        self._assert_budget_warning(caught, labeled, extent)
 
     def _assert_reference(self, observer, samples):
         lowers, uppers, scales, zps, sse = _expected(

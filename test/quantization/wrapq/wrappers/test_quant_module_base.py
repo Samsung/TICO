@@ -217,6 +217,56 @@ class TestQuantModuleQScheme(unittest.TestCase):
         self.assertEqual(qm.obs.channel_axis, 0)
 
 
+class LabeledQM(QuantModuleBase):
+    """Toy wrapper that forwards its module path so `_make_obs` can label sites."""
+
+    def __init__(self, qcfg: PTQConfig | None = None, *, fp_name: str | None = None):
+        super().__init__(qcfg, fp_name=fp_name)
+        self.obs = self._make_obs("act_in")
+
+    def forward(self, x):
+        return self._fq(x * 2.0, self.obs)
+
+    def _all_observers(self):
+        return (self.obs,)
+
+
+class TestObserverSiteLabel(unittest.TestCase):
+    """Diagnostics-only site label attached by `_make_obs`."""
+
+    def test_fp_name_qualifies_the_site_label(self):
+        observer = LabeledQM(fp_name="a.b").obs
+        self.assertEqual(observer.name, "act_in")
+        self.assertEqual(observer.site_label, "a.b.act_in")
+        self.assertEqual(observer.diagnostic_name, "a.b.act_in")
+
+    def test_root_wrapper_keeps_the_local_role_name(self):
+        observer = LabeledQM().obs
+        self.assertIsNone(observer.site_label)
+        self.assertEqual(observer.diagnostic_name, observer.name)
+
+    def test_direct_observer_has_no_fabricated_path(self):
+        observer = MinMaxObserver(name="act_in")
+        self.assertIsNone(observer.site_label)
+        self.assertEqual(observer.diagnostic_name, "act_in")
+
+    def test_site_label_is_absent_from_state_and_policy(self):
+        observer = LabeledQM(fp_name="a.b").obs
+
+        def fingerprint():
+            return (
+                sorted(observer.state_dict().keys()),
+                sorted(observer.get_extra_state().keys()),
+                observer.policy_signature(),
+            )
+
+        before = fingerprint()
+        observer.site_label = "other.path.act_in"
+        self.assertEqual(fingerprint(), before)
+        self.assertNotIn("site_label", before[0])
+        self.assertNotIn("site_label", before[1])
+
+
 class ChildQM(QuantModuleBase):
     """Simple leaf wrapper used for hierarchy tests."""
 

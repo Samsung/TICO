@@ -40,7 +40,10 @@ from tico.quantization.wrapq.observers.mse_matmul import (
 from tico.quantization.wrapq.wrappers.llama.quant_attention import QuantLlamaAttention
 from torch import nn
 
-from test.quantization.wrapq.observers.test_mse_matmul import _BUDGET_WARNING
+from test.quantization.wrapq.observers.test_mse_matmul import (
+    _BUDGET_WARNING,
+    _capture_budget_warnings,
+)
 
 MatmulPayload = LinearInputContext | AttentionKeyContext | AttentionValueContext
 MatmulObserver = MSEMatMulObserver | MSEBatchedMatMulObserver
@@ -331,6 +334,44 @@ class TestMatmulCalibration(unittest.TestCase):
                         return_dict=True,
                     )
                 self.assertTrue(torch.isfinite(decoded.logits).all())
+
+    def test_budget_warnings_name_the_qualified_wrapper_site(self):
+        ctx = fixture_context("llama")
+        stage = dict(ctx.cfg["pipeline"][0], profile="reference_eval")
+        config = ctx.adapter.build_ptq_config(ctx, stage)
+        # Two layers share the "act_in" role name and one layer owns two sibling
+        # KV sites, so only the qualified path distinguishes the warning sites.
+        sites = {
+            "model.layers.0.self_attn.q_proj.act_in": MSEMatMulObserver,
+            "model.layers.1.self_attn.q_proj.act_in": MSEMatMulObserver,
+            "model.layers.0.self_attn.present_key": MSEBatchedMatMulObserver,
+            "model.layers.0.self_attn.present_value": MSEBatchedMatMulObserver,
+        }
+        for site, observer_type in sites.items():
+            config.set_override(
+                site,
+                affine(INT4, observer=observer_type, num_grid=4, search_chunk_size=2),
+            )
+        prepared = prepare(ctx.model, config)
+        with _capture_budget_warnings() as caught:
+            report = ctx.adapter.calibrate_prepared_model(ctx, prepared, stage)
+        self.assertEqual(report.runtime_passes, 2)
+        budget_messages = [
+            str(record.message)
+            for record in caught
+            if "exceeds search_chunk_size" in str(record.message)
+        ]
+        self.assertEqual(len(budget_messages), len(sites))
+        for site in sites:
+            matches = [
+                message
+                for message in budget_messages
+                if f"Observer {site!r}: contraction extent" in message
+            ]
+            self.assertEqual(len(matches), 1, site)
+        joined = "\n".join(budget_messages)
+        for role in ("act_in", "present_key", "present_value"):
+            self.assertNotIn(f"Observer {role!r}", joined)
 
     def test_unsupported_sites_and_wrong_observer_kind_fail_before_reset_or_replay(
         self,
