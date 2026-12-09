@@ -406,6 +406,33 @@ class TestQwen3VLAdapter(unittest.TestCase):
         )
         self.assertEqual(captured["max_seq_len"], 128)
         self.assertEqual(captured["seed"], 11)
+        self.assertEqual(captured["text_format"], "raw")
+
+    def test_vlm_data_helper_passes_and_validates_text_format(self):
+        """A mixed spec forwards text_format; an unknown value is rejected."""
+        captured = {}
+
+        def fake_get_mixed_calib_inputs(**kwargs):
+            captured.update(kwargs)
+            return ["mixed"]
+
+        with patch.object(
+            vlm_data, "get_mixed_calib_inputs", fake_get_mixed_calib_inputs
+        ):
+            vlm_data.build_vlm_calibration_inputs(
+                processor=object(),
+                datasets={"wikitext2": {"n_samples": 2}},
+                text_format="chat_prefix",
+            )
+            self.assertEqual(captured["text_format"], "chat_prefix")
+            captured.clear()
+            with self.assertRaisesRegex(ValueError, "calibration.text_format"):
+                vlm_data.build_vlm_calibration_inputs(
+                    processor=object(),
+                    datasets={"wikitext2": {"n_samples": 2}},
+                    text_format="plain",
+                )
+        self.assertEqual(captured, {})
 
     def test_vlm_data_helper_defers_single_dataset_split_to_registry(self):
         """Single-dataset mode should let the registry choose its default split."""

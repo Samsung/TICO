@@ -27,7 +27,7 @@ import math
 import os
 import unittest
 from typing import cast
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import torch
 import torch.nn as nn
@@ -2216,6 +2216,12 @@ class TestCalibrationDatasetSpec(unittest.TestCase):
     """Complete, order-preserving calibration provenance for the FP-inputs
     cache fingerprint: all input forms, entry order, seed, split, filter."""
 
+    _HISTORICAL_RAW_SPEC = (
+        '{"allow_benchmark_overlap": false, '
+        '"datasets": [{"dataset": "wikitext2", "n_samples": 2}], '
+        '"seed": 42, "seq_len": null}'
+    )
+
     def test_string_forms_distinguish_datasets(self):
         """Regression: 'wikitext2:2' and 'alpaca:2' must NOT share a spec."""
         self.assertNotEqual(
@@ -2325,6 +2331,66 @@ class TestCalibrationDatasetSpec(unittest.TestCase):
         spec = GPTQStage._calibration_dataset_spec({})
         self.assertIn("vqav2", spec)
         self.assertIn("128", spec)
+
+    def test_text_format_changes_spec_only_when_not_raw(self):
+        base = {"datasets": "wikitext2:2"}
+        for config in (
+            base,
+            {**base, "text_format": None},
+            {**base, "text_format": "raw"},
+        ):
+            with self.subTest(config=config):
+                self.assertEqual(
+                    GPTQStage._calibration_dataset_spec(config),
+                    self._HISTORICAL_RAW_SPEC,
+                )
+
+        specs = {self._HISTORICAL_RAW_SPEC}
+        for text_format in ("bos", "chat_prefix"):
+            with self.subTest(text_format=text_format):
+                spec = GPTQStage._calibration_dataset_spec(
+                    {**base, "text_format": text_format}
+                )
+                self.assertEqual(json.loads(spec)["text_format"], text_format)
+                specs.add(spec)
+        self.assertEqual(len(specs), 3)
+        with self.assertRaisesRegex(ValueError, "calibration.text_format"):
+            GPTQStage._calibration_dataset_spec({**base, "text_format": "plain"})
+
+    def test_future_default_keeps_historical_raw_fingerprint_distinct(self):
+        from tico.quantization.recipes.data import dataset_config
+        from tico.quantization.recipes.stages import gptq as gptq_stage
+
+        base = {"datasets": "wikitext2:2"}
+        # Patch both the source default and the old consumer import binding.
+        # create=True also covers versions that no longer import the constant;
+        # both patches restore the original module state without reloading it.
+        with (
+            patch.object(
+                dataset_config, "DEFAULT_TEXT_CALIBRATION_FORMAT", "chat_prefix"
+            ),
+            patch.object(
+                gptq_stage,
+                "DEFAULT_TEXT_CALIBRATION_FORMAT",
+                "chat_prefix",
+                create=True,
+            ),
+        ):
+            for config in (base, {**base, "text_format": None}):
+                with self.subTest(config=config):
+                    self.assertEqual(
+                        dataset_config.validate_text_calibration_format(
+                            config.get("text_format")
+                        ),
+                        "chat_prefix",
+                    )
+                    spec = GPTQStage._calibration_dataset_spec(config)
+                    self.assertEqual(json.loads(spec).get("text_format"), "chat_prefix")
+                    self.assertNotEqual(spec, self._HISTORICAL_RAW_SPEC)
+            self.assertEqual(
+                GPTQStage._calibration_dataset_spec({**base, "text_format": "raw"}),
+                self._HISTORICAL_RAW_SPEC,
+            )
 
     def test_defaults_come_from_loader_module(self):
         """The spec defaults must mirror build_vlm_calibration_inputs()

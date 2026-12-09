@@ -188,6 +188,46 @@ Rules:
   matter.
 - Dataset-specific logic belongs in `recipes/data/`, not in config parsing.
 
+### Text window format in mixed VLM calibration
+
+Text-only entries of `calibration.datasets` (for example `wikitext2`) are random
+windows of the tokenized corpus. `calibration.text_format` selects how a window
+is presented to the model:
+
+| Value | Window content |
+|---|---|
+| `raw` (default) | Corpus tokens using the tokenizer's default special-token behavior. |
+| `bos` | BOS, then the corpus tokens. |
+| `chat_prefix` | The chat-template continuation prefix used by chat-prefix perplexity, then the corpus tokens. |
+
+`raw` preserves the historical default tokenizer call; `bos` and `chat_prefix`
+tokenize the corpus with `add_special_tokens=False`. When these calls produce
+identical corpus token streams, the same seed selects the same corpus window
+starts for every format. If the default call adds special tokens, the streams
+and their indexing may differ, so identical body start positions across formats
+are not guaranteed. Prefixed formats drop corpus tokens at the end of each
+window to keep the prefix and body within the existing sequence-length limit.
+Image-text samples always use the processor chat template and are not affected.
+A value other than the historical `raw` is part of the GPTQ FP-input cache
+fingerprint, independently of the common loader default.
+
+The common loader default remains `raw`. Only `gemma4_quantize.yaml` explicitly
+selects `chat_prefix`, based on the existing
+[Gemma4 E2B W4A16 comparison](https://github.com/Samsung/TICO/pull/1172)
+against `raw` with the same evaluator. Those results are fake-quant measurements,
+not integer-backend validation; no `bos`-calibrated quantized model was compared.
+The choice does not extend to E4B, Qwen3-VL, or the Gemma4 assistant preset.
+`chat_prefix` uses the same continuation prefix as the chat-prefix perplexity
+evaluator; this does not represent every product prompt distribution:
+
+```yaml
+calibration:
+  text_format: chat_prefix
+```
+
+The single-dataset calibration path and the Gemma4 assistant's separate
+calibration path do not read this option.
+
 ### VLM per-dataset sample selection
 
 Mixed VLM calibration entries accept a `filter` block with two independent

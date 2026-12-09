@@ -24,7 +24,9 @@ from tico.quantization.recipes.data.dataset_config import (
     DEFAULT_CALIBRATION_DATASET,
     DEFAULT_CALIBRATION_N_SAMPLES,
     DEFAULT_CALIBRATION_SEED,
+    DEFAULT_TEXT_CALIBRATION_FORMAT,
     normalize_mixed_dataset_config,
+    validate_text_calibration_format,
 )
 
 
@@ -39,6 +41,7 @@ def build_vlm_calibration_inputs(
     seed: int = DEFAULT_CALIBRATION_SEED,
     allow_benchmark_overlap: bool = False,
     allow_unregistered_dataset: bool = False,
+    text_format: str | None = DEFAULT_TEXT_CALIBRATION_FORMAT,
 ) -> list[dict]:
     """
     Build VLM calibration inputs from either one dataset or a mixed dataset set.
@@ -89,10 +92,14 @@ def build_vlm_calibration_inputs(
         allow_benchmark_overlap: Permit explicitly transductive calibration data.
         allow_unregistered_dataset: Permit calibration with a source that has no
             registered safety policy.
+        text_format: Presentation of text-only windows in mixed mode: ``raw``
+            (default), ``bos`` or ``chat_prefix``. Image-text samples always
+            use the processor chat template and are not affected.
 
     Returns:
         A list of processor output dictionaries for calibration.
     """
+    text_format = validate_text_calibration_format(text_format)
     if datasets is not None:
         dataset_config = normalize_mixed_dataset_config(datasets, n_samples)
         return get_mixed_calib_inputs(
@@ -102,6 +109,7 @@ def build_vlm_calibration_inputs(
             seed=seed,
             allow_benchmark_overlap=allow_benchmark_overlap,
             allow_unregistered_dataset=allow_unregistered_dataset,
+            text_format=text_format,
         )
 
     if dataset is not None and "," in dataset:
@@ -113,6 +121,7 @@ def build_vlm_calibration_inputs(
             seed=seed,
             allow_benchmark_overlap=allow_benchmark_overlap,
             allow_unregistered_dataset=allow_unregistered_dataset,
+            text_format=text_format,
         )
 
     return get_calib_inputs(

@@ -326,6 +326,7 @@ class Gemma4Adapter(ModelAdapter):
                 allow_unregistered_dataset=bool(
                     calib.get("allow_unregistered_dataset", False)
                 ),
+                text_format=calib.get("text_format"),
             )
         if decode_steps:
             for batch in inputs:
