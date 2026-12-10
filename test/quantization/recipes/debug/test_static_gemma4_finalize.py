@@ -17,6 +17,7 @@
 import unittest
 from types import SimpleNamespace
 from typing import Any, cast
+from unittest import mock
 
 import torch
 
@@ -255,6 +256,39 @@ class TestStaticGemma4Finalize(unittest.TestCase):
             fallback = runtime.prefill(batch)
         torch.testing.assert_close(fallback, full, atol=0, rtol=0)
         self.assert_caches_equal(runtime, expected_cache)
+
+    def test_text_prefill_matches_prefill_without_visual_tokens(self):
+        # With no visual token the fusion stage is the identity, so the text
+        # entry point must produce the same logits and persistent caches.
+        for quantized, last_token_only in ((False, False), (False, True), (True, True)):
+            with self.subTest(quantized=quantized, last_token_only=last_token_only):
+                runtime = make_runtime(quantized=quantized)
+                runtime.last_token_only_prefill = last_token_only
+                batch = make_batch(5)
+                with torch.no_grad():
+                    expected = runtime.prefill(batch)
+                    expected_cache = cache_snapshot(runtime)
+                    expected_len = runtime.past_len
+                    for cache in runtime.layer_caches:
+                        cache.past_k.zero_()
+                        cache.past_v.zero_()
+                    runtime.vision_prefill = None
+                    runtime._get_or_create_vision_prefill = mock.Mock(
+                        side_effect=AssertionError("vision must not run")
+                    )
+                    logits = runtime.prefill_text(
+                        batch["llm_input_ids"], batch["attention_mask"]
+                    )
+                torch.testing.assert_close(logits, expected, atol=0, rtol=0)
+                self.assertEqual(runtime.past_len, expected_len)
+                self.assert_caches_equal(runtime, expected_cache)
+
+    def test_text_prefill_rejects_left_padding(self):
+        runtime = make_runtime()
+        ids = torch.arange(1, 11).reshape(1, 10)
+        mask = torch.tensor([[0, 1, 1, 1, 0, 0, 0, 0, 0, 0]])
+        with self.assertRaisesRegex(ValueError, "Right padding"):
+            runtime.prefill_text(ids, mask)
 
     def test_invalid_decoder_padding_and_length_fail_before_execution(self):
         runtime = make_runtime()
