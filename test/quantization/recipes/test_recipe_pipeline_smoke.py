@@ -25,12 +25,18 @@ install_optional_dependency_stubs()
 
 import contextlib
 import io
+import sys
 import tempfile
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import patch
 
+import tico.quantization.examples.export as export_cli
+import tico.quantization.examples.quantize as quantize_cli
 import tico.quantization.recipes.runner as runner_mod
+import yaml  # type: ignore[import-untyped]
 from tico.quantization.recipes.runner import QuantizationRunner
 
 
@@ -113,4 +119,70 @@ class TestRecipePipelineSmoke(unittest.TestCase):
         self.assertIn(("stage", "second", ["sample-0"]), events)
         self.assertIn(("evaluate", "model->first->second"), events)
         self.assertIn(("export", "model->first->second"), events)
-        self.assertIn(("save", "effective_config.yaml"), events)
+        self.assertIn(("save", "effective_quantize_config.yaml"), events)
+
+    def test_stage_effective_configs_coexist(self):
+        """Both CLIs save their resolved configs without overwriting each other."""
+        events: list[Any] = []
+        adapter = SmokeAdapter(events)
+
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            patch.object(runner_mod, "resolve_adapter", return_value=adapter),
+            patch.object(export_cli, "resolve_adapter", return_value=adapter),
+            patch.object(
+                runner_mod, "get_stage", lambda name: SmokeStage(name, events)
+            ),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            output_dir = Path(tmpdir) / "output"
+            cfg: dict[str, Any] = {
+                "model": {"family": "smoke", "name_or_path": "synthetic"},
+                "runtime": {"seed": 123},
+                "pipeline": [{"name": "first"}],
+                "export": {"output_dir": str(output_dir)},
+            }
+            config_path = Path(tmpdir) / "recipe.yaml"
+            input_yaml = yaml.safe_dump(cfg)
+            config_path.write_text(input_yaml, encoding="utf-8")
+            argv = ["quantize.py", "--config", str(config_path)]
+            with patch.object(sys, "argv", argv):
+                quantize_cli.main()
+
+            quantize_path = output_dir / "effective_quantize_config.yaml"
+            quantize_yaml = quantize_path.read_bytes()
+            expected_quantize_cfg = {
+                **cfg,
+                "calibration": {
+                    "resolved_sources": [],
+                    "transductive": False,
+                    "unverified": False,
+                },
+            }
+            self.assertEqual(yaml.safe_load(quantize_yaml), expected_quantize_cfg)
+
+            argv = [
+                "export.py",
+                "--config",
+                str(config_path),
+                "--source",
+                "model",
+                "--set",
+                "runtime.seed=456",
+            ]
+            with patch.object(sys, "argv", argv):
+                export_cli.main()
+
+            export_path = output_dir / "effective_export_config.yaml"
+            expected_export_cfg = {
+                **cfg,
+                "runtime": {"seed": 456},
+                "export": {**cfg["export"], "enabled": True},
+            }
+            self.assertEqual(
+                yaml.safe_load(export_path.read_text(encoding="utf-8")),
+                expected_export_cfg,
+            )
+            self.assertEqual(quantize_path.read_bytes(), quantize_yaml)
+            self.assertEqual(set(output_dir.iterdir()), {quantize_path, export_path})
+            self.assertEqual(config_path.read_text(encoding="utf-8"), input_yaml)

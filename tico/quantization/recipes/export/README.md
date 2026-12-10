@@ -147,7 +147,8 @@ Recommended names:
 quantized_model.pt
 model.q.circle
 layer_<index>.q.circle
-effective_config.yaml
+effective_quantize_config.yaml
+effective_export_config.yaml
 export_inputs.pt
 ```
 
@@ -337,7 +338,13 @@ input generation belongs in `recipes/data/` or an adapter-specific helper.
 
 ## Effective config
 
-The runner should save `effective_config.yaml` when `export.output_dir` is set.
+When `export.output_dir` is set, the quantization runner saves
+`effective_quantize_config.yaml` and the standalone export CLI saves
+`effective_export_config.yaml`. Each contains the resolved configuration,
+including CLI overrides, so both files can coexist in the same output directory.
+Consumers of the former `effective_config.yaml` filename must select the file
+for the intended stage; no legacy copy is generated.
+
 Export helpers should not mutate the config to record paths. Instead, return
 paths when the helper's API provides them, or let the adapter record the known
 output locations in `ctx.artifacts` if needed.

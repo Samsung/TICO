@@ -424,7 +424,9 @@ class QuantizationRunner:
 
         output_dir = cfg.get("export", {}).get("output_dir")
         if output_dir:
-            save_effective_config(Path(output_dir) / "effective_config.yaml", cfg)
+            save_effective_config(
+                Path(output_dir) / "effective_quantize_config.yaml", cfg
+            )
 
         print("Done.")
         return ctx

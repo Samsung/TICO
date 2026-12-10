@@ -67,7 +67,7 @@ subdirectory), keeping E2B artifacts separate. Eager quality evaluation uses
 | File | Description |
 |---|---|
 | `quantized_model.pt` | PTQ-wrapped model checkpoint after GPTQ and PTQ: float32 weights plus frozen observer qparams. Input of `export --checkpoint`. |
-| `effective_config.yaml` | Resolved configuration of the quantize run (`gemma4_quantize.yaml` plus CLI overrides). |
+| `effective_quantize_config.yaml` | Resolved configuration of the quantize run (`gemma4_quantize.yaml` plus CLI overrides). |
 | `circle_layers/` | Export output directory, described below. |
 
 ## `circle_layers/`: text pipeline (E2B example)
@@ -343,7 +343,7 @@ come from the loaded model rather than the E2B example values below.
 | `vision_context.pt` | Raw external context for the encoder stack or each split encoder layer: additive `attention_mask` `(1, 1, 2520, 2520)` and RoPE `cos`/`sin` `(1, 2520, 64)`. Stored once instead of embedded in encoder graphs. |
 | `vision_pipeline.json` | Split pipeline manifest: granularity, stage order, layer metadata, tensor shapes/dtypes, boundary observer/qparam contracts, and the `vision_context.pt` reference. |
 | `vision_profile.json` | Static image profile `e2b_66x36_264`: 1056x576 image, 36x66 patch grid, 2520 patches (2376 valid plus 144 padding), 264 visual tokens, and the `image_position_ids` hash. |
-| `effective_config.yaml` | Resolved configuration of the export run (`gemma4_export.yaml` plus `--checkpoint` and `--model`). |
+| `effective_export_config.yaml` | Resolved configuration of the export run (`gemma4_export.yaml` plus `--checkpoint` and `--model`). |
 
 `encoder` writes exactly the four vision Circle files `vision_patch_embedder`,
 `vision_encoder`, `vision_pooler`, and `vision_post_projection`, plus the context

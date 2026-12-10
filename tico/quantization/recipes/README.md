@@ -129,7 +129,7 @@ examples/quantize.py
        │    └─ get_stage(stage_cfg["name"]).run(ctx, stage_cfg)
        ├─ adapter.evaluate(ctx)
        ├─ adapter.export(ctx)
-       └─ save effective_config.yaml
+       └─ save effective_quantize_config.yaml
 ```
 
 Before loading the model, the runner checks every pipeline entry and resolves
@@ -296,7 +296,9 @@ for preset names and examples.
 
 ## Runtime and artifact conventions
 
-- Always save `effective_config.yaml` when `export.output_dir` is set.
+- When `export.output_dir` is set, quantization saves
+  `effective_quantize_config.yaml` and standalone export saves
+  `effective_export_config.yaml`.
 - Do not store secrets or personal paths in committed configs.
 - Prefer explicit `runtime.seed` in every config.
 - Prefer small `*_ptq_only.yaml` or `*_smoke.yaml` configs for CI.
@@ -310,7 +312,8 @@ Before merging a new adapter, stage, or public config:
 
 - The new code imports without downloading a model.
 - A small config can run with `calibration.n_samples=1`.
-- The full pipeline saves `effective_config.yaml` when export is enabled.
+- The full pipeline saves `effective_quantize_config.yaml` when an output
+  directory is provided.
 - No example imports another example.
 - New logic is covered by at least one unit test or integration smoke test.
 - Legacy scripts, if kept, are deprecation wrappers only.
