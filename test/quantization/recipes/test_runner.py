@@ -126,7 +126,7 @@ class TestQuantizationRunner(unittest.TestCase):
                 "stage:ptq",
                 "evaluate",
                 "export",
-                "save:effective_config.yaml",
+                "save:effective_quantize_config.yaml",
             ],
         )
 

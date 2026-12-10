@@ -169,7 +169,7 @@ def main() -> None:
 
     output_dir = cfg.get("export", {}).get("output_dir")
     if output_dir:
-        save_effective_config(Path(output_dir) / "effective_config.yaml", cfg)
+        save_effective_config(Path(output_dir) / "effective_export_config.yaml", cfg)
 
     print("Done.")
 

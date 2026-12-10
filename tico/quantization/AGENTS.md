@@ -158,7 +158,7 @@ non-target observers, and those separate workflow paths when the handoff changes
 Use the centralized policy in `recipes/data/dataset_usage.py`; a split named `train`
 is not by itself proof that a dataset is calibration-safe. Preserve role validation
 before model loading or data downloads, and preserve resolved source provenance in
-`effective_config.yaml`.
+`effective_quantize_config.yaml`.
 
 Do not enable `calibration.allow_benchmark_overlap` or
 `calibration.allow_unregistered_dataset` automatically to bypass errors or improve

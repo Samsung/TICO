@@ -1116,8 +1116,9 @@ export:
 
 Rules:
 
-- `effective_config.yaml` should be saved under `output_dir` when export is
-  enabled or an output directory is provided.
+- When `output_dir` is provided, quantization saves
+  `effective_quantize_config.yaml` and standalone export saves
+  `effective_export_config.yaml` there, including CLI overrides.
 - Use relative paths in committed configs.
 - Artifact names should be stable and lower snake case.
 - Export implementation belongs in `recipes/export/` and adapter orchestration.
