@@ -55,9 +55,10 @@ output[b,i,h]  = Σ_j weight[b,h,i,j] * value[b,j,h // G]
 ```
 
 `key_valid` may be a runtime input or a constant operand; a producer omits it
-when every key is valid. A query row with no attendable key produces zeros. The band is static, so a
-backend can drop excluded key blocks at compile time; only the per-key
-`key_valid` vector is data-dependent.
+when every key is valid. A query row with no attendable key has an unspecified
+output: a backend may produce any value, and a producer must not rely on it.
+The band is static, so a backend can drop excluded key blocks at compile time;
+only the per-key `key_valid` vector is data-dependent.
 
 Typical configurations:
 

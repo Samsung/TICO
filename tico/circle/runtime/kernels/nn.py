@@ -713,7 +713,7 @@ def _sdpa(ctx: KernelContext) -> tuple[np.ndarray, ...]:
     peak = np.where(np.isfinite(peak), peak, 0.0)
     weights = np.where(allowed, np.exp(logits - peak), 0.0)
     total = weights.sum(axis=-1, keepdims=True)
-    # A row without any attendable key is defined as zeros.
+    # A row without any attendable key is unspecified; zeros avoid 0/0.
     weights = np.divide(weights, total, out=np.zeros_like(weights), where=total > 0)
     result = np.matmul(weights, value_h).transpose(0, 2, 1, 3)
     return (np.ascontiguousarray(result).astype(value.dtype),)

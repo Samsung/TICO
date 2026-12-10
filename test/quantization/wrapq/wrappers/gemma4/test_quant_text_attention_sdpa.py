@@ -114,7 +114,7 @@ class TestGemma4TextAttentionSDPALayout(unittest.TestCase):
             _make_text_config(), 0, seq_len=6, attention_mask=keep
         )
         # Query 0 has no attendable key: the reference yields a uniform row
-        # over fill values, SDPA defines zeros. Compare the defined rows.
+        # over fill values, SDPA leaves it unspecified. Compare the defined rows.
         torch.testing.assert_close(
             actual[0][:, 1:], expected[0][:, 1:], atol=1e-5, rtol=1e-5
         )

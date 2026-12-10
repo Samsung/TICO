@@ -1156,7 +1156,8 @@ def sdpa_reference(
     - ``j > i + diagonal_offset - window`` (when ``window > 0``).
 
     Scores are saturated to ``[-logits_absmax, logits_absmax]`` when
-    ``logits_absmax > 0``. A query row without any attendable key yields zeros.
+    ``logits_absmax > 0``. The output of a query row without any attendable key is unspecified
+    by the operator; this reference yields zeros.
     """
     if query.dim() != 4 or key.dim() != 4 or value.dim() != 4:
         raise RuntimeError("SDPA query, key and value must be rank-4 tensors.")
@@ -1212,7 +1213,8 @@ def sdpa_reference(
         allowed = allowed & (key_valid != 0).reshape(batch, 1, 1, kv_len)
 
     weights = torch.softmax(logits.masked_fill(~allowed, float("-inf")), dim=-1)
-    # A fully masked row is NaN after softmax; the contract defines it as zeros.
+    # A fully masked row is NaN after softmax. The contract leaves it
+    # unspecified; zeros keep NaN out of downstream consumers.
     weights = weights.masked_fill(~allowed, 0.0)
     output = (weights @ value_h).permute(0, 2, 1, 3)
     return output.to(value.dtype).contiguous()
