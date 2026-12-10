@@ -187,7 +187,7 @@ class _MatMulObserverBase(DatasetMSEObserver):
         if contraction > self.search_chunk_size and not self._warned_small_budget:
             self._warned_small_budget = True
             warnings.warn(
-                f"Observer {self.name!r}: contraction extent {contraction} exceeds "
+                f"Observer {self.diagnostic_name!r}: contraction extent {contraction} exceeds "
                 f"search_chunk_size={self.search_chunk_size}. This can increase "
                 "residual recomputation and small FP64 matmul calls. Increase "
                 "search_chunk_size to avoid the tiled fallback.",

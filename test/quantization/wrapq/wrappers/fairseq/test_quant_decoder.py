@@ -14,16 +14,24 @@
 
 import unittest
 from typing import Dict, Optional
+from unittest.mock import patch
 
 import torch
 import torch.nn as nn
 from tico.quantization.config.ptq import PTQConfig
+from tico.quantization.config.specs import affine
 
+from tico.quantization.wrapq.dtypes import DType
 from tico.quantization.wrapq.mode import Mode
+from tico.quantization.wrapq.observers.mse_matmul import MSEMatMulObserver
+from tico.quantization.wrapq.wrap_helper import PTQWrapHelper
+from tico.quantization.wrapq.wrappers import registry
 from tico.quantization.wrapq.wrappers.fairseq.quant_decoder import QuantFairseqDecoder
 from tico.quantization.wrapq.wrappers.fairseq.quant_decoder_layer import (
     QuantFairseqDecoderLayer,
 )
+from tico.quantization.wrapq.wrappers.nn.quant_linear import QuantLinear
+from tico.quantization.wrapq.wrappers.ptq_wrapper import PTQWrapper
 from tico.quantization.wrapq.wrappers.quant_module_base import QuantModuleBase
 from tico.quantization.wrapq.wrappers.registry import register
 
@@ -217,6 +225,34 @@ class TestQuantFairseqDecoder(unittest.TestCase):
         enc_kpm = torch.zeros(self.B, self.S, dtype=torch.bool)
         enc_dict = {"encoder_out": [enc_out], "encoder_padding_mask": [enc_kpm]}
         return prev, enc_dict
+
+    def test_public_wrap_publishes_literal_observer_override_path(self):
+        path = "layers.0.self_attn.q_proj.act_in"
+        config = PTQConfig()
+        config.set_override(
+            path,
+            affine(DType.uint(8), observer=MSEMatMulObserver, search_chunk_size=17),
+        )
+        fp = DummyFPDecoder(
+            vocab_size=8, embed_dim=8, num_layers=1, max_target_positions=4
+        )
+        registry.lookup(nn.Linear)
+        with patch.dict(registry._WRAPPERS, {DummyFPDecoder: QuantFairseqDecoder}):
+            wrapped = PTQWrapHelper().wrap_supported(fp.eval(), config)
+        assert isinstance(wrapped, PTQWrapper)
+        decoder = wrapped.wrapped
+        assert isinstance(decoder, QuantFairseqDecoder)
+        layer = decoder.layers[0]
+        assert isinstance(layer, PTQWrapper)
+        decoder_layer = layer.wrapped
+        assert isinstance(decoder_layer, QuantFairseqDecoderLayer)
+        projection = decoder_layer.self_attn.q_proj.wrapped
+        assert isinstance(projection, QuantLinear)
+        observer = projection.obs_act_in
+        assert isinstance(observer, MSEMatMulObserver)
+        self.assertEqual(observer.search_chunk_size, 17)
+        self.assertEqual(observer.name, "act_in")
+        self.assertEqual(observer.config_path, "layers.0.self_attn.q_proj.act_in")
 
     # 1) forward() produces logits (B,T,V) and extra dict with attn/inner_states
     def test_forward_logits_and_extra(self):

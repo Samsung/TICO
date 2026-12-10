@@ -553,6 +553,24 @@ sequence length (past and current tokens). Smaller budgets still use bounded
 scoring. Each observer emits a `UserWarning` on the first over-budget contraction
 during scoring in a calibration cycle, and `reset()` clears that warning state.
 
+Warnings identify the observer's configuration override address, for example
+`model.layers.1.self_attn.q_proj.act_in`. This path is relative to the `PTQConfig`
+supplied to `prepare()` or `PTQWrapHelper.wrap_supported()`. A selected subtree
+config supplied as a new root starts a new coordinate system; a single root
+Linear's input observer is simply `act_in`. Use the address with
+`PTQConfig.set_override()` to add or edit the observer policy, including when it
+currently inherits defaults. When changing a budget, retain the intended
+observer, dtype and other policy options in that override.
+
+The address belongs to the observer's configuration owner, which can differ
+from an observation delivery site or Python module registration path. Raw
+observers and low-level wrappers constructed without a bound configuration
+scope use the local observer name instead. Diagnostic metadata is separate from
+numerical policy, `fp_name`, and runtime cache identity; it is excluded from
+effective configuration, policy signatures and state dicts. Loading a state
+dict retains the destination observer's configuration address. Older whole-module
+objects without the metadata also use the local-name fallback.
+
 `search_chunk_size` limits the element count of each newly allocated scoring
 work tensor. Borrowed inputs and existing candidate/statistic buffers are
 excluded from this limit. Multiple work tensors can coexist, so peak memory in

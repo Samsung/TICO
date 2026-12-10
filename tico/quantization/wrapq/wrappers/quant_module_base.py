@@ -443,6 +443,8 @@ class QuantModuleBase(nn.Module, ABC):
         the MX observer.
         """
         _UNSPEC: Any = object()
+        config_path = self.qcfg._observer_config_path(name)
+        diagnostic_name = name if config_path is None else config_path
 
         wrapper_defaults = default_kwargs.copy()
         role_cfg = self.qcfg.get_role_kwargs(name).copy()
@@ -464,7 +466,9 @@ class QuantModuleBase(nn.Module, ABC):
         obs_cls = pick3(user_observer, wrapper_observer, role_observer)
 
         if obs_cls is _UNSPEC:
-            raise ValueError(f"No observer class configured for observer {name!r}.")
+            raise ValueError(
+                f"No observer class configured for observer {diagnostic_name!r}."
+            )
 
         obs_type = cast(type[ObserverBase], obs_cls)
 
@@ -490,7 +494,7 @@ class QuantModuleBase(nn.Module, ABC):
 
             if dtype_is_unsigned(final_dtype) and final_qscheme.is_symmetric():
                 raise ValueError(
-                    f"Invalid quantization config for observer {name!r}: unsigned "
+                    f"Invalid quantization config for observer {diagnostic_name!r}: unsigned "
                     f"dtype {final_dtype!r} cannot be paired with symmetric "
                     f"qscheme {final_qscheme!r}."
                 )
@@ -524,7 +528,7 @@ class QuantModuleBase(nn.Module, ABC):
         } and not getattr(obs_type, "supports_attention_mask", True):
             if user_observer is not _UNSPEC:
                 raise ValueError(
-                    f"Observer {obs_type.__name__} does not support attention mask site {name!r}."
+                    f"Observer {obs_type.__name__} does not support attention mask site {diagnostic_name!r}."
                 )
             obs_type = MinMaxObserver
             final_kw = {
@@ -533,7 +537,9 @@ class QuantModuleBase(nn.Module, ABC):
                 if key in {"dtype", "qscheme", "channel_axis"}
             }
 
-        return obs_type(**final_kw, name=name)
+        observer = obs_type(**final_kw, name=name)
+        observer.config_path = config_path
+        return observer
 
     def extra_repr(self) -> str:
         return f"mode={self._mode.name.lower()}"

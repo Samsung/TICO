@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from copy import deepcopy
+from copy import copy, deepcopy
 from dataclasses import dataclass, field
 from typing import (
     Any,
@@ -247,8 +247,22 @@ class PTQConfig(BaseConfig):
     strict_wrap: bool = True
     attention_mask_fill_value: float = -120.0
 
+    def _with_root_scope(self) -> "PTQConfig":
+        """Bind a new wrapping coordinate system without copying model_args."""
+        view = copy(self)
+        view._diagnostic_scope = ()
+        return view
+
+    def _observer_config_path(self, name: str) -> Optional[str]:
+        """Return an override address only when configuration ancestry is known."""
+        scope = getattr(self, "_diagnostic_scope", None)
+        return None if scope is None else ".".join((*scope, name))
+
     def __post_init__(self) -> None:
         """Normalize path-based overrides and validate override leaves."""
+        # Not a dataclass field: exclude diagnostics from constructor options,
+        # equality and dataclasses.asdict().
+        self._diagnostic_scope: Optional[tuple[str, ...]] = None
         self.normalize_overrides()
 
     @property
@@ -326,7 +340,7 @@ class PTQConfig(BaseConfig):
         else:
             sub_overrides = {}
 
-        return PTQConfig(
+        child = PTQConfig(
             activation=self.activation,
             weight=self.weight,
             overrides=sub_overrides,
@@ -334,6 +348,11 @@ class PTQConfig(BaseConfig):
             strict_wrap=self.strict_wrap,
             attention_mask_fill_value=self.attention_mask_fill_value,
         )
+        parent_scope = getattr(self, "_diagnostic_scope", None)
+        child._diagnostic_scope = (
+            None if parent_scope is None else (*parent_scope, scope)
+        )
+        return child
 
     def __repr__(self) -> str:
         return (

@@ -175,6 +175,20 @@ class TestMatmulCalibration(unittest.TestCase):
                     for module in prepared.modules()
                     if isinstance(module, QuantLlamaAttention)
                 )
+                q_proj_input = attention.q_proj.get_observer("act_in")
+                assert q_proj_input is not None
+                self.assertEqual(
+                    q_proj_input.config_path,
+                    "model.layers.0.self_attn.q_proj.act_in",
+                )
+                self.assertEqual(
+                    attention.obs_present_key.config_path,
+                    "model.layers.0.self_attn.present_key",
+                )
+                self.assertEqual(
+                    attention.obs_present_value.config_path,
+                    "model.layers.0.self_attn.present_value",
+                )
                 pending_queries, pending_probabilities = [], []
                 original_rope, original_fq = attention._apply_rope, attention._fq
 
