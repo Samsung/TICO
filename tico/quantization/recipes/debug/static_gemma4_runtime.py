@@ -398,8 +398,15 @@ class StaticGemma4Runtime:
         ple_prefill_split: bool = False,
         text_artifacts: Optional[str] = None,
         decode_kv_policy: Optional[str] = None,
+        quantized_model: Optional[nn.Module] = None,
     ):
-        """Create an NPU-profile runtime; ``rope="hf"`` is an explicit override."""
+        """Create an NPU-profile runtime; ``rope="hf"`` is an explicit override.
+
+        ``quantized_model`` supplies an already prepared or frozen Gemma4 wrapper
+        whose floating-point module is ``model``. The runtime then executes that
+        wrapper as is (no re-wrapping, no observer or qparam changes) and rejects
+        a wrapper whose RoPE convention differs from ``rope``.
+        """
         layout.validate()
         if type(last_token_only_prefill) is not bool:
             raise ValueError("last_token_only_prefill must be a boolean.")
@@ -453,15 +460,36 @@ class StaticGemma4Runtime:
         self.rope_convention = get_gemma4_text_attention_options(qcfg).rope
         # Keep runtime-created masks aligned with the PTQ/export ABI.
         self.attention_mask_fill_value = float(qcfg.attention_mask_fill_value)
-        # Runtime simulation must stay in NO_QUANT mode until a calibrated
-        # checkpoint is supplied. This matches the floating-point Circle
-        # export path and keeps as_export_module() available.
-        self.qmodel = (
-            PTQWrapHelper(strict_wrap=True)
-            .wrap_supported(model, qcfg)
-            .to(self.device)
-            .eval()
-        )
+        if quantized_model is None:
+            # Without a calibrated checkpoint the simulation stays in NO_QUANT
+            # mode. This matches the floating-point Circle export path and
+            # keeps as_export_module() available.
+            self.qmodel = (
+                PTQWrapHelper(strict_wrap=True)
+                .wrap_supported(model, qcfg)
+                .to(self.device)
+                .eval()
+            )
+        else:
+            self.qmodel = quantized_model.to(self.device).eval()
+            top: Any = getattr(self.qmodel, "wrapped", self.qmodel)
+            if getattr(top, "module", None) is not model:
+                raise ValueError(
+                    "quantized_model must wrap the supplied floating-point model."
+                )
+            attention = top.model.wrapped.language_model.wrapped.layers[
+                0
+            ].wrapped.self_attn.wrapped
+            if attention.attn_options.rope != self.rope_convention:
+                raise ValueError(
+                    "quantized_model RoPE convention "
+                    f"{attention.attn_options.rope!r} does not match "
+                    f"{self.rope_convention!r}."
+                )
+            # Masks must use the fill value the wrapper was calibrated with.
+            self.attention_mask_fill_value = float(
+                attention.qcfg.attention_mask_fill_value
+            )
 
         wrapped_top = cast(
             QuantGemma4ForConditionalGeneration,
@@ -1047,9 +1075,65 @@ class StaticGemma4Runtime:
         # they are intentionally absent from the vision-prefill runtime ABI.
         image_embeds = vision_prefill(pixel_values)
         hidden_states = self.mm_fusion(text_embeds, image_embeds)
+        return self._prefill_fused(
+            llm_input_ids,
+            batch["attention_mask"],
+            hidden_states,
+            valid_len,
+            last_token_only=last_token_only,
+            split=split,
+        )
+
+    @torch.no_grad()
+    def prefill_text(
+        self, input_ids: torch.Tensor, attention_mask: torch.Tensor
+    ) -> torch.Tensor:
+        """Run a prefill without an image and return last-valid-token logits.
+
+        Token embeddings feed the decoder directly: ``vision_prefill`` and the
+        fusion stage are not executed. Inputs use the static right-padded
+        ``[1, max_seq]`` layout, and the configured last-token-only and split
+        PLE modes apply as in :meth:`prefill`.
+        """
+        llm_input_ids = input_ids.to(self.device)
+        valid = _normalize_valid_token_mask(
+            llm_input_ids, attention_mask, pad_token_id=None, device=self.device
+        )
+        batch = cast(
+            Gemma4StaticBatch,
+            {
+                "attention_mask": attention_mask,
+                "valid_length": valid.sum().reshape(1),
+            },
+        )
+        valid_len = self._prefill_valid_length(llm_input_ids, batch)
+        return self._prefill_fused(
+            llm_input_ids,
+            attention_mask,
+            self.token_embedding(llm_input_ids),
+            valid_len,
+            last_token_only=None,
+            split=bool(
+                getattr(self, "ple_prefill_split", False)
+                and self.last_token_only_prefill
+                and self._has_split_ple()
+            ),
+        )
+
+    def _prefill_fused(
+        self,
+        llm_input_ids: torch.Tensor,
+        attention_mask: torch.Tensor,
+        hidden_states: torch.Tensor,
+        valid_len: int,
+        *,
+        last_token_only: Optional[bool],
+        split: bool,
+    ) -> torch.Tensor:
+        """Build masks, RoPE and PLE for fused decoder inputs and run prefill."""
         attention_masks, position_embeddings = self.build_prefill_masks_and_rope(
             llm_input_ids,
-            batch["attention_mask"].to(self.device),
+            attention_mask.to(self.device),
         )
 
         per_layer_inputs: Optional[torch.Tensor] | _SplitPrefillPLE
