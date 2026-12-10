@@ -273,3 +273,87 @@ class EliminateRankRoundTripRegionUnsupportedOpTest(SinglePassValueTest):
         self.assertEqual(
             num_of_ops(self.exported_program(), [torch.ops.aten.mm.default]), 1
         )
+
+
+class ExternalOperandTrailingAxisNet(torch.nn.Module):
+    """
+    A module whose region multiplies/adds external constants that broadcast
+    over the channel axis while the removed singleton axis is the last one.
+
+    This mimics a folded BatchNorm1d (`x * w[:, None] + b[None, :, None]`)
+    applied to a Conv1d output that was lifted to Conv2d.
+
+    Expected behavior of the pass:
+      - remove the source reshape from 4D to 3D
+      - reshape the external operands so that they keep the same broadcast
+        alignment against the 4D tensor
+      - keep the final weak sink reshape, but update its input
+    """
+
+    def __init__(self):
+        super().__init__()
+        self.weight = torch.nn.Parameter(torch.rand(32, 1))
+        self.bias = torch.nn.Parameter(torch.rand(1, 32, 1))
+
+    def forward(self, x):
+        x = torch.reshape(x, [1, 32, 16])
+        y = torch.mul(x, self.weight)
+        y = torch.add(self.bias, y)
+        y = torch.reshape(y, [1, 32, 16, 1])
+        return y
+
+    def get_example_inputs(self):
+        return (torch.rand([1, 32, 16, 1]),), {}
+
+
+class EliminateRankRoundTripRegionExternalOperandTest(SinglePassValueTest):
+    """
+    Test external binary operands whose broadcast alignment depends on the
+    removed singleton axis.
+    """
+
+    def test_pass(self):
+        """
+        Verify that external operands are reshaped to the 4D view instead of
+        being passed unchanged (which breaks right-aligned broadcasting).
+        """
+        self.setup(ExternalOperandTrailingAxisNet())
+        self.ep = self.ep.run_decompositions()
+        self.run_pass(ConvertLayoutOpToReshape())
+
+        self.assertEqual(num_of_ops(self.exported_program(), ops.aten.reshape), 2)
+
+        self.run_value_test(EliminateRankRoundTripRegion(enabled=True))
+
+        graph = self.exported_program().graph
+        reshapes = [
+            n
+            for n in graph.nodes
+            if n.op == "call_function" and n.target == torch.ops.aten.reshape.default
+        ]
+        # source reshape is gone; two operand reshapes and the sink remain
+        self.assertEqual(len(reshapes), 3)
+        operand_shapes = sorted(
+            list(n.args[1]) for n in reshapes if n.args[0].op == "placeholder"
+        )
+        self.assertEqual(operand_shapes, [[1, 32, 1, 1], [1, 32, 1, 1]])
+        for n in graph.nodes:
+            if n.op == "call_function" and n.target in (
+                torch.ops.aten.mul.Tensor,
+                torch.ops.aten.add.Tensor,
+            ):
+                self.assertEqual(list(n.meta["val"].shape), [1, 32, 16, 1])
+
+    def test_idempotent(self):
+        """
+        Verify that a second run leaves the rewritten graph unchanged.
+        """
+        self.setup(ExternalOperandTrailingAxisNet())
+        self.ep = self.ep.run_decompositions()
+        self.run_pass(ConvertLayoutOpToReshape())
+        self.run_value_test(EliminateRankRoundTripRegion(enabled=True))
+
+        before = [(n.op, n.target) for n in self.exported_program().graph.nodes]
+        self.run_value_test(EliminateRankRoundTripRegion(enabled=True))
+        after = [(n.op, n.target) for n in self.exported_program().graph.nodes]
+        self.assertEqual(before, after)

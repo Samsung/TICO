@@ -384,6 +384,45 @@ class EliminateRankRoundTripRegion(PassBase):
 
         return False
 
+    def _external_operand_4d_shape(
+        self, arg: torch.fx.Node, mapping: RankMapping
+    ) -> tuple[bool, list[int] | None]:
+        """
+        Decide how an external tensor operand of a binary op must be lifted.
+
+        Every region tensor satisfies `value_4d == value_3d.unsqueeze(k)` where
+        `k` is `mapping.inserted_axis_4d`. An external operand of rank `r <= 3`
+        broadcasts right-aligned against the 3D value, i.e. it occupies 3D axes
+        `3 - r .. 2`. Passed unchanged to the 4D op it would occupy 4D axes
+        `4 - r .. 3`, which is the same alignment only if the inserted axis lies
+        left of the operand (`k <= 3 - r`). Otherwise the operand must be
+        reshaped to its rank-3 padded shape with a singleton inserted at `k`.
+
+        Returns:
+            (True, None): the operand can be used unchanged.
+            (True, shape): the operand must be reshaped to the static `shape`.
+            (False, None): the operand cannot be lifted safely; the region must
+                not be rewritten.
+        """
+        val = arg.meta.get("val") if arg.meta is not None else None
+        if not isinstance(val, torch.Tensor):
+            return False, None
+
+        shape = list(val.shape)
+        rank = len(shape)
+        if rank > 3:
+            return False, None
+
+        if mapping.inserted_axis_4d <= 3 - rank:
+            return True, None
+
+        if not all(isinstance(dim, int) for dim in shape):
+            return False, None
+
+        padded = [1] * (3 - rank) + shape
+        k = mapping.inserted_axis_4d
+        return True, padded[:k] + [1] + padded[k:]
+
     def _collect_region(
         self,
         source_reshape: torch.fx.Node,
@@ -399,7 +438,8 @@ class EliminateRankRoundTripRegion(PassBase):
           2. Validate closure: every internal node must depend only on
              - the source reshape,
              - other internal nodes,
-             - or allowed external inputs.
+             - or allowed external inputs whose broadcast shape can be lifted
+               to the 4D view (see `_external_operand_4d_shape`).
 
         Weak sink reshapes are treated as region boundaries and are not required
         to be the exact inverse of the source reshape.
@@ -442,11 +482,14 @@ class EliminateRankRoundTripRegion(PassBase):
                     continue
                 if arg in internal_set:
                     continue
-                if self._is_allowed_input_dependency(
+                if not self._is_allowed_input_dependency(
                     arg, internal_set | {source_reshape}, source_reshape
                 ):
-                    continue
-                return None
+                    return None
+                # An external operand keeps its 3D broadcast shape, so it must
+                # be liftable to the 4D view of the region.
+                if not self._external_operand_4d_shape(arg, mapping)[0]:
+                    return None
 
         # Phase 3: ensure region does not leak to unsupported users except sinks.
         for node in internal_nodes:
@@ -523,12 +566,34 @@ class EliminateRankRoundTripRegion(PassBase):
         env: dict[torch.fx.Node, torch.fx.Node],
         source_reshape: torch.fx.Node,
         original_4d: torch.fx.Node,
+        mapping: RankMapping,
     ) -> torch.fx.Node:
         """
         Rewrite a binary elementwise operator.
+
+        External tensor operands are reshaped when their 3D broadcast alignment
+        would change against the 4D view of the region.
         """
-        lhs = self._map_arg(node.args[0], env, source_reshape, original_4d)
-        rhs = self._map_arg(node.args[1], env, source_reshape, original_4d)
+        operands = []
+        for arg in node.args[:2]:
+            mapped = self._map_arg(arg, env, source_reshape, original_4d)
+            if (
+                isinstance(arg, torch.fx.Node)
+                and arg is not source_reshape
+                and arg not in env
+            ):
+                liftable, shape_4d = self._external_operand_4d_shape(arg, mapping)
+                assert liftable, f"Unliftable external operand: {arg}"
+                if shape_4d is not None:
+                    mapped = create_node(
+                        graph,
+                        torch.ops.aten.reshape.default,
+                        args=(arg, shape_4d),
+                        origin=node,
+                    )
+                    set_new_meta_val(mapped)
+            operands.append(mapped)
+        lhs, rhs = operands
         assert isinstance(node.target, torch._ops.OpOverload), type(node.target)
         return create_node(
             graph,
@@ -729,7 +794,9 @@ class EliminateRankRoundTripRegion(PassBase):
             return self._rewrite_unary(graph, node, env, source_reshape, original_4d)
 
         if self._is_supported_binary(node):
-            return self._rewrite_binary(graph, node, env, source_reshape, original_4d)
+            return self._rewrite_binary(
+                graph, node, env, source_reshape, original_4d, mapping
+            )
 
         if self._is_supported_pow(node):
             return self._rewrite_pow(graph, node, env, source_reshape, original_4d)
