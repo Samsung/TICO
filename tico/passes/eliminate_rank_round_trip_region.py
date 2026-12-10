@@ -119,6 +119,8 @@ class EliminateRankRoundTripRegion(PassBase):
 
     Important behavior:
       - The source reshape must remove exactly one singleton axis.
+      - Region means must have statically True keepdim so the 3D axis mapping
+        and external operand broadcast lifting remain valid throughout.
       - Sink reshapes are treated as weak boundaries. They do not need to be the
         exact inverse of the source reshape.
       - After region rewrite, each sink reshape is updated to consume the new 4D
@@ -435,7 +437,8 @@ class EliminateRankRoundTripRegion(PassBase):
         The collection is performed in two phases:
           1. Collect candidate internal nodes and weak sink reshapes by forward
              traversal over supported nodes.
-          2. Validate closure: every internal node must depend only on
+          2. Validate rank preservation and closure: means must keep dimensions,
+             and every internal node must depend only on
              - the source reshape,
              - other internal nodes,
              - or allowed external inputs whose broadcast shape can be lifted
@@ -474,8 +477,17 @@ class EliminateRankRoundTripRegion(PassBase):
 
         internal_set = set(internal_nodes)
 
-        # Phase 2: validate input closure.
+        # Phase 2: validate rank preservation and input closure before rewriting.
         for node in internal_nodes:
+            if self._is_supported_mean(node):
+                keepdim = (
+                    node.args[2]
+                    if len(node.args) >= 3
+                    else node.kwargs.get("keepdim", False)
+                )
+                if keepdim is not True:
+                    return None
+
             tensor_inputs = self._tensor_node_inputs(node)
             for arg in tensor_inputs:
                 if arg is source_reshape:

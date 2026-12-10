@@ -12,11 +12,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import unittest
+
 import torch
 
 from tico.passes import ops
 from tico.passes.convert_layout_op_to_reshape import ConvertLayoutOpToReshape
-from tico.passes.eliminate_rank_round_trip_region import EliminateRankRoundTripRegion
+from tico.passes.eliminate_rank_round_trip_region import (
+    EliminateRankRoundTripRegion,
+    RankMapping,
+)
 
 from test.support.helper import num_of_ops
 from test.support.pass_value_test import SinglePassValueTest
@@ -351,9 +356,230 @@ class EliminateRankRoundTripRegionExternalOperandTest(SinglePassValueTest):
         self.setup(ExternalOperandTrailingAxisNet())
         self.ep = self.ep.run_decompositions()
         self.run_pass(ConvertLayoutOpToReshape())
-        self.run_value_test(EliminateRankRoundTripRegion(enabled=True))
+        graph = self.ep.graph
+        source = next(
+            n
+            for n in graph.nodes
+            if n.target == torch.ops.aten.reshape.default
+            and list(n.args[1]) == [1, 32, 16]
+        )
+        expected = self.ep.module()(*self.forward_args, **self.forward_kwargs)
+        test_pass = EliminateRankRoundTripRegion(enabled=True)
 
-        before = [(n.op, n.target) for n in self.exported_program().graph.nodes]
-        self.run_value_test(EliminateRankRoundTripRegion(enabled=True))
-        after = [(n.op, n.target) for n in self.exported_program().graph.nodes]
-        self.assertEqual(before, after)
+        self.assertTrue(test_pass.call(self.ep).modified)
+        self.assertNotIn(source, graph.nodes)
+        first_output = self.ep.module()(*self.forward_args, **self.forward_kwargs)
+        self._assert_result_equal(expected, first_output)
+
+        before = str(graph)
+        result = test_pass.call(self.ep)
+
+        self.assertFalse(result.modified)
+        self.assertEqual(before, str(graph))
+        second_output = self.ep.module()(*self.forward_args, **self.forward_kwargs)
+        self._assert_result_equal(first_output, second_output)
+
+
+class ExternalOperandMiddleAxisNet(torch.nn.Module):
+    def forward(self, x, scale):
+        y = x.reshape(2, 3, 4)
+        return (y * scale).reshape(2, 3, 1, 4)
+
+    def get_example_inputs(self):
+        return (
+            torch.arange(24, dtype=torch.float32).reshape(2, 3, 1, 4),
+            torch.arange(1, 13, dtype=torch.float32).reshape(3, 4),
+        ), {}
+
+
+class EliminateRankRoundTripRegionMiddleAxisTest(SinglePassValueTest):
+    def test_pass(self):
+        """Lift a rank-2 operand across a singleton at axis 2."""
+        mod = ExternalOperandMiddleAxisNet()
+        self.setup(mod)
+        self.ep = self.ep.run_decompositions()
+        self.run_pass(ConvertLayoutOpToReshape())
+
+        graph = self.ep.graph
+        source, sink = [
+            n for n in graph.nodes if n.target == torch.ops.aten.reshape.default
+        ]
+        x, scale = [n for n in graph.nodes if n.op == "placeholder"]
+        old_producer = sink.args[0]
+        self.assertIs(source.args[0], x)
+        self.assertEqual(list(source.args[1]), [2, 3, 4])
+        self.assertEqual(old_producer.args, (source, scale))
+        expected = mod(*self.forward_args, **self.forward_kwargs)
+        before = self.ep.module()(*self.forward_args, **self.forward_kwargs)
+        self._assert_result_equal(expected, before)
+
+        result = EliminateRankRoundTripRegion(enabled=True).call(self.ep)
+
+        self.assertTrue(result.modified)
+        actual = self.ep.module()(*self.forward_args, **self.forward_kwargs)
+        self._assert_result_equal(before, actual)
+        self.assertNotIn(source, graph.nodes)
+        self.assertNotIn(old_producer, graph.nodes)
+        self.assertIn(sink, graph.nodes)
+        operand_reshape = next(
+            n
+            for n in graph.nodes
+            if n.target == torch.ops.aten.reshape.default and n.args[0] is scale
+        )
+        self.assertEqual(list(operand_reshape.args[1]), [1, 3, 1, 4])
+        new_producer = sink.args[0]
+        self.assertEqual(new_producer.target, torch.ops.aten.mul.Tensor)
+        self.assertEqual(new_producer.args, (x, operand_reshape))
+        self.assertEqual(list(new_producer.meta["val"].shape), [2, 3, 1, 4])
+        self.assertEqual(new_producer.meta["val"].dtype, torch.float32)
+        self.assertEqual(list(sink.args[1]), [2, 3, 1, 4])
+        output = next(n for n in graph.nodes if n.op == "output")
+        self.assertEqual(output.args, ((sink,),))
+
+
+class ExternalOperandShapeTest(unittest.TestCase):
+    def test_rejects_unsupported_metadata(self):
+        """Reject high-rank, missing, and non-tensor operand metadata directly."""
+        test_pass = EliminateRankRoundTripRegion(enabled=True)
+        mapping = RankMapping({0: 0, 1: 1, 2: 2}, 3)
+        metadata_cases: tuple[dict[str, object], ...] = (
+            {"val": torch.empty(1, 2, 3, 4)},
+            {},
+            {"val": 1.0},
+        )
+        for metadata in metadata_cases:
+            with self.subTest(metadata=metadata):
+                operand = torch.fx.Graph().placeholder("operand")
+                operand.meta.update(metadata)
+                self.assertEqual(
+                    test_pass._external_operand_4d_shape(operand, mapping),
+                    (False, None),
+                )
+
+
+class ReducedRankRegion(torch.nn.Module):
+    def __init__(self, omit_keepdim=False):
+        super().__init__()
+        self.omit_keepdim = omit_keepdim
+
+    def forward(self, x, scale, bias):
+        y = x.reshape(2, 3, 4)
+        if self.omit_keepdim:
+            y = y.mean(dim=[0])
+        else:
+            y = y.mean(dim=[0], keepdim=False)
+        y = y * scale
+        if self.omit_keepdim:
+            y = y.mean(dim=[0, 1])
+        else:
+            y = y.mean(dim=[0, 1], keepdim=False)
+        y = y + bias
+        return y.reshape(1, 2, 1, 1)
+
+    def get_example_inputs(self):
+        return (
+            torch.arange(24, dtype=torch.float32).reshape(2, 3, 4, 1),
+            torch.tensor([2.0], dtype=torch.float32),
+            torch.tensor([0.25, 0.75], dtype=torch.float32).reshape(1, 2, 1),
+        ), {}
+
+
+class EliminateRankRoundTripRegionReducedRankTest(SinglePassValueTest):
+    def test_reduced_rank_region_unchanged(self):
+        for omit_keepdim in (False, True):
+            with self.subTest(omit_keepdim=omit_keepdim):
+                model = ReducedRankRegion(omit_keepdim)
+                self.setup(model)
+                self.ep = self.ep.run_decompositions()
+                self.run_pass(ConvertLayoutOpToReshape())
+                graph = self.ep.graph
+                nodes_before = list(graph.nodes)
+                graph_before = str(graph)
+                x, scale, bias, source, mean, mul, mean_1, add, sink, output = (
+                    nodes_before
+                )
+                self.assertEqual([n.op for n in (x, scale, bias)], ["placeholder"] * 3)
+                self.assertEqual(list(scale.meta["val"].shape), [1])
+                self.assertEqual(source.target, torch.ops.aten.reshape.default)
+                self.assertEqual(source.args, (x, [2, 3, 4]))
+                self.assertEqual(mean.target, torch.ops.aten.mean.dim)
+                self.assertEqual(mean_1.target, torch.ops.aten.mean.dim)
+                # Export may canonicalize explicit False to the omitted default.
+                # Inspect ATen arguments rather than infer coverage from model syntax.
+                for node in (mean, mean_1):
+                    keepdim = (
+                        node.args[2]
+                        if len(node.args) >= 3
+                        else node.kwargs.get("keepdim", False)
+                    )
+                    self.assertIs(keepdim, False)
+                self.assertEqual(mean.args[:2], (source, [0]))
+                self.assertEqual(mul.args, (mean, scale))
+                self.assertEqual(mean_1.args[:2], (mul, [0, 1]))
+                self.assertEqual(add.args, (mean_1, bias))
+                self.assertEqual(sink.target, torch.ops.aten.reshape.default)
+                self.assertEqual(sink.args, (add, [1, 2, 1, 1]))
+                self.assertEqual(output.args, ((sink,),))
+
+                expected = model(*self.forward_args, **self.forward_kwargs)
+                self.assertEqual(list(expected.shape), [1, 2, 1, 1])
+                self.assertEqual(expected.dtype, torch.float32)
+                self.assertTrue(
+                    torch.equal(expected.flatten(), torch.tensor([23.25, 23.75]))
+                )
+                before = self.ep.module()(*self.forward_args, **self.forward_kwargs)
+                self._assert_result_equal(expected, before)
+
+                result = EliminateRankRoundTripRegion(enabled=True).call(self.ep)
+
+                self.assertFalse(result.modified)
+                self.assertEqual(str(graph), graph_before)
+                self.assertEqual(list(graph.nodes), nodes_before)
+                after = self.ep.module()(*self.forward_args, **self.forward_kwargs)
+                self._assert_result_equal(expected, after)
+
+    def test_mean_keepdim_preflight(self):
+        # Exercise actual FX args/kwargs forms directly: export can normalize them.
+        cases: tuple[
+            tuple[tuple[bool | int, ...], dict[str, torch.fx.node.Argument], bool], ...
+        ] = (
+            ((), {}, False),
+            ((False,), {}, False),
+            ((), {"keepdim": False}, False),
+            ((True,), {}, True),
+            ((), {"keepdim": True}, True),
+            ((False,), {"keepdim": True}, False),
+            ((1,), {}, False),
+        )
+        for keepdim_args, kwargs, matches in cases:
+            with self.subTest(args=keepdim_args, kwargs=kwargs):
+                graph = torch.fx.Graph()
+                x = graph.placeholder("x")
+                x.meta["val"] = torch.empty(2, 3, 4, 1)
+                bias = graph.placeholder("bias")
+                bias.meta["val"] = torch.empty(1, 3, 4)
+                source = graph.call_function(
+                    torch.ops.aten.reshape.default, (x, [2, 3, 4])
+                )
+                source.meta["val"] = torch.empty(2, 3, 4)
+                mean = graph.call_function(
+                    torch.ops.aten.mean.dim, (source, [0], *keepdim_args), kwargs
+                )
+                mean.meta["val"] = (
+                    torch.empty(1, 3, 4) if matches else torch.empty(3, 4)
+                )
+                add = graph.call_function(torch.ops.aten.add.Tensor, (mean, bias))
+                add.meta["val"] = torch.empty(1, 3, 4)
+                sink = graph.call_function(
+                    torch.ops.aten.reshape.default, (add, [1, 3, 4, 1])
+                )
+                graph.output(sink)
+                before = str(graph)
+                test_pass = EliminateRankRoundTripRegion(enabled=True)
+                matched = test_pass._match_reshape_4d_to_3d(source)
+                self.assertIsNotNone(matched)
+                assert matched is not None
+                original_4d, mapping = matched
+                region = test_pass._collect_region(source, original_4d, mapping)
+                self.assertEqual(region is not None, matches)
+                self.assertEqual(str(graph), before)
