@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from typing import cast, Optional, Tuple, TYPE_CHECKING
+from typing import Any, cast, Optional, Tuple, TYPE_CHECKING
 
 import torch
 import torch.nn as nn
@@ -47,6 +47,11 @@ class QuantGemma4VisionEncoder(QuantModuleBase):
       tracing.  It reads pre-computed ``position_embeddings`` and
       ``attention_mask`` from registered buffers, avoiding any dynamic
       shape-dependent computation inside the graph.
+
+    When the layers use the ``sdpa`` attention layout, both paths hand the
+    layers a ``(B, S)`` keep vector instead of the 4-D additive mask. Padding
+    is then excluded per key only: valid patches are unchanged, while padding
+    query rows attend the valid keys and remain outputs that no consumer reads.
     """
 
     cos_table: torch.Tensor
@@ -54,6 +59,7 @@ class QuantGemma4VisionEncoder(QuantModuleBase):
     position_embeddings_cos_template: torch.Tensor
     position_embeddings_sin_template: torch.Tensor
     attention_mask_template: torch.Tensor
+    key_valid_template: Optional[torch.Tensor]
 
     def __init__(
         self,
@@ -146,6 +152,35 @@ class QuantGemma4VisionEncoder(QuantModuleBase):
         sin = torch.cat(all_sin, dim=-1).to(dtype=dtype)  # [B, S, head_dim]
         return (cos, sin)
 
+    def uses_sdpa_attention(self) -> bool:
+        """Return whether every encoder layer uses the ``sdpa`` layout."""
+        layouts = set()
+        for layer in self.layers:
+            attention = getattr(
+                getattr(getattr(layer, "wrapped", layer), "self_attn", None),
+                "wrapped",
+                None,
+            )
+            options = getattr(attention, "attn_options", None)
+            layouts.add("unrolled" if options is None else options.layout)
+        if len(layouts) > 1:
+            raise RuntimeError(
+                "Gemma4 vision encoder layers must share one attention layout, "
+                f"got {sorted(layouts)}."
+            )
+        return layouts == {"sdpa"}
+
+    @staticmethod
+    def _make_key_valid(pixel_position_ids: torch.Tensor) -> Optional[torch.Tensor]:
+        """Return the ``(B, S)`` uint8 keep vector, or ``None`` without padding.
+
+        Padding patches are marked with ``(-1, -1)`` position ids.
+        """
+        valid = pixel_position_ids[:, :, 0] >= 0
+        if bool(valid.all()):
+            return None
+        return valid.to(torch.uint8)
+
     def _make_bidirectional_mask(
         self,
         pixel_position_ids: torch.Tensor,
@@ -221,18 +256,26 @@ class QuantGemma4VisionEncoder(QuantModuleBase):
         sin = self._fq(sin, self.obs_position_sin)
         position_embeddings = (cos, sin)
 
-        # Compute bidirectional attention mask with padding support.
-        # Convert 2D boolean mask (True=valid) from the HF API to a
-        # 4D additive mask that the encoder layers expect.
-        # Use float arithmetic to avoid unsupported bitwise ops.
-        if attention_mask.ndim == 2:
-            valid = attention_mask.to(inputs_embeds.dtype)  # (B, S) 1.0 or 0.0
-            mask_2d = valid.unsqueeze(2) * valid.unsqueeze(1)  # (B, S, S)
-            fill_value = float(self.qcfg.attention_mask_fill_value)
-            attention_mask = ((1.0 - mask_2d) * fill_value).unsqueeze(1)  # (B, 1, S, S)
+        if self.uses_sdpa_attention():
+            # The fused operator consumes the keep vector itself. A 4-D
+            # additive mask is forwarded for eager evaluation only.
+            if attention_mask.ndim == 2:
+                attention_mask = attention_mask.to(torch.uint8)
+        else:
+            # Compute bidirectional attention mask with padding support.
+            # Convert 2D boolean mask (True=valid) from the HF API to a
+            # 4D additive mask that the encoder layers expect.
+            # Use float arithmetic to avoid unsupported bitwise ops.
+            if attention_mask.ndim == 2:
+                valid = attention_mask.to(inputs_embeds.dtype)  # (B, S) 1.0 or 0.0
+                mask_2d = valid.unsqueeze(2) * valid.unsqueeze(1)  # (B, S, S)
+                fill_value = float(self.qcfg.attention_mask_fill_value)
+                attention_mask = ((1.0 - mask_2d) * fill_value).unsqueeze(
+                    1
+                )  # (B, 1, S, S)
 
-        # Observe attention mask
-        attention_mask = self._fq(attention_mask, self.obs_attention_mask)
+            # Observe attention mask
+            attention_mask = self._fq(attention_mask, self.obs_attention_mask)
 
         hidden_states = self._fq(inputs_embeds, self.obs_act_in)
 
@@ -279,11 +322,16 @@ class QuantGemma4VisionEncoder(QuantModuleBase):
         )
         position_embeddings = (cos, sin)
 
-        # Precomputed attention mask.
-        attention_mask = self._fq(
-            self.attention_mask_template,
-            self.obs_attention_mask,
-        )
+        # Precomputed attention mask: a constant keep vector for the fused
+        # operator (absent when no patch is padding), an additive mask otherwise.
+        attention_mask: Optional[torch.Tensor]
+        if self.uses_sdpa_attention():
+            attention_mask = self.key_valid_template
+        else:
+            attention_mask = self._fq(
+                self.attention_mask_template,
+                self.obs_attention_mask,
+            )
 
         hidden_states = self._fq(inputs_embeds, self.obs_act_in)
 
@@ -346,11 +394,19 @@ class QuantGemma4VisionEncoder(QuantModuleBase):
         self.register_buffer("position_embeddings_cos_template", cos)
         self.register_buffer("position_embeddings_sin_template", sin)
 
-        attention_mask = self._make_bidirectional_mask(
-            pixel_position_ids,
-            dtype=cos.dtype,
-        )
-        self.register_buffer("attention_mask_template", attention_mask)
+        if self.uses_sdpa_attention():
+            self.register_buffer(
+                "key_valid_template", self._make_key_valid(pixel_position_ids)
+            )
+            for layer in self.layers:
+                encoder_layer = cast(Any, cast(PTQWrapper, layer).wrapped)
+                encoder_layer.self_attn.wrapped.prepare_static_export()
+        else:
+            attention_mask = self._make_bidirectional_mask(
+                pixel_position_ids,
+                dtype=cos.dtype,
+            )
+            self.register_buffer("attention_mask_template", attention_mask)
 
         return Gemma4VisionEncoderPrefillExportAdapter(self)
 
@@ -360,10 +416,13 @@ class QuantGemma4VisionEncoder(QuantModuleBase):
 
     def _all_observers(self) -> tuple[ObserverBase, ...]:
         """Return observers owned directly by this wrapper."""
-        return (
-            self.obs_act_in,
-            self.obs_attention_mask,
+        observers = [self.obs_act_in]
+        if not self.uses_sdpa_attention():
+            # The fused operator takes a raw keep vector, not a quantized mask.
+            observers.append(self.obs_attention_mask)
+        observers += [
             self.obs_position_cos,
             self.obs_position_sin,
             self.obs_encoder_out,
-        )
+        ]
+        return tuple(observers)

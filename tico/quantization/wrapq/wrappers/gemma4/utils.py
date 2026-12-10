@@ -944,3 +944,28 @@ def ensure_static_shape(
     actual_tuple = tuple(int(v) for v in tensor.shape)
     if actual_tuple != expected_tuple:
         raise ValueError(f"{name} expected shape {expected_tuple}, got {actual_tuple}.")
+
+
+def sdpa_logits_absmax(observer: Any, *, owner: str) -> float:
+    """Return the frozen logit range carried as the SDPA ``logits_absmax``.
+
+    SDPA saturates scores symmetrically, so an asymmetric logits grid maps to
+    the smallest symmetric range that contains it; no representable logit is
+    clipped by the operator.
+    """
+    qparams = observer.compute_qparams()
+    if qparams is None:
+        raise RuntimeError(
+            f"{owner} SDPA layout requires an affine logits observer to derive "
+            "logits_absmax."
+        )
+    scale, zero_point = qparams
+    if scale.numel() != 1:
+        raise RuntimeError(
+            f"{owner} SDPA layout requires per-tensor logits qparams; the SDPA "
+            "score range is a single scalar."
+        )
+    dtype = observer.dtype
+    zp = int(zero_point.reshape(-1)[0])
+    steps = max(abs(int(dtype.qmin) - zp), abs(int(dtype.qmax) - zp))
+    return float(scale.reshape(-1)[0]) * float(steps)

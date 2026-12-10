@@ -838,6 +838,28 @@ replaces the QK, mask-add, Softmax and PV sites with one `SDPA` custom operator
 - Export must go through `as_export_module()`, which resolves `logits_absmax`
   before tracing.
 
+`model_args.attention.prefill_layout: sdpa` fuses only the static prefill
+graph. `layout` stays `unrolled`, so calibration, eager evaluation, observers
+and the decode graph are unchanged and the `npu_export` contract still holds
+for decode. The prefill adapter then takes no `attention_mask` (pass `None`):
+causality and the sliding window are attributes and every key is valid, so
+`key_valid` is omitted.
+
+`model_args.vision.attention.layout: sdpa` selects the operator for the vision
+encoder. Vision attention is bidirectional, so padding is the only mask: the
+encoder hands its layers a `(B, S)` keep vector instead of the additive
+`(B, 1, S, S)` mask, and `obs_attention_mask` is unused. Static export bakes
+the profile's padding as a constant `key_valid` operand, omitted when the
+profile has no padding. Padding keys are excluded for every query; padding
+query rows still attend the valid keys, which only changes outputs that no
+consumer reads.
+
+Both options reuse the observers of the explicit graph. A checkpoint prepared
+and calibrated as `unrolled` can therefore switch without recalibration through
+`select_prefill_export_layout("sdpa")` on text attention and
+`select_layout("sdpa")` on vision attention; the per-layer Gemma4 export applies
+them when its `model_args` set the options above.
+
 ### LLaMA attention and cache
 
 LLaMA attention, decoder-layer, and model wrappers interpret boolean and integer

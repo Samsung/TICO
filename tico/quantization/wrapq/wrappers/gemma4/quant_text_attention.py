@@ -20,7 +20,11 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from tico.quantization.config.gemma4_attention import get_gemma4_text_attention_options
+from tico.quantization.config.gemma4_attention import (
+    AttentionLayout,
+    get_gemma4_text_attention_options,
+    with_prefill_layout,
+)
 from tico.quantization.config.ptq import ExportMode, PTQConfig
 from tico.quantization.wrapq.dtypes import INT16, UINT8
 from tico.quantization.wrapq.mode import Mode
@@ -36,6 +40,7 @@ from tico.quantization.wrapq.wrappers.gemma4.export_adapters import (
     Gemma4TextAttentionDecodeExportAdapter,
     Gemma4TextAttentionPrefillExportAdapter,
 )
+from tico.quantization.wrapq.wrappers.gemma4.utils import sdpa_logits_absmax
 from tico.quantization.wrapq.wrappers.ptq_wrapper import PTQWrapper
 from tico.quantization.wrapq.wrappers.quant_module_base import QuantModuleBase
 from tico.quantization.wrapq.wrappers.registry import try_register
@@ -63,6 +68,10 @@ class QuantGemma4TextAttention(QuantModuleBase):
       token-major Q/K/V. Only the calibrated logit range and the output grid
       are quantization state; the mask is the operator's static causal/window
       band plus an optional per-key keep vector.
+
+    ``attn_options.prefill_layout="sdpa"`` selects ``sdpa`` for the static
+    prefill export graph only: calibration, eager execution, and the decode
+    export keep ``layout``, whose observers already cover the operator.
 
     The dense Gemma4 scope supports regular K/V-owning layers, global layers where
     ``attention_k_eq_v=True``, and shared-KV consumer layers. Dynamic runtime
@@ -734,7 +743,7 @@ class QuantGemma4TextAttention(QuantModuleBase):
         for observer in self.cache_storage_observers():
             observer.require_frozen()
         self._validate_cache_conversion()
-        if self.attn_options.layout == "sdpa":
+        if self.attn_options.export_layout(mode) == "sdpa":
             # Tracing cannot read observer buffers as Python scalars, so the
             # attribute value is resolved here, before the export trace starts.
             self._sdpa_export_logits_absmax = self._sdpa_logits_absmax()
@@ -1356,28 +1365,20 @@ class QuantGemma4TextAttention(QuantModuleBase):
         return self.o_proj(attn_output), attn_weights
 
     def _sdpa_logits_absmax(self) -> float:
-        """Return the frozen logit range carried as ``logits_absmax``.
+        """Return the frozen logit range carried as ``logits_absmax``."""
+        return sdpa_logits_absmax(self.obs_logits, owner="Gemma4")
 
-        SDPA saturates scores symmetrically, so an asymmetric logits grid maps
-        to the smallest symmetric range that contains it; no representable
-        logit is clipped by the operator.
+    def select_prefill_export_layout(
+        self, prefill_layout: Optional[AttentionLayout]
+    ) -> None:
+        """Select the static prefill export layout of a prepared wrapper.
+
+        The observers calibrated for ``attn_options.layout`` cover the fused
+        operator, so a frozen checkpoint can switch its prefill graph to
+        ``"sdpa"`` without recalibration. Quantization state is not touched.
         """
-        qparams = self.obs_logits.compute_qparams()
-        if qparams is None:
-            raise RuntimeError(
-                "Gemma4 SDPA layout requires an affine logits observer to derive "
-                "logits_absmax."
-            )
-        scale, zero_point = qparams
-        if scale.numel() != 1:
-            raise RuntimeError(
-                "Gemma4 SDPA layout requires per-tensor logits qparams; the SDPA "
-                "score range is a single scalar."
-            )
-        dtype = self.obs_logits.dtype
-        zp = int(zero_point.reshape(-1)[0])
-        steps = max(abs(int(dtype.qmin) - zp), abs(int(dtype.qmax) - zp))
-        return float(scale.reshape(-1)[0]) * float(steps)
+        self.attn_options = with_prefill_layout(self.attn_options, prefill_layout)
+        self._sdpa_export_logits_absmax = None
 
     def _forward_sdpa(
         self,
@@ -1517,6 +1518,7 @@ class QuantGemma4TextAttention(QuantModuleBase):
         use_cache: bool = False,
         cache_output_mode: str = "delta",
         static_export: bool = False,
+        export_mode: Optional[ExportMode] = None,
         **kwargs,
     ):
         """Run Gemma4 text attention with selectable execution layout.
@@ -1539,6 +1541,9 @@ class QuantGemma4TextAttention(QuantModuleBase):
                 cache object.
             static_export: Enforce the configured static capacity when an
                 export adapter runs eagerly for deployment parity checks.
+            export_mode: Set by the static export adapters to select the
+                layout of that export graph (``attn_options.export_layout``).
+                ``None`` uses ``attn_options.layout``.
 
         Returns:
             ``(attn_output, attn_weights)`` and an optional third cache item when
@@ -1631,7 +1636,12 @@ class QuantGemma4TextAttention(QuantModuleBase):
             if self.store_full_length_kv and shared_kv_states is not None:
                 shared_kv_states[self.layer_type] = storage_key_value
 
-        if self.attn_options.layout == "sdpa":
+        layout = (
+            self.attn_options.layout
+            if export_mode is None
+            else self.attn_options.export_layout(export_mode)
+        )
+        if layout == "sdpa":
             attn_output, attn_weights = self._forward_sdpa(
                 query_token_major=query_token_major,
                 key_states=key_states,
@@ -1662,14 +1672,14 @@ class QuantGemma4TextAttention(QuantModuleBase):
             static_export=static_export,
         )
 
-        if self.attn_options.layout == "batched":
+        if layout == "batched":
             attn_output, attn_weights = self._forward_batched(
                 query_states=query_states,
                 key_states=key_states,
                 value_states=value_states,
                 attention_mask=attn_mask,
             )
-        elif self.attn_options.layout == "unrolled":
+        elif layout == "unrolled":
             attn_output, attn_weights = self._forward_unrolled(
                 query_states=query_states,
                 key_states=key_states,
@@ -1677,9 +1687,7 @@ class QuantGemma4TextAttention(QuantModuleBase):
                 attention_mask=attn_mask,
             )
         else:
-            raise RuntimeError(
-                f"Invalid Gemma4 attention layout: {self.attn_options.layout!r}."
-            )
+            raise RuntimeError(f"Invalid Gemma4 attention layout: {layout!r}.")
 
         if use_cache:
             return (

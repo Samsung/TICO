@@ -18,8 +18,16 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from tico.quantization.config.gemma4_attention import (
+    Gemma4VisionAttentionOptions,
+    get_gemma4_vision_attention_options,
+    validate_gemma4_vision_attention_options,
+    VisionAttentionLayout,
+)
 from tico.quantization.config.ptq import PTQConfig
+from tico.quantization.wrapq.mode import Mode
 from tico.quantization.wrapq.utils.utils import join_name
+from tico.quantization.wrapq.wrappers.gemma4.utils import sdpa_logits_absmax
 from tico.quantization.wrapq.wrappers.ptq_wrapper import PTQWrapper
 from tico.quantization.wrapq.wrappers.quant_module_base import QuantModuleBase
 from tico.quantization.wrapq.wrappers.registry import try_register
@@ -40,6 +48,12 @@ class QuantGemma4VisionAttention(QuantModuleBase):
     Dynamic image preprocessing and mask construction should stay outside this
     wrapper. The wrapper expects already static tensors, especially a fixed patch
     sequence length and precomputed 2-D vision RoPE tables.
+
+    ``model_args["vision"]["attention"]["layout"] = "sdpa"`` (opt-in) replaces
+    the QK, mask-add, Softmax, and PV sites with the fused ``SDPA`` custom
+    operator (``docs/sdpa.md``) on token-major Q/K/V. Only the calibrated logit
+    range and the output grid are then quantization state, and the mask is a
+    ``(B, S)`` keep vector that becomes the operator's ``key_valid`` input.
     """
 
     _ROPE_NDIM = 2
@@ -53,6 +67,8 @@ class QuantGemma4VisionAttention(QuantModuleBase):
     ):
         fp_attn = cast("Gemma4VisionAttention", fp_attn)
         super().__init__(qcfg, fp_name=fp_name)
+        self.attn_options = get_gemma4_vision_attention_options(self.qcfg)
+        self._sdpa_export_logits_absmax: Optional[float] = None
         self.module = fp_attn
         self.config = fp_attn.config
         self.layer_idx = fp_attn.layer_idx
@@ -148,6 +164,35 @@ class QuantGemma4VisionAttention(QuantModuleBase):
         self.obs_attn_out = mk("attn_out")
         self.obs_attn_weights = mk("attn_weights")
         self.obs_attn_out_h = mk("attn_out_h")
+
+    def __setstate__(self, state):
+        super().__setstate__(state)
+        # Full-module checkpoints pickled before the layout option existed
+        # always ran the explicit graph.
+        if "attn_options" not in state:
+            self.attn_options = Gemma4VisionAttentionOptions()
+            self._sdpa_export_logits_absmax = None
+
+    def select_layout(self, layout: VisionAttentionLayout) -> None:
+        """Select the attention layout of a prepared wrapper.
+
+        The observers calibrated for the explicit graph cover the fused
+        operator, so a frozen ``"unrolled"`` checkpoint can switch to
+        ``"sdpa"`` without recalibration. Quantization state is not touched.
+        """
+        options = Gemma4VisionAttentionOptions(layout=layout)
+        validate_gemma4_vision_attention_options(options)
+        self.attn_options = options
+        self._sdpa_export_logits_absmax = None
+
+    def prepare_static_export(self) -> None:
+        """Resolve values that the export trace cannot read from observers."""
+        if self.attn_options.layout == "sdpa" and self._mode is Mode.QUANT:
+            self._sdpa_export_logits_absmax = self._sdpa_logits_absmax()
+
+    def _sdpa_logits_absmax(self) -> float:
+        """Return the frozen logit range carried as ``logits_absmax``."""
+        return sdpa_logits_absmax(self.obs_logits, owner="Gemma4 vision")
 
     @staticmethod
     def _expand_rope_table(table: torch.Tensor) -> torch.Tensor:
@@ -435,6 +480,109 @@ class QuantGemma4VisionAttention(QuantModuleBase):
         attn_output = attn_out_h.transpose(1, 2).reshape(batch_size, q_len, -1)
         return self.o_proj(attn_output), attn_weights
 
+    def _forward_sdpa(
+        self,
+        *,
+        query_states: torch.Tensor,
+        key_states: torch.Tensor,
+        value_states: torch.Tensor,
+        attention_mask: Optional[torch.Tensor],
+    ) -> tuple[torch.Tensor, None]:
+        """Run the fused SDPA operator on token-major ``[B, S, H, D]`` tensors.
+
+        Vision attention is bidirectional, so the operator has no band. A
+        ``(B, S)`` bool/uint8 keep vector becomes ``key_valid``; a constant
+        vector is serialized as a constant operand. A floating additive mask
+        cannot be expressed by the operator: eager execution evaluates the
+        same score/softmax/PV definition with it, and tracing rejects it.
+        Attention weights are internal to the operator and are not returned.
+        """
+        batch_size, seq_len, _, _ = query_states.shape
+        if self.training and self.attention_dropout > 0.0:
+            raise RuntimeError("Gemma4 vision SDPA layout does not support dropout.")
+
+        key_valid: Optional[torch.Tensor] = None
+        additive_mask: Optional[torch.Tensor] = None
+        if attention_mask is not None:
+            if torch.is_floating_point(attention_mask):
+                if torch.compiler.is_compiling():
+                    raise RuntimeError(
+                        "Gemma4 vision SDPA layout cannot export an additive "
+                        "attention mask. Pass a (B, S) bool/uint8 keep vector "
+                        "or None."
+                    )
+                additive_mask = self._normalize_attention_mask_shape(
+                    attention_mask.to(query_states.device),
+                    q_len=seq_len,
+                    k_len=seq_len,
+                )
+            elif attention_mask.dtype not in (torch.bool, torch.uint8):
+                raise RuntimeError(
+                    "Gemma4 vision SDPA layout accepts a bool/uint8 keep vector, "
+                    f"got dtype={attention_mask.dtype}."
+                )
+            elif tuple(attention_mask.shape) != (batch_size, seq_len):
+                raise RuntimeError(
+                    "Gemma4 vision SDPA keep vector must be shaped (B, S) = "
+                    f"({batch_size}, {seq_len}), got {tuple(attention_mask.shape)}."
+                )
+            else:
+                key_valid = attention_mask.to(query_states.device)
+                if key_valid.dtype != torch.uint8:
+                    key_valid = key_valid.to(torch.uint8)
+
+        def _scores() -> torch.Tensor:
+            keys = key_states.transpose(1, 2)
+            if self.num_key_value_groups != 1:
+                keys = keys.repeat_interleave(self.num_key_value_groups, dim=1)
+            return (query_states.transpose(1, 2) @ keys.transpose(-2, -1)) * (
+                self.scaling
+            )
+
+        logits_absmax = 0.0
+        if self._mode is Mode.CALIB:
+            # Collect the score range that QUANT hands to the operator.
+            self._fq(_scores(), self.obs_logits)
+        elif self._mode is Mode.QUANT:
+            if torch.compiler.is_compiling():
+                if self._sdpa_export_logits_absmax is None:
+                    raise RuntimeError(
+                        "Gemma4 vision SDPA layout must be exported through "
+                        "as_export_module(), which resolves logits_absmax "
+                        "before tracing."
+                    )
+                logits_absmax = self._sdpa_export_logits_absmax
+            else:
+                logits_absmax = self._sdpa_logits_absmax()
+
+        if additive_mask is None:
+            attn_out = torch.ops.circle_custom.sdpa(
+                query_states,
+                key_states,
+                value_states,
+                key_valid,
+                self.scaling,
+                False,
+                0,
+                0,
+                logits_absmax,
+            )
+        else:
+            logits = _scores()
+            if logits_absmax > 0:
+                logits = logits.clamp(-logits_absmax, logits_absmax)
+            weights = torch.softmax(
+                logits + additive_mask, dim=-1, dtype=torch.float32
+            ).to(query_states.dtype)
+            values = value_states.transpose(1, 2)
+            if self.num_key_value_groups != 1:
+                values = values.repeat_interleave(self.num_key_value_groups, dim=1)
+            attn_out = (weights @ values).transpose(1, 2)
+
+        attn_out = self._fq(attn_out, self.obs_attn_out_h)
+        attn_output = attn_out.reshape(batch_size, seq_len, -1)
+        return self.o_proj(attn_output), None
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -487,7 +635,6 @@ class QuantGemma4VisionAttention(QuantModuleBase):
             self.obs_q_sin,
             self.obs_q_rot,
         )
-        query_states = query_states.transpose(1, 2)
 
         key_states = self.k_proj(hidden).view(kv_shape)
         key_states = self.k_norm(key_states)
@@ -503,10 +650,20 @@ class QuantGemma4VisionAttention(QuantModuleBase):
             self.obs_k_sin,
             self.obs_k_rot,
         )
-        key_states = key_states.transpose(1, 2)
 
         value_states = self.v_proj(hidden).view(kv_shape)
         value_states = self.v_norm(value_states)
+
+        if self.attn_options.layout == "sdpa":
+            return self._forward_sdpa(
+                query_states=query_states,
+                key_states=key_states,
+                value_states=value_states,
+                attention_mask=attention_mask,
+            )
+
+        query_states = query_states.transpose(1, 2)
+        key_states = key_states.transpose(1, 2)
         value_states = value_states.transpose(1, 2)
 
         attn_mask = self._build_attention_mask(
@@ -530,8 +687,8 @@ class QuantGemma4VisionAttention(QuantModuleBase):
         return self._runtime_observation_sources()
 
     def _all_observers(self) -> Iterable:
-        """Return observers owned directly by this wrapper."""
-        return (
+        """Return only active observers, retaining dormant module attributes."""
+        common = (
             self.obs_hidden,
             self.obs_cos,
             self.obs_sin,
@@ -549,6 +706,12 @@ class QuantGemma4VisionAttention(QuantModuleBase):
             self.obs_k_cos,
             self.obs_k_sin,
             self.obs_k_rot,
+        )
+        if self.attn_options.layout == "sdpa":
+            # Scores and weights are internal to the SDPA operator: only the
+            # logit range and the output grid are quantization state.
+            return common + (self.obs_logits, self.obs_attn_out_h)
+        return common + (
             self.obs_attn_mask,
             self.obs_logits_raw,
             self.obs_scale,

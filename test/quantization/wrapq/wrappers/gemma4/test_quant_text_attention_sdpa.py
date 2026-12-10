@@ -248,5 +248,135 @@ class TestGemma4TextAttentionSDPALayout(unittest.TestCase):
         self.assertEqual(graph.tensors[operator.inputs[3]].type, UINT8)
 
 
+def _builtin_codes(circle_model):
+    """Return the model, its main graph, and the builtin code of each operator."""
+    model = circle.Model.ModelT.InitFromPackedBuf(circle_model.circle_binary, 0)
+    graph = model.subgraphs[0]
+    codes = [model.operatorCodes[op.opcodeIndex].builtinCode for op in graph.operators]
+    return model, graph, codes
+
+
+@unittest.skipUnless(_has_gemma4(), _SKIP_MSG)
+class TestGemma4TextAttentionSDPAPrefillLayout(unittest.TestCase):
+    """``prefill_layout="sdpa"`` fuses the prefill graph and nothing else."""
+
+    SOFTMAX = circle.BuiltinOperator.BuiltinOperator.SOFTMAX
+
+    def setUp(self):
+        torch.manual_seed(1234)
+
+    @staticmethod
+    def _qcfg() -> PTQConfig:
+        return PTQConfig(
+            activation=affine(DType.int(16), qscheme=QScheme.PER_TENSOR_SYMM),
+            model_args={"attention": {"prefill_layout": "sdpa"}},
+        )
+
+    def _calibrated(self, cfg, seq_len: int):
+        """Calibrate over a cached decode step so that cache grids are frozen."""
+        from transformers.models.gemma4.modeling_gemma4 import Gemma4TextAttention
+
+        attn = QuantGemma4TextAttention(
+            Gemma4TextAttention(cfg, layer_idx=0).eval(), qcfg=self._qcfg()
+        ).eval()
+        hidden = torch.randn(1, seq_len, cfg.hidden_size)
+        rope = _rope_for_attention(attn, _rope(seq_len, attn.head_dim))
+        attn.enable_calibration()
+        with torch.no_grad():
+            attn(hidden, rope, use_cache=True)
+        attn.freeze_qparams()
+        return attn, hidden, rope
+
+    def test_layout_and_observers_stay_unrolled(self):
+        attn, _, _ = self._calibrated(_make_text_config(), 6)
+        options = attn.attn_options
+        self.assertEqual(options.layout, "unrolled")
+        self.assertEqual(options.export_layout("prefill"), "sdpa")
+        self.assertEqual(options.export_layout("decode"), "unrolled")
+        active = set(map(id, attn._all_observers()))
+        for observer in (
+            attn.obs_logits,
+            attn.obs_mask_add,
+            attn.obs_softmax,
+            attn.obs_attn_out,
+            attn.obs_attn_out_h,
+        ):
+            self.assertIn(id(observer), active)
+
+    def test_prefill_export_emits_sdpa_without_mask_input(self):
+        cfg = _make_text_config(
+            num_hidden_layers=2,
+            layer_types=["sliding_attention", "full_attention"],
+            sliding_window=3,
+        )
+        seq_len = 6
+        attn, hidden, rope = self._calibrated(cfg, seq_len)
+
+        adapter = attn.as_export_module("prefill", return_kv=False).eval()
+        model, graph, codes = _builtin_codes(
+            tico.convert(adapter, (hidden, None, rope))
+        )
+        self.assertNotIn(self.SOFTMAX, codes)
+        self.assertEqual(codes.count(CUSTOM), 1)
+        operator = graph.operators[codes.index(CUSTOM)]
+        self.assertEqual(model.operatorCodes[operator.opcodeIndex].customCode, b"SDPA")
+        self.assertEqual(operator.inputs[3], -1)
+        # hidden states and the two RoPE tables; no mask tensor.
+        self.assertEqual(len(graph.inputs), 3)
+
+        options = flexbuffers.Loads(bytearray(operator.customOptions))
+        self.assertEqual(options["causal"], True)
+        self.assertEqual(options["diagonal_offset"], 0)
+        self.assertEqual(options["window"], 3)
+        self.assertGreater(options["logits_absmax"], 0.0)
+
+    def test_decode_export_stays_unrolled(self):
+        cfg = _make_text_config()
+        attn, _, _ = self._calibrated(cfg, 6)
+        capacity = 6
+        key = torch.randn(1, cfg.num_key_value_heads, capacity - 1, cfg.head_dim)
+        mask = torch.zeros(1, 1, 1, capacity)
+
+        adapter = attn.as_export_module("decode", return_kv=True).eval()
+        _, _, codes = _builtin_codes(
+            tico.convert(
+                adapter,
+                (
+                    torch.randn(1, 1, cfg.hidden_size),
+                    mask,
+                    _rope_for_attention(attn, _rope(1, attn.head_dim)),
+                    (key, torch.randn_like(key)),
+                ),
+            )
+        )
+        self.assertNotIn(CUSTOM, codes)
+        self.assertIn(self.SOFTMAX, codes)
+
+    def test_unrolled_prefill_export_still_requires_a_mask(self):
+        from transformers.models.gemma4.modeling_gemma4 import Gemma4TextAttention
+
+        cfg = _make_text_config()
+        attn = QuantGemma4TextAttention(
+            Gemma4TextAttention(cfg, layer_idx=0).eval(), qcfg=_qcfg("unrolled")
+        ).eval()
+        adapter = attn.as_export_module("prefill")
+        with self.assertRaisesRegex(ValueError, "explicit attention_mask"):
+            adapter(
+                torch.randn(1, 4, cfg.hidden_size),
+                None,
+                _rope_for_attention(attn, _rope(4, cfg.head_dim)),
+            )
+
+    def test_prefill_layout_must_be_covered_by_layout(self):
+        from transformers.models.gemma4.modeling_gemma4 import Gemma4TextAttention
+
+        cfg = _make_text_config()
+        with self.assertRaisesRegex(ValueError, "prefill attention layout"):
+            QuantGemma4TextAttention(
+                Gemma4TextAttention(cfg, layer_idx=0).eval(),
+                qcfg=PTQConfig(model_args={"attention": {"prefill_layout": "batched"}}),
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

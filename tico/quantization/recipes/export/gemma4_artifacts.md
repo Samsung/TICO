@@ -352,6 +352,15 @@ and manifest. It does not write `vision_prefill` or `vision_encoder_layer_*`.
 changing granularity so artifacts from an earlier export do not remain beside
 the new files.
 
+With `model_args.vision.attention.layout: sdpa` the encoder stages embed the
+profile padding as a constant `key_valid` operand. They take no
+`attention_mask` input, and `vision_context.pt` and the manifest's shared
+inputs list only the RoPE tensors. Likewise, with
+`model_args.attention.prefill_layout: sdpa` the `decoder_layer_prefill_*`
+graphs take no attention mask input, while `decoder_layer_decode_*` are
+unchanged. Both options also apply to an existing quantized checkpoint at
+export time (see the WrapQ README, "Gemma4 SDPA attention layout").
+
 The four-stage execution order is:
 
 ```text
