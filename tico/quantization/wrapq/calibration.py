@@ -145,10 +145,15 @@ def observe_gradient(
 ) -> torch.Tensor:
     """Return and retain one differentiable boundary per observation occurrence.
 
-    A clone per occurrence separates branches even when their original tensor is
-    identical. Existing connectivity is preserved; a local leaf starts the graph
-    only for floating activations with no upstream graph. Version checks reject
-    boundary mutation before differentiation and before each detached delivery.
+    A clone isolates storage from x and separates branches even for identical
+    inputs. Existing connectivity is preserved; a local leaf starts the graph only
+    for floating activations with no upstream graph. The boundary and its storage
+    aliases must not be mutated while the event is active, even under no_grad().
+    The runner compares autograd version counters before differentiation and
+    immediately before each delivery. Counter-bypassing writes are unsupported and
+    can escape detection; native autograd errors may occur first. Delivery borrows
+    a detached view, not an immutable copy: statistics hooks must not mutate it or
+    retain the payload/context. See the WrapQ README for the full mutation contract.
     All ownership ends with the current sample, including on failure.
     """
     session = _gradient_session.get()

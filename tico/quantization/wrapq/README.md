@@ -528,21 +528,46 @@ clipping thresholds. Loss reduction therefore determines sample weighting. The
 [executable example](./examples/calibrate_gradient_synthetic.py) deliberately uses
 a sum-reduced squared loss so uneven batch sizes do not reweight elements.
 
-Each runtime observation creates a distinct value-preserving differentiable
+Each runtime observation creates a distinct value-preserving differentiable clone
 boundary returned to its downstream computation. Reusing the exact same input in
 two branches creates two targets, so `left.sum() + 3 * right.sum()` delivers
 individual gradients 1 and 3. Boundaries preserve an existing upstream graph, so
 chained observations receive all downstream contributions. Without an existing
 floating graph, a local proxy starts one without mutating caller inputs or
-parameter flags. The runner retains each per-occurrence boundary, checks its
-version before differentiation, computes all event gradients for that callback,
-and checks each boundary again immediately before delivering its detached pair
-once. Changed boundaries raise a mutation error rather than delivering modified
-activations. The delivered activation is a borrowed detached view of the boundary;
-observers must not modify it. Missing/disconnected gradients are errors, distinct
-from numerical zeros.
+parameter flags. The per-occurrence clone isolates the boundary from the original
+input's storage: later mutation of the original input does not change the retained
+observation. Missing/disconnected gradients are errors, distinct from numerical
+zeros.
 Events bind observer, active step, site and execution occurrence. They never
 match by shape or tensor identity, and no capture/replay gradient cache exists.
+
+During a gradient collection step, the returned boundary and aliases sharing its
+storage must not be modified in place while its calibration event is active.
+This applies to model operations, forward/loss callbacks, backward hooks and
+observer statistics hooks. Use out-of-place downstream operations when an
+operation would otherwise overwrite the boundary. `torch.no_grad()` does not
+make boundary mutation supported; ordinary in-place writes under `no_grad()` can
+still advance the autograd version counter.
+
+The runner compares each retained boundary's autograd version counter before
+differentiation, computes all event gradients for that callback, and compares the
+counter again immediately before delivering that event's detached observation.
+Mutations detected through this counter raise an error before differentiation or
+before delivery of the affected event. These checks are not a general
+storage-integrity check and do not guarantee detection of every possible write.
+Writes through `.data`, raw storage or custom kernels/direct memory access that
+do not advance the relevant boundary version counter can bypass detection. Such
+writes are unsupported and must not target the boundary or its storage-sharing
+aliases. Some forbidden operations can fail earlier with a native PyTorch
+autograd error, before TICO's explicit version check runs; mutation failures do
+not always produce TICO's custom mutation message.
+
+The activation delivered to the observer is a borrowed detached view of the
+retained boundary. A detached tensor is not an immutable copy. Statistics hooks
+must not mutate this activation or retain the observation payload/context.
+A later-event failure does not roll back observations already delivered earlier
+in the sample. Collection is invalidated and requires a complete fresh
+calibration cycle before freezing or conversion.
 
 FP64 operands are formed before weighted products/reductions, accumulation is
 chunk bounded, and exact-zero activation mass is tracked separately under the
