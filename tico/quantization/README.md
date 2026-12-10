@@ -17,7 +17,7 @@ contracts are documented in [WrapQ](./wrapq/README.md).
       configuration. This involves setting up necessary observers or hooks, and may
       optionally use example inputs (provided as separate positional and keyword
       arguments), which is particularly useful for activation quantization.
-  - `calibrate(prepared, *, data_factory, forward_fn) -> CalibrationReport`
+  - `calibrate(prepared, *, data_factory, forward_fn, loss_fn=None) -> CalibrationReport`
     - Runs fresh ordered collection on a WrapQ/PTQ prepared model, retaining its
       `tico_quantizer` handle. The caller supplies replayable data and model
       invocation; see [Calibration runner](#calibration-runner). Collection does
@@ -101,18 +101,20 @@ for readiness and failure behavior. For weight reconstruction with GPTQ, use the
 
 ### Calibration runner
 
-`calibrate(prepared, *, data_factory, forward_fn)` supports models prepared with
+`calibrate(prepared, *, data_factory, forward_fn, loss_fn=None)` supports models prepared with
 `PTQConfig`. It rejects unprepared and converted models and other quantizer
 backends, including `GPTQQuantizer`. PTQ with imported GPTQ weight qparams remains
 supported. The model stays in calibration mode, its training/evaluation flags are
-preserved, and callbacks run under `torch.no_grad()`.
+preserved. Ordinary passes run under `torch.no_grad()`; only a pass with an
+active gradient-requiring step enables autograd.
 
 `data_factory()` returns an iterable for one complete runtime collection pass.
 `forward_fn(prepared, sample)` invokes the prepared model for one yielded item;
-its return value is ignored. A sample is opaque: the callback handles positional
+its return value is ignored on ordinary passes. On gradient passes, the runner
+passes that value to `loss_fn(outputs, sample)`. A sample is opaque: the callback handles positional
 or keyword arguments, preprocessing, device placement, and any model-specific
 prefill/decode work. One callback may invoke the model several times. The runner
-retains no batches or outputs and does not materialize the iterable.
+retains no batches or outputs between callbacks and does not materialize the iterable.
 
 Each invocation starts a **fresh numerical collection cycle** for participating,
 unfrozen, unlocked observers. Previous manual or runner statistics are replaced.
@@ -172,8 +174,9 @@ restoration retains its existing reset/recalibration requirements.
 
 The runner requires a fixed, declared observer/source inventory. Lazy sites such
 as decomposed Conv3D are unsupported and retain their manual workflow. Steps
-requiring gradients or context absent from their actual source delivery path
-reject before collection. Dataset-wide observers such as `dataset_mse` and `mse_octav` declare their
+requiring gradient delivery or context absent from their declared source path
+reject before collection. See [gradient calibration](#gradient-calibration) for
+the supported loss and activation contract. Dataset-wide observers such as `dataset_mse` and `mse_octav` declare their
 additional passes through this same protocol; see the
 [WrapQ observer guide](./wrapq/README.md#dataset-wide-octav-calibration) for OCTAV
 selection, supported policies, and numerical approximations.
@@ -196,6 +199,57 @@ For a runnable local example, use:
 ```bash
 python -m tico.quantization.wrapq.examples.calibrate_synthetic
 ```
+
+### Gradient calibration
+
+Pass `loss_fn` when pending collection needs gradients:
+
+```python
+report = calibrate(
+    prepared,
+    data_factory=make_calibration_data,
+    forward_fn=lambda prepared, sample: prepared(sample["inputs"]),
+    loss_fn=lambda outputs, sample: (outputs - sample["targets"]).square().sum(),
+)
+```
+
+`loss_fn(outputs, sample)` must return one finite, real floating scalar tensor
+connected to every executed gradient observation. Callbacks return outputs and
+losses; the runner computes gradients with `torch.autograd.grad`. Callbacks must
+not call backward, update parameters, or perform optimizer steps. The runner does
+not invent a loss or call `loss_fn` on ordinary passes. Existing callbacks that
+return `None` remain valid when no active step needs gradients. Missing losses,
+unsupported sources and active outer `torch.inference_mode()` reject before
+statistics reset or data access. An outer `torch.no_grad()` is supported.
+Disconnected observations raise an error; connected numerical zero gradients
+are valid. Failed collection blocks conversion until a fresh complete retry.
+
+The supported path is per-tensor affine floating activations at `QuantLinear`
+input and output sites through `_fq`. Frozen model parameters and floating
+inputs without `requires_grad` are supported without changing their flags or
+buffers. Parameters, pre-existing parameter/input `.grad` buffers and module
+training flags remain unchanged. Static weight/bias gradient collection,
+per-channel gradient activations, other undeclared wrapper paths, inference mode,
+checkpoint recomputation, distributed and higher-order gradients are unsupported.
+Callbacks that sever a graph or replay nondifferentiable decode/cache operations
+must provide a supported connected computation instead.
+
+`MSEGradOCTAVObserver` is explicitly experimental and requires
+`experimental=True`; it is never selected by default. See its
+[objective and numerical contract](./wrapq/README.md#experimental-gradient-weighted-octav).
+Loss reduction controls sample weighting: deliberately use `.sum()` for equal
+per-element weighting across uneven batches. A batch mean would change the
+objective by scaling each batch's gradients inversely with its size.
+
+Run a complete synthetic Linear example without downloads:
+
+```bash
+python -m tico.quantization.wrapq.examples.calibrate_gradient_synthetic
+```
+
+Built-in Llama, Gemma4 and Qwen recipe adapters do not provide loss-ready outputs
+and `loss_fn` integration. YAML observer selection alone does not make their
+pipelines gradient-capable; use the public Python API at supported sites.
 
 ### Quantization conversion and Circle export
 

@@ -33,7 +33,7 @@ def make_calibration_data():
 
 
 def run_calibration_sample(prepared, sample):
-    """The callback owns unpacking and invocation; the runner ignores outputs."""
+    """The callback owns unpacking and invocation; ordinary passes ignore outputs."""
     prepared(sample["inputs"])
 
 

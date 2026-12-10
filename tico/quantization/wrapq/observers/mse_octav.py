@@ -50,7 +50,7 @@ class MSEOCTAVObserver(AffineObserverBase):
     clip_max_val: torch.Tensor
     _histogram_policy: Optional[tuple]
 
-    _HISTOGRAM_BUFFERS = (
+    _HISTOGRAM_BUFFERS: tuple[str, ...] = (
         "hist_edges",
         "hist_count",
         "hist_sum",

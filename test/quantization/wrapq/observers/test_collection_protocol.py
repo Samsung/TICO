@@ -299,13 +299,15 @@ class TestCollectionProtocol(unittest.TestCase):
 
     def test_gradient_requirement_cannot_be_satisfied_by_tensor_only_collection(self):
         observer = PlannedObserver((CollectionStep("gradient", requires_grad=True),))
-        with self.assertRaisesRegex(
-            RuntimeError, "planned.*gradient.*requires_grad.*unsupported"
-        ):
+        with torch.no_grad():
             observer.begin_step("gradient")
-        self.assertIsNone(observer.active_collection_step)
-        with self.assertRaisesRegex(RuntimeError, "active collection step"):
+        active = observer.active_collection_step
+        assert active is not None
+        self.assertEqual(active.name, "gradient")
+        with self.assertRaisesRegex(RuntimeError, "runner|session"):
             observer.collect(torch.ones(2))
+        with self.assertRaisesRegex(ObserverNotReadyError, "gradient.*runner"):
+            observer.end_step("gradient")
         with self.assertRaisesRegex(ObserverNotReadyError, "gradient"):
             observer.validate_collection_ready()
         self.assertTrue(torch.isposinf(observer.min_val))

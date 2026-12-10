@@ -49,10 +49,17 @@ class CollectionStep:
 
 @dataclass(frozen=True)
 class Observation:
-    """Borrowed tensor and context references for one call; no copies or retention."""
+    """One completed observation, borrowed only for the statistics update.
+
+    Wrappers provide context; for gradient-requiring collection steps the runner
+    checks the retained per-occurrence boundary for mutation before differentiation
+    and delivery, then supplies its detached view and matching detached gradient.
+    Statistics hooks must not modify the activation or retain the payload/context.
+    """
 
     tensor: torch.Tensor
     context: Mapping[str, Any]
+    gradient: Optional[torch.Tensor] = None
 
 
 @dataclass(frozen=True)
@@ -338,7 +345,8 @@ class ObserverBase(nn.Module, ABC):
         """Begin the next declared step; a failing hook does not start it.
 
         Hooks may prepare algorithm state, but must not install final qparams.
-        Gradient execution is not supported by this protocol foundation yet.
+        ``requires_grad`` constrains delivery, not the ambient mode of hooks.
+        Gradient payloads require a live calibration runner session.
         """
         self._check_collection_hook()
         declared = self._resolve_step(step)
@@ -364,10 +372,6 @@ class ObserverBase(nn.Module, ABC):
             raise RuntimeError(
                 f"Observer {self.name!r}: expected step {expected.name!r}, received {declared.name!r}."
             )
-        if declared.requires_grad:
-            raise RuntimeError(
-                f"Observer {self.name!r}, step {declared.name!r}: requires_grad execution is unsupported; a gradient-capable runner is required."
-            )
         # Explicit entry opts out of the legacy shortcut even if its hook fails.
         self._collection_plan_snapshot = plan
         self._collection_hook_running = True
@@ -390,6 +394,10 @@ class ObserverBase(nn.Module, ABC):
             active = self._active_collection_step
             raise RuntimeError(
                 f"Observer {self.name!r}: cannot end step {declared.name!r}; active step is {None if active is None else active.name!r}."
+            )
+        if declared.requires_grad and self._step_observations == 0:
+            raise ObserverNotReadyError(
+                f"Observer {self.name!r}, step {declared.name!r}: completed gradient observations from the runner are required before ending the step."
             )
         self._collection_hook_running = True
         try:
@@ -594,6 +602,26 @@ class ObserverBase(nn.Module, ABC):
                 f"Observer {self.name!r}: observation requires an active collection step; call begin_step first."
             )
         step = self._active_collection_step or self._collection_plan()[0]
+        if step.requires_grad:
+            from tico.quantization.wrapq.calibration import validate_gradient_delivery
+
+            validate_gradient_delivery(self)
+            gradient = observation.gradient
+            if (
+                not isinstance(gradient, torch.Tensor)
+                or gradient.shape != x.shape
+                or gradient.device != x.device
+                or not gradient.is_floating_point()
+                or x.requires_grad
+                or gradient.requires_grad
+            ):
+                raise RuntimeError(
+                    f"Observer {self.name!r}, step {step.name!r}: requires a detached activation/gradient pair with matching shape and device."
+                )
+            if not bool(torch.isfinite(gradient).all()):
+                raise RuntimeError(
+                    f"Observer {self.name!r}, step {step.name!r}: non-finite gradient."
+                )
         missing = step.required_context.difference(observation.context)
         if missing:
             raise RuntimeError(
@@ -615,9 +643,9 @@ class ObserverBase(nn.Module, ABC):
         never be silently discarded by a legacy statistics implementation.
         """
         step = self._active_collection_step
-        if step is not None and step.required_context:
+        if step is not None and (step.required_context or step.requires_grad):
             raise RuntimeError(
-                f"Observer {self.name!r}, step {step.name!r}: required context needs a context-aware _observe implementation; the tensor-only _update_stats adapter cannot consume it."
+                f"Observer {self.name!r}, step {step.name!r}: required context or gradients need a context-aware _observe implementation; the tensor-only _update_stats adapter cannot consume them."
             )
         self._update_stats(observation.tensor)
 

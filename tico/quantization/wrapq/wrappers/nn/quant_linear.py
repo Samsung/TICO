@@ -57,9 +57,12 @@ class QuantLinear(QuantModuleBase):
         )
         return static + (
             RuntimeObservationSource(
-                "act_in", self.obs_act_in, frozenset({"linear_matmul"})
+                "act_in",
+                self.obs_act_in,
+                frozenset({"linear_matmul"}),
+                supports_grad=True,
             ),
-            RuntimeObservationSource("act_out", self.obs_act_out),
+            RuntimeObservationSource("act_out", self.obs_act_out, supports_grad=True),
         )
 
     def _prepare_calibration(self) -> None:
@@ -72,9 +75,10 @@ class QuantLinear(QuantModuleBase):
                 x,
                 self.obs_act_in,
                 context={"linear_matmul": LinearInputContext(self.module.weight)},
+                site="act_in",
             )
         else:
-            x_q = self._fq(x, self.obs_act_in)
+            x_q = self._fq(x, self.obs_act_in, site="act_in")
 
         w = self.module.weight
         if self._mode is Mode.QUANT:
@@ -83,7 +87,7 @@ class QuantLinear(QuantModuleBase):
 
         out = F.linear(x_q, w, b)
 
-        return self._fq(out, self.obs_act_out)
+        return self._fq(out, self.obs_act_out, site="act_out")
 
     def _all_observers(self):
         return (self.obs_weight, self.obs_act_in, self.obs_act_out)

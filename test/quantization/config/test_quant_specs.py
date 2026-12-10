@@ -28,6 +28,7 @@ from tico.quantization.wrapq.observers.ema import EMAObserver
 from tico.quantization.wrapq.observers.identity import IdentityObserver
 from tico.quantization.wrapq.observers.minmax import MinMaxObserver
 from tico.quantization.wrapq.observers.mse import MSEObserver
+from tico.quantization.wrapq.observers.mse_grad_octav import MSEGradOCTAVObserver
 from tico.quantization.wrapq.observers.mse_matmul import (
     MSEBatchedMatMulObserver,
     MSEMatMulObserver,
@@ -474,6 +475,9 @@ class TestAttentionMaskSelection(unittest.TestCase):
     ACTIVATION_SPECS = (
         affine(DType.int(16), observer=DatasetMSEObserver, num_grid=4),
         affine(DType.int(16), observer=MSEOCTAVObserver, num_bins=32),
+        affine(
+            DType.int(16), observer=MSEGradOCTAVObserver, experimental=True, num_bins=32
+        ),
         affine(DType.int(16), observer=MSEMatMulObserver, search_chunk_size=32),
         affine(DType.int(16), observer=MSEBatchedMatMulObserver, search_chunk_size=32),
     )
@@ -547,3 +551,81 @@ class TestAttentionMaskSelection(unittest.TestCase):
                 observer = legacy._make_obs(name)
                 self.assertIs(type(observer), MSEObserver)
                 self.assertEqual(observer.num_grid, 4)
+
+
+class TestGradientOCTAVSelection(unittest.TestCase):
+    def test_python_yaml_and_path_selection_require_experimental_opt_in(self):
+        spec = quant_spec_from_config(yaml.safe_load("""
+kind: affine
+dtype: int16
+observer: mse_grad_octav
+experimental: true
+num_bins: 32
+histogram_chunk_size: 7
+"""))
+        assert spec is not None
+        wrapper = DummyWrapper(PTQConfig(activation=spec))
+        self.assertIsInstance(wrapper.obs_act_in, MSEGradOCTAVObserver)
+        self.assertEqual(wrapper.obs_act_in.num_bins, 32)
+        self.assertEqual(wrapper.obs_act_in.histogram_chunk_size, 7)
+        self.assertIsInstance(wrapper.obs_weight, MinMaxObserver)
+        config = PTQConfig(
+            overrides={
+                "block.act_out": {"observer": "MSE_GRAD_OCTAV", "experimental": True}
+            }
+        )
+        self.assertIsInstance(
+            DummyWrapper(config.child("block")).obs_act_out, MSEGradOCTAVObserver
+        )
+        for experimental in (False, None, 1, "true"):
+            with self.subTest(experimental=experimental):
+                with self.assertRaisesRegex(ValueError, "experimental"):
+                    DummyWrapper(
+                        PTQConfig(
+                            activation=affine(
+                                DType.int(16),
+                                observer=MSEGradOCTAVObserver,
+                                experimental=experimental,
+                            )
+                        )
+                    )
+        with self.assertRaisesRegex(ValueError, "experimental"):
+            DummyWrapper(
+                PTQConfig(
+                    activation=affine(DType.int(16), observer=MSEGradOCTAVObserver)
+                )
+            )
+
+    def test_supported_per_tensor_affine_grids_and_per_channel_rejection(self):
+        for dtype, scheme in (
+            (DType.uint(8), QScheme.PER_TENSOR_ASYMM),
+            (DType.int(16), QScheme.PER_TENSOR_ASYMM),
+            (DType.int(16), QScheme.PER_TENSOR_SYMM),
+        ):
+            with self.subTest(dtype=dtype, scheme=scheme):
+                wrapper = DummyWrapper(
+                    PTQConfig(
+                        overrides={
+                            "act_in": affine(
+                                dtype,
+                                qscheme=scheme,
+                                observer=MSEGradOCTAVObserver,
+                                experimental=True,
+                            )
+                        }
+                    )
+                )
+                self.assertEqual(wrapper.obs_act_in.dtype, dtype)
+                self.assertEqual(wrapper.obs_act_in.qscheme, scheme)
+        with self.assertRaisesRegex(ValueError, "per.tensor"):
+            DummyWrapper(
+                PTQConfig(
+                    activation=affine(
+                        DType.int(16),
+                        qscheme=QScheme.PER_CHANNEL_ASYMM,
+                        observer=MSEGradOCTAVObserver,
+                        experimental=True,
+                        channel_axis=0,
+                    )
+                )
+            )

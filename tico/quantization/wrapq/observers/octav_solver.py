@@ -21,6 +21,7 @@ histogram approximation, not optimization of empirical round/clamp MSE.
 """
 
 import math
+from typing import Optional
 
 import torch
 
@@ -194,13 +195,193 @@ def solve_octav(
         or not 0 <= int(zero_count) <= int(count.sum())
     ):
         raise ValueError("OCTAV histogram counts/zero mass are invalid.")
-    counts = count.to(torch.float64).clone()
-    if not bool((counts > 0).any()):
+    return _solve_octav_mass(
+        edges,
+        count.to(torch.float64),
+        sums,
+        zero_count.to(torch.float64),
+        qmin=qmin,
+        qmax=qmax,
+        symmetric=symmetric,
+        max_iters=max_iters,
+        tolerance=tolerance,
+    )
+
+
+@torch.no_grad()
+def solve_weighted_octav(
+    edges: torch.Tensor,
+    mass: torch.Tensor,
+    sums: torch.Tensor,
+    zero_mass: torch.Tensor,
+    *,
+    qmin: int,
+    qmax: int,
+    symmetric: bool,
+    max_iters: int = 100,
+    tolerance: float = 1e-6,
+    nonzero_mass: Optional[torch.Tensor] = None,
+    accumulation_count: Optional[torch.Tensor] = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Solve OCTAV with real nonnegative masses and actual weighted first moments.
+
+    Unlike ``solve_octav``, no integer conversion is permitted. Solver masses
+    are rescaled together after conditional means are formed, preserving the
+    objective while avoiding overflow/underflow in the coupled linear system.
+    Zero total mass has no weighted objective and must be handled by the caller.
+    When supplied, ``nonzero_mass`` is authoritative: total ``mass`` must be
+    constructed from it plus ``zero_mass`` in the zero bin. Optional int64
+    ``accumulation_count`` bounds FP64 reduction roundoff for each bin.
+    Standalone atom inputs default to one accumulation term per bin.
+    """
+    if (
+        edges.ndim != 1
+        or mass.ndim != 1
+        or sums.shape != mass.shape
+        or edges.numel() != mass.numel() + 1
+        or zero_mass.numel() != 1
+    ):
+        raise ValueError(
+            "Weighted OCTAV histogram shapes must be edges[N+1], mass[N], sums[N], zero_mass[1]."
+        )
+    if any(t.dtype != torch.float64 for t in (edges, mass, sums, zero_mass)):
+        raise TypeError("Weighted OCTAV histogram data must use float64.")
+    if not (edges.device == mass.device == sums.device == zero_mass.device):
+        raise ValueError("Weighted OCTAV histogram tensors must share a device.")
+    if not all(bool(torch.isfinite(t).all()) for t in (edges, mass, sums, zero_mass)):
+        raise ValueError("Weighted OCTAV requires finite histogram data.")
+    if (
+        not bool((edges[1:] >= edges[:-1]).all())
+        or not bool((mass >= 0).all())
+        or float(zero_mass) < 0
+    ):
+        raise ValueError(
+            "Weighted OCTAV requires ordered edges and nonnegative masses."
+        )
+    if bool(((mass == 0) & (sums != 0)).any()):
+        raise ValueError("Weighted OCTAV empty bins must have zero weighted sum.")
+    if (
+        qmax <= 0
+        or qmin >= qmax
+        or max_iters < 1
+        or not math.isfinite(tolerance)
+        or not 0 < tolerance < 1
+    ):
+        raise ValueError(
+            "Weighted OCTAV requires a valid integer grid and positive iteration policy."
+        )
+    if not bool((mass > 0).any()):
+        raise ValueError("Weighted OCTAV histogram has no positive mass.")
+    counts = mass.clone() if nonzero_mass is None else nonzero_mass
+    if nonzero_mass is not None:
+        if (
+            nonzero_mass.dtype != torch.float64
+            or nonzero_mass.device != mass.device
+            or nonzero_mass.shape != mass.shape
+        ):
+            raise ValueError(
+                "Weighted OCTAV nonzero mass must match histogram mass shape, dtype and device."
+            )
+        if not bool(torch.isfinite(nonzero_mass).all() & (nonzero_mass >= 0).all()):
+            raise ValueError("Weighted OCTAV requires finite nonnegative nonzero mass.")
+    if float(zero_mass):
+        if not bool(edges[0] <= 0 <= edges[-1]):
+            raise ValueError(
+                "Weighted OCTAV exact-zero mass requires a histogram range containing zero."
+            )
+        index = torch.bucketize(edges.new_zeros(()), edges[1:-1], right=True)
+        # Explicit nonzero mass avoids catastrophic cancellation when exact
+        # zeros carry much more weight than nearby nonzero activations.
+        if nonzero_mass is None:
+            if zero_mass > mass[index]:
+                raise ValueError(
+                    "Weighted OCTAV zero mass exceeds its histogram bin mass."
+                )
+            counts[index] = mass[index] - zero_mass
+        else:
+            expected = nonzero_mass.clone()
+            expected[index] += zero_mass
+            if not torch.equal(expected, mass):
+                raise ValueError(
+                    "Weighted OCTAV total, nonzero and exact-zero masses are inconsistent."
+                )
+    elif nonzero_mass is not None and not bool(torch.equal(nonzero_mass, mass)):
+        raise ValueError("Weighted OCTAV total and nonzero masses are inconsistent.")
+    if bool(((counts == 0) & (sums != 0)).any()):
+        raise ValueError(
+            "Weighted OCTAV nonzero weighted sum requires nonzero mass; exact-zero cancellation needs explicit nonzero_mass."
+        )
+    occupied = counts > 0
+    means = sums[occupied] / counts[occupied]
+    lower, upper = edges[:-1][occupied], edges[1:][occupied]
+    if accumulation_count is not None:
+        if (
+            accumulation_count.dtype != torch.int64
+            or accumulation_count.device != mass.device
+            or accumulation_count.shape != mass.shape
+            or not bool((accumulation_count >= 0).all())
+            or not bool((accumulation_count[occupied] > 0).all())
+        ):
+            raise ValueError(
+                "Weighted OCTAV accumulation counts must be nonnegative int64 bin counts, positive for occupied bins."
+            )
+        terms = accumulation_count[occupied].double()
+    else:
+        terms = torch.ones_like(means)
+    # Each zero-split bin has same-sign terms. Standard sequential FP64 sum
+    # bounds gamma_n=n*eps/(1-n*eps) therefore apply without cancellation.
+    # gamma_(3n+4) conservatively covers weighted products, the moment and
+    # mass reductions, division, and edge arithmetic when bounding their ratio.
+    rounding = (3 * terms + 4) * torch.finfo(torch.float64).eps
+    if bool((rounding >= 1).any()):
+        raise RuntimeError(
+            "Weighted OCTAV accumulation length exceeds float64 validation capacity."
+        )
+    slack = torch.maximum(lower.abs(), upper.abs()) * (rounding / (1 - rounding))
+    if not bool(
+        (
+            torch.isfinite(means) & (means >= lower - slack) & (means <= upper + slack)
+        ).all()
+    ):
+        raise ValueError(
+            "Weighted OCTAV weighted conditional means are outside their histogram bins."
+        )
+    return _solve_octav_mass(
+        edges,
+        mass,
+        sums,
+        zero_mass,
+        qmin=qmin,
+        qmax=qmax,
+        symmetric=symmetric,
+        max_iters=max_iters,
+        tolerance=tolerance,
+        normalize_mass=True,
+        nonzero_mass=counts,
+    )
+
+
+def _solve_octav_mass(
+    edges,
+    mass,
+    sums,
+    zero_mass,
+    *,
+    qmin,
+    qmax,
+    symmetric,
+    max_iters,
+    tolerance,
+    normalize_mass=False,
+    nonzero_mass=None,
+):
+    counts = mass.clone() if nonzero_mass is None else nonzero_mass.clone()
+    if not bool((mass > 0).any()):
         raise ValueError("OCTAV histogram has no samples.")
-    if int(zero_count):
+    if float(zero_mass) and nonzero_mass is None:
         # Same left-inclusive edge rule as collection, including the final bin.
         zi = torch.bucketize(edges.new_zeros(()), edges[1:-1], right=True)
-        counts[zi] -= zero_count
+        counts[zi] -= zero_mass
         if counts[zi] < 0:
             raise ValueError("OCTAV zero mass exceeds its histogram bin count.")
     occupied = counts > 0
@@ -208,13 +389,30 @@ def solve_octav(
         return sums.new_zeros(()), sums.new_zeros(())
     values = sums[occupied] / counts[occupied]
     counts = counts[occupied]
+    if normalize_mass:
+        # Symmetric OCTAV excludes exact-zero rounding noise entirely; even
+        # enormous zero mass must not erase the meaningful nonzero objective.
+        scale = float(counts.max())
+        if not symmetric:
+            scale = max(scale, float(zero_mass))
+        normalized = counts / scale
+        normalized_zero = (
+            zero_mass / scale if not symmetric else zero_mass.new_zeros(())
+        )
+        if bool(((counts > 0) & (normalized == 0)).any()) or (
+            not symmetric and float(zero_mass) > 0 and float(normalized_zero) == 0
+        ):
+            raise RuntimeError(
+                "Weighted OCTAV mass dynamic range exceeds float64 solver capacity."
+            )
+        counts, zero_mass = normalized, normalized_zero
     norm = float(values.abs().max())
     if not math.isfinite(norm) or norm == 0:
         raise RuntimeError(
             "OCTAV histogram has nonzero mass with invalid conditional means; increase num_bins."
         )
     values = values / norm
-    if bool((values == values[0]).all()) and (symmetric or not int(zero_count)):
+    if bool((values == values[0]).all()) and (symmetric or not float(zero_mass)):
         # A single nonzero atom has its derivative root at the clipping
         # boundary. Resolve it exactly, independently of iteration parity.
         value = float(values[0])
@@ -225,9 +423,9 @@ def solve_octav(
         return sums.new_tensor(min(0.0, value) * norm), sums.new_tensor(
             max(0.0, value) * norm
         )
-    if not symmetric and int(zero_count):
+    if not symmetric and float(zero_mass):
         values = torch.cat((values, values.new_zeros(1)))
-        counts = torch.cat((counts, counts.new_tensor([int(zero_count)])))
+        counts = torch.cat((counts, counts.new_tensor([float(zero_mass)])))
     if symmetric:
         lower, upper = _symmetric(
             values,

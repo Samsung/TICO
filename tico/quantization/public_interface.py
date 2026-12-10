@@ -69,11 +69,15 @@ def calibrate(
     *,
     data_factory: Callable[[], Iterable[Any]],
     forward_fn: Callable[[torch.nn.Module, Any], Any],
+    loss_fn: Optional[Callable[[Any, Any], torch.Tensor]] = None,
 ) -> CalibrationReport:
     """Run a fresh WrapQ/PTQ collection cycle on the supplied prepared model.
 
     ``data_factory()`` supplies one full pass. ``forward_fn(prepared, sample)``
-    owns input handling and sample-local state reset; its return value is ignored.
+    owns input handling and sample-local state reset. Its return value is passed
+    to ``loss_fn(outputs, sample)`` only when the active pass needs gradients.
+    ``loss_fn`` must return one finite, real floating scalar connected to every
+    executed gradient observation; callbacks must not call backward or update parameters.
     Replays must reproduce equivalent inputs, ordering and execution state.
     Collection does not freeze qparams; use ``convert`` afterwards.
     """
@@ -87,7 +91,7 @@ def calibrate(
             "calibrate() supports only the WrapQ/PTQ prepared-model backend, not GPTQQuantizer or other quantizers."
         )
     return quantizer.calibrate(
-        prepared, data_factory=data_factory, forward_fn=forward_fn
+        prepared, data_factory=data_factory, forward_fn=forward_fn, loss_fn=loss_fn
     )
 
 
