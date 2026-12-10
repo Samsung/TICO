@@ -360,9 +360,15 @@ class QuantModuleBase(nn.Module, ABC):
         """Fake-quant or collect at an explicitly declared observation site.
 
         Ordinary collection borrows a detached tensor and preserves computation.
-        Gradient collection returns a per-invocation differentiable boundary;
-        the runner checks it for mutation before differentiation and delivery,
-        then lends its detached view and matching gradient to the observer.
+        Gradient collection returns a per-invocation differentiable clone boundary
+        isolated from x's storage. Do not mutate it or storage-sharing aliases while
+        its event is active, even under no_grad(); use out-of-place operations.
+        The runner compares autograd version counters before differentiation and
+        immediately before each delivery, then lends a detached view and matching
+        gradient. This view is not an immutable copy; statistics hooks must not
+        mutate it or retain the payload/context. Counter-bypassing writes are
+        unsupported and can escape detection; native autograd errors may occur
+        first. See the WrapQ README for the full mutation contract.
         """
         if self._mode is Mode.CALIB:
             if obs.collection_complete:

@@ -51,10 +51,15 @@ class CollectionStep:
 class Observation:
     """One completed observation, borrowed only for the statistics update.
 
-    Wrappers provide context; for gradient-requiring collection steps the runner
-    checks the retained per-occurrence boundary for mutation before differentiation
-    and delivery, then supplies its detached view and matching detached gradient.
-    Statistics hooks must not modify the activation or retain the payload/context.
+    Wrappers provide context. For gradient steps, the activation is a borrowed
+    detached view of the retained boundary, not an immutable copy, accompanied by
+    its matching detached gradient. The boundary and storage-sharing aliases must
+    not be mutated while the event is active, including under no_grad(). The runner
+    compares autograd version counters before differentiation and immediately
+    before each delivery; counter-bypassing writes are unsupported and can escape
+    detection. Native autograd errors can occur before these checks. Statistics
+    hooks must not mutate the activation or retain the payload/context. See the
+    WrapQ README for the full mutation contract.
     """
 
     tensor: torch.Tensor

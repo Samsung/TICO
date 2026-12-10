@@ -105,6 +105,8 @@ class GradientSites(QuantModuleBase):
         if self.operation == "inplace":
             with torch.no_grad():
                 value.add_(7)
+        if self.operation == "inplace_grad":
+            value.add_(7)
         if self.operation == "autograd_failure":
             return _FailBackward.apply(value)
         return value
@@ -357,22 +359,66 @@ class TestGradientEvents(unittest.TestCase):
 
     def test_inplace_mutation_is_rejected_and_retry_is_fresh(self):
         for requires_grad in (False, True):
-            with self.subTest(requires_grad=requires_grad):
-                model = _prepare_sites("inplace")
-                x = torch.tensor([-2.0, 1.0], requires_grad=requires_grad)
-                with self.assertRaisesRegex(
-                    RuntimeError, "in-place mutation of gradient observation boundary"
+            for mutation_grad_enabled in (False, True):
+                with self.subTest(
+                    requires_grad=requires_grad,
+                    mutation_grad_enabled=mutation_grad_enabled,
                 ):
+                    model = prepared_fixture(
+                        GradientSites(
+                            "inplace_grad" if mutation_grad_enabled else "inplace"
+                        )
+                    )
+                    x = torch.tensor([-2.0, 1.0], requires_grad=requires_grad)
+                    original = x.detach().clone()
+                    if requires_grad:
+                        x.grad = torch.tensor([9.0, 10.0])
+                    original_grad = x.grad
+                    grad_values = None if x.grad is None else x.grad.clone()
+
+                    def assert_input_unchanged():
+                        torch.testing.assert_close(x.detach(), original, rtol=0, atol=0)
+                        self.assertEqual(x.requires_grad, requires_grad)
+                        self.assertIs(x.grad, original_grad)
+                        if grad_values is not None:
+                            torch.testing.assert_close(
+                                x.grad, grad_values, rtol=0, atol=0
+                            )
+
+                    native_leaf_error = mutation_grad_enabled and not requires_grad
+                    pattern = (
+                        r"(?i)leaf.*in.?place"
+                        if native_leaf_error
+                        else "in-place mutation of gradient observation boundary"
+                    )
+                    # The runner enables gradients for the callback. A fresh leaf
+                    # rejects add_ natively; the connected non-leaf reaches TICO's guard.
+                    with self.assertRaisesRegex(RuntimeError, pattern) as caught:
+                        _calibrate(model, [x])
+                    message = str(caught.exception)
+                    self.assertIn("Calibration runtime pass 1", message)
+                    self.assertIn("site activation", message)
+                    self.assertIn("step 'gradient'", message)
+                    if native_leaf_error:
+                        self.assertIsInstance(caught.exception.__cause__, RuntimeError)
+                        self.assertRegex(str(caught.exception.__cause__), pattern)
+                    self.assertEqual(model.obs.pairs, [])
+                    self.assertFalse(model.obs.collection_complete)
+                    for finalize in (freeze_qparams, convert):
+                        with self.assertRaisesRegex(RuntimeError, "failed collection"):
+                            finalize(model)
+                    assert_input_unchanged()
+
+                    model.operation = "single"
                     _calibrate(model, [x])
-                torch.testing.assert_close(x, torch.tensor([-2.0, 1.0]), rtol=0, atol=0)
-                self.assertFalse(model.obs.collection_complete)
-                with self.assertRaises(RuntimeError):
+                    self.assertTrue(model.obs.collection_complete)
+                    self.assert_gradients(model.obs, [1])
+                    torch.testing.assert_close(
+                        model.obs.pairs[0][0], original, rtol=0, atol=0
+                    )
                     freeze_qparams(model)
-                model.operation = "single"
-                _calibrate(model, [x])
-                self.assert_gradients(model.obs, [1])
-                torch.testing.assert_close(model.obs.pairs[0][0], x, rtol=0, atol=0)
-                freeze_qparams(model)
+                    convert(model)
+                    assert_input_unchanged()
 
     def test_backward_boundary_mutation_is_rejected_before_delivery_and_retry_is_fresh(
         self,
