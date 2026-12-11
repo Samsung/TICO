@@ -41,6 +41,10 @@ Source = RuntimeObservationSource | StaticObservationSource
 _active_observers: WeakSet[ObserverBase] = WeakSet()
 
 
+def _override_address(config_path: Optional[str]) -> str:
+    return "" if config_path is None else f" (override address: {config_path!r})"
+
+
 @dataclass(frozen=True)
 class PassReport:
     """One dataset traversal; calls counts callback invocations, not model forwards."""
@@ -102,8 +106,19 @@ class _Work:
         return any(isinstance(s, RuntimeObservationSource) for s in self.sources)
 
     def context(self, pass_index=None) -> str:
-        step = self.plan[min(self.index, len(self.plan) - 1)].name
-        return f"site {', '.join(self.sites) or self.name}, step {step!r}, pass {pass_index or 'static'}"
+        site = f"site {', '.join(self.sites) or self.name}"
+        site += _override_address(getattr(self.observer, "config_path", None))
+        step = (
+            f", step {self.plan[min(self.index, len(self.plan) - 1)].name!r}"
+            if self.plan
+            else ""
+        )
+        return f"{site}{step}, pass {pass_index or 'static'}"
+
+    def unavailable_reason(self, exc: ObserverNotReadyError) -> str:
+        message = str(exc)
+        address = _override_address(getattr(self.observer, "config_path", None))
+        return message if address in message else f"{message}{address}"
 
 
 def _qualified(prefix: str, local: str) -> str:
@@ -286,9 +301,13 @@ def _preflight(root):
             # Only genuinely unavailable disabled optional state is skippable.
             if observer.enabled or observer.authoritative_collection:
                 raise
-            item.status, item.reason = "unavailable", str(exc)
+            item.status, item.reason = "unavailable", item.unavailable_reason(exc)
         except Exception as exc:
-            raise RuntimeError(f"Calibration {item.context()}: {exc}") from exc
+            prefix = f"Calibration {item.context()}:"
+            message = str(exc)
+            if not message.startswith(prefix):
+                message = f"{prefix} {message}"
+            raise RuntimeError(message) from exc
     return work
 
 
@@ -469,7 +488,9 @@ def run_calibration(
                         raise ObserverNotReadyError(
                             f"Calibration {item.context(pass_index)}: {exc}"
                         ) from exc
-                    item.status, item.reason = "unavailable", str(exc)
+                    item.status, item.reason = "unavailable", item.unavailable_reason(
+                        exc
+                    )
         for item in work:
             try:
                 item.observer.validate_collection_ready()
@@ -479,7 +500,7 @@ def run_calibration(
                     raise ObserverNotReadyError(
                         f"Calibration {item.context(pass_index)}: {exc}"
                     ) from exc
-                item.status, item.reason = "unavailable", str(exc)
+                item.status, item.reason = "unavailable", item.unavailable_reason(exc)
                 item.observer.settle_collection("unavailable")
         setattr(prepared, "_tico_calibration_failed", False)
         return CalibrationReport(

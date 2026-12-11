@@ -560,16 +560,72 @@ config supplied as a new root starts a new coordinate system; a single root
 Linear's input observer is simply `act_in`. Use the address with
 `PTQConfig.set_override()` to add or edit the observer policy, including when it
 currently inherits defaults. When changing a budget, retain the intended
-observer, dtype and other policy options in that override.
+observer class, dtype, qscheme and other policy options. A `QuantSpec` replaces
+the role policy, so supply the complete intended specification when replacing
+an existing override. For example:
+
+```python
+from tico.quantization.config import affine
+from tico.quantization.wrapq.dtypes import INT4
+from tico.quantization.wrapq.observers.mse_matmul import MSEMatMulObserver
+from tico.quantization.wrapq.qscheme import QScheme
+
+# Retain the intended policy while increasing its scoring budget.
+updated_spec = affine(
+    INT4,
+    observer=MSEMatMulObserver,
+    qscheme=QScheme.PER_TENSOR_SYMM,
+    num_grid=100,
+    search_chunk_size=4096,
+)
+```
+
+Overrides are read when observers are constructed. Editing a configuration does
+not reconfigure existing observers. To apply a policy change made in response
+to a warning, prepare an unwrapped model again with the updated configuration
+and rerun calibration. Retain the original unwrapped model with
+`prepare(..., inplace=False)`, or retain a separate copy or reconstruct it as
+appropriate when using `inplace=True`. Set the intended policy before wrapping;
+the root configuration view is a shallow copy and can share nested objects.
+
+A reported path belongs to the configuration supplied to that wrapping call.
+For a vision subtree supplied as the root, the workflow is:
+
+```python
+vision_cfg = cfg.child("vision")
+# A warning from wrapping with vision_cfg reports:
+# "blocks.0.q_proj.act_in"
+
+vision_cfg.set_override("blocks.0.q_proj.act_in", updated_spec)
+# Prepare a fresh unwrapped vision model using this updated vision_cfg.
+```
+
+To edit the original parent configuration instead, include its subtree prefix:
+
+```python
+cfg.set_override("vision.blocks.0.q_proj.act_in", updated_spec)
+vision_cfg = cfg.child("vision")
+# Prepare a fresh unwrapped vision model using the newly selected vision_cfg.
+```
+
+Child configurations are not write-through views of their parent. After editing
+the parent, derive the subtree again. Even an already scoped subtree starts a
+new root when passed to a new public wrapping call.
 
 The address belongs to the observer's configuration owner, which can differ
-from an observation delivery site or Python module registration path. Raw
-observers and low-level wrappers constructed without a bound configuration
-scope use the local observer name instead. Diagnostic metadata is separate from
-numerical policy, `fp_name`, and runtime cache identity; it is excluded from
-effective configuration, policy signatures and state dicts. Loading a state
+from an observation delivery site or Python module registration path.
+Calibration failures retain runtime/source delivery sites alongside a known
+override address; report observer/site names and field schemas remain unchanged.
+Raw observers and low-level wrappers constructed without a bound configuration
+scope use the local observer name instead. This fallback alone does not establish
+a known editable address in the caller's root configuration. Diagnostic metadata
+is separate from numerical policy, `fp_name`, and runtime cache identity; it is
+excluded from effective configuration, policy signatures and state dicts. Loading a state
 dict retains the destination observer's configuration address. Older whole-module
-objects without the metadata also use the local-name fallback.
+objects without the metadata also use the local-name fallback and unknown
+configuration ancestry. Whole-object `torch.save()` / `torch.load()` checkpoints
+can preserve ordinary attributes such as observer addresses and configuration
+scopes; numerical state dicts do not serialize this diagnostic metadata.
 
 `search_chunk_size` limits the element count of each newly allocated scoring
 work tensor. Borrowed inputs and existing candidate/statistic buffers are

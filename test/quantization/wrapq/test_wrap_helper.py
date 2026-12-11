@@ -21,7 +21,7 @@ from typing import cast, Optional
 import torch
 
 from tico.quantization import convert, prepare
-from tico.quantization.config.ptq import PTQConfig
+from tico.quantization.config import affine, PTQConfig
 from tico.quantization.wrapq.dtypes import DType
 from tico.quantization.wrapq.mode import Mode
 from tico.quantization.wrapq.wrap_helper import PTQWrapHelper
@@ -298,6 +298,30 @@ class TestPTQWrapDiagnosticScope(unittest.TestCase):
             cloned.branch["block"][0][1].wrapped.qcfg._diagnostic_scope,
             ("branch", "block", "0", "1"),
         )
+
+        addresses = [child.wrapped.obs_act_in.config_path for child in (first, second)]
+        for index, address in enumerate(addresses):
+            with self.subTest(override_address=address):
+                fresh_config = PTQConfig(
+                    strict_wrap=False,
+                    overrides={"branch.block.0.0.act_in": affine(DType.uint(4))},
+                )
+                assert address is not None
+                fresh_config.set_override(address, affine(DType.uint(16)))
+                fresh = prepare(copy.deepcopy(model), fresh_config)
+                observers = [
+                    child.wrapped.obs_act_in for child in fresh.branch["block"][0]
+                ]
+                expected = [DType.uint(4), DType.uint(8)]
+                expected[index] = DType.uint(16)
+                self.assertEqual([observer.dtype for observer in observers], expected)
+                self.assertEqual(
+                    [observer.config_path for observer in observers], addresses
+                )
+                self.assertEqual(
+                    [type(observer) for observer in observers],
+                    [type(first.wrapped.obs_act_in), type(second.wrapped.obs_act_in)],
+                )
 
     def test_selected_subtree_rebases_diagnostics_and_preserves_effective_overrides(
         self,

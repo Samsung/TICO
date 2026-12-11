@@ -28,6 +28,7 @@ from tico.quantization.config import affine, PTQConfig
 from tico.quantization.wrapq.calibration import run_calibration
 from tico.quantization.wrapq.dtypes import INT4, UINT4
 from tico.quantization.wrapq.lifecycle import enable_calibration
+from tico.quantization.wrapq.observers.base import ObserverBase
 from tico.quantization.wrapq.observers.matmul_context import LinearInputContext
 from tico.quantization.wrapq.observers.mse_matmul import MSEMatMulObserver
 from tico.quantization.wrapq.qscheme import QScheme
@@ -254,3 +255,64 @@ class ObserverConfigPathTest(unittest.TestCase):
             rtol=0,
             atol=0,
         )
+
+    def test_prepared_model_pickle_preserves_paths_and_configuration_scopes(self):
+        for container in (False, True):
+            with self.subTest(container=container):
+                original = _siblings() if container else nn.Linear(3, 2, bias=False)
+                prepared = prepare(original, PTQConfig(), inplace=False)
+                stream = io.BytesIO()
+                torch.save(prepared, stream)
+                stream.seek(0)
+                # These bytes were created locally from this trusted fixture.
+                restored = torch.load(stream, weights_only=False)
+
+                scopes = ("0", "1") if container else (None,)
+                for scope in scopes:
+                    expected_scope = (scope,) if scope is not None else ()
+                    before = prepared[int(scope)] if scope is not None else prepared
+                    after = restored[int(scope)] if scope is not None else restored
+                    for wrapper in (after, after.wrapped):
+                        self.assertEqual(wrapper.qcfg._diagnostic_scope, expected_scope)
+                    for role in ("weight", "act_in", "act_out"):
+                        prefix = f"{scope}." if scope is not None else ""
+                        expected_path = f"{prefix}{role}"
+                        observer = getattr(after.wrapped, f"obs_{role}")
+                        self.assertEqual(observer.config_path, expected_path)
+                        self.assertEqual(observer.diagnostic_name, expected_path)
+                        self.assertEqual(observer.name, role)
+                        self.assertIsNot(
+                            observer, getattr(before.wrapped, f"obs_{role}")
+                        )
+                    self.assertEqual(
+                        after.qcfg.child("nested")._diagnostic_scope,
+                        (*expected_scope, "nested"),
+                    )
+                self.assertIsNone(restored.tico_quantizer.qcfg._diagnostic_scope)
+
+    def test_legacy_prepared_model_pickle_uses_unknown_scope_and_local_names(self):
+        prepared = prepare(_siblings(), PTQConfig())
+        # Simulate an older object that predates both kinds of metadata.
+        del prepared.tico_quantizer.qcfg._diagnostic_scope
+        for module in prepared.modules():
+            if isinstance(module, QuantModuleBase):
+                if hasattr(module.qcfg, "_diagnostic_scope"):
+                    del module.qcfg._diagnostic_scope
+            if isinstance(module, ObserverBase):
+                del module.config_path
+
+        stream = io.BytesIO()
+        torch.save(prepared, stream)
+        stream.seek(0)
+        restored = torch.load(stream, weights_only=False)
+        for index in range(2):
+            child = restored[index]
+            for wrapper in (child, child.wrapped):
+                self.assertIsNone(getattr(wrapper.qcfg, "_diagnostic_scope", None))
+                unknown_child = wrapper.qcfg.child("nested")
+                self.assertIsNone(unknown_child._diagnostic_scope)
+                self.assertIsNone(unknown_child._observer_config_path("act_in"))
+            for role in ("weight", "act_in", "act_out"):
+                observer = getattr(child.wrapped, f"obs_{role}")
+                self.assertIsNone(getattr(observer, "config_path", None))
+                self.assertEqual(observer.diagnostic_name, role)

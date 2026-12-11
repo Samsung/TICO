@@ -28,8 +28,13 @@ from tico.quantization.wrapq import calibration
 from tico.quantization.wrapq.dtypes import UINT8
 from tico.quantization.wrapq.lifecycle import enable_calibration
 from tico.quantization.wrapq.mode import Mode
-from tico.quantization.wrapq.observers.base import CollectionStep, Observation
+from tico.quantization.wrapq.observers.base import (
+    CollectionStep,
+    Observation,
+    ObserverNotReadyError,
+)
 from tico.quantization.wrapq.observers.ema import EMAObserver
+from tico.quantization.wrapq.observers.identity import IdentityObserver
 from tico.quantization.wrapq.observers.minmax import MinMaxObserver
 from tico.quantization.wrapq.qscheme import QScheme
 from tico.quantization.wrapq.quantizer import PTQQuantizer
@@ -42,6 +47,8 @@ from torch import nn
 
 
 class CountingObserver(MinMaxObserver):
+    failure: str | None = None
+
     def reset(self):
         super().reset()
         self.updates = 0
@@ -89,6 +96,40 @@ class ContextObserver(TwoStepObserver):
 
     def _observe(self, observation):
         self._update_stats(observation.tensor * observation.context["gain"])
+
+
+class FinalReadinessObserver(CountingObserver):
+    """An extension with an additional readiness check after collection settles."""
+
+    def validate_statistics_ready(self, *, require_extent=True):
+        super().validate_statistics_ready(require_extent=require_extent)
+        if self._collection_settlement == "complete":
+            raise ObserverNotReadyError("final readiness rejected")
+
+
+class PendingExtentObserver(CountingObserver):
+    """External extent stays unavailable until the final readiness validation."""
+
+    extent_checks = 0
+
+    def validate_statistics_ready(self, *, require_extent=True):
+        if require_extent and self.authoritative_collection:
+            self.extent_checks += 1
+            # Preflight, pending-shape discovery, and post-pass validation fail.
+            # Final validation succeeds, retaining the pending-shape reason.
+            if self.extent_checks > 3:
+                require_extent = False
+        super().validate_statistics_ready(require_extent=require_extent)
+
+
+class NoStepFailureObserver(IdentityObserver):
+    """A no-data extension has no executable work to describe on failure."""
+
+    def collection_plan(self):
+        return ()
+
+    def validate_statistics_ready(self, *, require_extent=True):
+        raise ObserverNotReadyError("no-data policy is not ready")
 
 
 class RuntimeWrapper(QuantModuleBase):
@@ -245,6 +286,139 @@ def hook_counts(model):
 
 
 class TestCalibration(unittest.TestCase):
+    def test_bound_failure_keeps_runtime_sites_step_pass_and_original_error(self):
+        observer = TwoStepObserver(name="query_in")
+        observer.config_path = "layers.0.self_attn.query_in"
+        model = prepared_fixture(nn.ModuleDict({"wrapped": PairWrapper(observer)}))
+        observer.failure = "observe"
+        with self.assertRaises(RuntimeError) as raised:
+            calibrate(
+                model,
+                data_factory=lambda: [torch.tensor([1.0])],
+                forward_fn=lambda prepared, sample: prepared.get_submodule("wrapped")(
+                    sample
+                ),
+            )
+        message = str(raised.exception)
+        self.assertIn("site wrapped.left, wrapped.right", message)
+        self.assertIn("(override address: 'layers.0.self_attn.query_in')", message)
+        self.assertIn("step 'range', pass 1", message)
+        self.assertIn("injected observe", message)
+        self.assertIsInstance(raised.exception.__cause__, ValueError)
+
+    def test_unknown_and_legacy_ancestry_does_not_advertise_override_address(self):
+        for legacy in (False, True):
+            with self.subTest(legacy=legacy):
+                observer = CountingObserver(name="local_input")
+                if legacy:
+                    del observer.config_path
+                model = prepared_fixture(RuntimeWrapper(observer))
+                observer.failure = "observe"
+                with self.assertRaises(RuntimeError) as raised:
+                    calibrate(
+                        model,
+                        data_factory=lambda: [torch.tensor([1.0])],
+                        forward_fn=run_sample,
+                    )
+                self.assertIn("site input", str(raised.exception))
+                self.assertIn("injected observe", str(raised.exception))
+                self.assertEqual(observer.diagnostic_name, "local_input")
+                self.assertNotIn("override address", str(raised.exception))
+
+    def test_optional_readiness_failures_report_known_override_address(self):
+        for phase in ("initial", "pending_shape", "final", "unvisited"):
+            with self.subTest(phase=phase):
+                model = OptionalWrapper()
+                if phase == "initial":
+                    model.optional = CountingObserver(name="optional")
+                    original_failure = "collection is unavailable"
+                elif phase == "pending_shape":
+                    model.optional = PendingExtentObserver(
+                        name="optional",
+                        qscheme=QScheme.PER_CHANNEL_ASYMM,
+                        channel_axis=0,
+                    )
+                    original_failure = "extent"
+                elif phase == "final":
+                    model.optional = FinalReadinessObserver(name="optional")
+                    original_failure = "final readiness rejected"
+                else:
+                    original_failure = "collection is unavailable"
+                prepared_fixture(model)
+                observer = model.optional
+                observer.config_path = "branch.optional"
+                if phase == "initial":
+                    observer.enabled = False
+                    # Inspect the real preflight result before final readiness runs.
+                    work = calibration._preflight(model)
+                    reason = next(w.reason for w in work if w.observer is observer)
+                    self.assertIn("missing or invalid calibration statistics", reason)
+                    self.assertIn("(override address: 'branch.optional')", reason)
+                elif phase == "pending_shape":
+                    observer.load_qparams(torch.ones(2), torch.zeros(2))
+
+                def callback(prepared, sample):
+                    prepared(sample)
+                    if phase == "final":
+                        prepared._fq(sample, prepared.optional)
+
+                report = calibrate(
+                    model,
+                    data_factory=lambda: [torch.tensor([1.0, 2.0])],
+                    forward_fn=callback,
+                )
+                site = next(s for s in report.sites if s.observer == "optional")
+                self.assertEqual(site.status, "unavailable")
+                self.assertEqual(site.sites, ("optional",))
+                self.assertEqual(site.sources, ("runtime",))
+                self.assertIn(original_failure, site.reason)
+                self.assertIn("(override address: 'branch.optional')", site.reason)
+                self.assertEqual(site.reason.count("override address"), 1)
+                if phase == "pending_shape":
+                    assert isinstance(observer, PendingExtentObserver)
+                    self.assertEqual(observer.extent_checks, 4)
+
+    def test_static_preflight_failure_does_not_repeat_enriched_context(self):
+        class InvalidStaticWrapper(StaticWrapper):
+            def first_observation(self):
+                raise ValueError("invalid static data")
+
+        model = prepared_fixture(InvalidStaticWrapper())
+        model.obs.config_path = "projection.weight"
+        with self.assertRaises(RuntimeError) as raised:
+            calibrate(model, data_factory=list, forward_fn=run_sample)
+        message = str(raised.exception)
+        self.assertIn("site first, second", message)
+        self.assertIn("step 'range', pass static", message)
+        self.assertIn("static resolver failed: invalid static data", message)
+        self.assertEqual(message.count("override address: 'projection.weight'"), 1)
+        cause = raised.exception.__cause__
+        assert isinstance(cause, RuntimeError)
+        self.assertIsInstance(cause.__cause__, ValueError)
+
+    def test_no_step_no_data_failure_preserves_original_error(self):
+        model = prepared_fixture(RuntimeWrapper(NoStepFailureObserver(name="input")))
+        model.obs.config_path = "branch.input"
+        with self.assertRaises(ObserverNotReadyError) as raised:
+            calibrate(model, data_factory=list, forward_fn=run_sample)
+        message = str(raised.exception)
+        self.assertIn("no-data policy is not ready", message)
+        self.assertIn("site input (override address: 'branch.input')", message)
+        self.assertNotIn("step ", message)
+
+    def test_success_and_skipped_reasons_and_report_schema_are_unchanged(self):
+        model = prepare(nn.Linear(2, 2, bias=False), PTQConfig(activation=no_quant()))
+        report = calibrate(model, data_factory=list, forward_fn=run_sample)
+        self.assertEqual(
+            {site.reason for site in report.sites},
+            {"", "policy requires no numerical collection"},
+        )
+        for site in report.sites:
+            self.assertEqual(
+                tuple(dataclasses.asdict(site)),
+                ("observer", "sites", "sources", "steps", "status", "reason"),
+            )
+
     def test_public_api_rejects_unprepared_converted_and_unsupported(self):
         with self.assertRaisesRegex(RuntimeError, "prepare"):
             calibrate(nn.Linear(2, 2), data_factory=list, forward_fn=run_sample)
@@ -328,9 +502,11 @@ class TestCalibration(unittest.TestCase):
     def test_shared_observer_lifecycle_once_and_deliveries_preserved(self):
         model = prepared_fixture(PairWrapper(TwoStepObserver(name="shared")))
         model.alias = model.obs
-        calibrate(
+        report = calibrate(
             model, data_factory=lambda: [torch.tensor([1.0])], forward_fn=run_sample
         )
+        self.assertEqual(report.sites[0].observer, "obs")
+        self.assertEqual(report.sites[0].sites, ("left", "right"))
         self.assertEqual(model.obs.updates, 4)
         self.assertEqual(len(model.obs.events), 4)
         self.assertIs(model.alias, model.obs)
