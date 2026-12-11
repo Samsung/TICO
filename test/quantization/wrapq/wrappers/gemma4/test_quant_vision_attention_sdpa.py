@@ -180,26 +180,30 @@ class TestGemma4VisionAttentionSDPALayout(unittest.TestCase):
                     with torch.no_grad():
                         quantized(hidden, rope)
 
-                    # Independently reconstruct the fused core, then apply the
-                    # calibrated head-major grid before the output projection.
-                    query = torch.randn(
+                    # Zero scores give exactly uniform weights for these
+                    # power-of-two lengths. Dyadic values make their mean exact,
+                    # so contraction rounding cannot cross a quantization bin.
+                    query = torch.zeros(
                         1, seq_len, attention.num_heads, attention.head_dim
                     )
-                    key = torch.randn(
+                    key = torch.zeros(
                         1, seq_len, attention.num_key_value_heads, attention.head_dim
                     )
-                    value = torch.randn_like(key)
-                    keys = key.transpose(1, 2).repeat_interleave(
-                        attention.num_key_value_groups, dim=1
+                    value = (
+                        torch.arange(1, key.numel() + 1, dtype=key.dtype).reshape_as(
+                            key
+                        )
+                        / key.numel()
                     )
-                    values = value.transpose(1, 2).repeat_interleave(
-                        attention.num_key_value_groups, dim=1
+                    # Independently derive the head-major core output, including
+                    # GQA repetition, before applying the frozen channel grid.
+                    raw = (
+                        value.transpose(1, 2)
+                        .mean(dim=2, keepdim=True)
+                        .repeat_interleave(attention.num_key_value_groups, dim=1)
+                        .expand(-1, -1, seq_len, -1)
                     )
-                    logits = (
-                        query.transpose(1, 2) @ keys.transpose(-2, -1)
-                    ) * attention.scaling
-                    bound = attention._sdpa_logits_absmax()
-                    raw = logits.clamp(-bound, bound).softmax(-1) @ values
+                    self.assertGreater(torch.unique(scale).numel(), 1)
                     expected = (
                         torch.fake_quantize_per_channel_affine(
                             raw, scale, zp, axis, -32768, 32767
