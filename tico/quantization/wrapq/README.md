@@ -51,6 +51,11 @@ A typical workflow consists of three conceptual stages:
    ranges.
 3. **Convert:** validate and freeze the collected state for quantized execution.
 
+The floating-point dtype is part of the model definition and is selected before
+`prepare()`: changing it afterwards is unsupported, while device-only transfers
+remain supported. When a different floating-point dtype is required, prepare and
+calibrate the model again.
+
 `EMAObserver` owns independent min/max buffers, including for one-dimensional
 per-channel inputs and parameters. Mutating an input after collection does not
 change saved statistics; resetting the observer does not modify the observed tensor.
@@ -358,22 +363,13 @@ FP64 SSE stay together during scoring, avoiding explicit device transfers inside
 the candidate/row loops. A later observation on another device moves the small
 state at entry while preserving accumulated statistics.
 
-Module dtype moves also preserve Dataset MSE calibration statistics, including
-the original FP32 ranges, candidate grids and bounds, FP64 SSE, and integer
-counts and zero points. Combined device and dtype moves carry those values to
-the destination device at their original precision. Matmul-aware observers
-inherit this protection for their calibration statistics.
-
-The floating-point dtype and the quantization dtype/qscheme are fixed before
-`prepare()`; re-dtyping a prepared model is unsupported, so the protection
-above is defensive rather than a supported workflow. It covers
-calibration statistics only: an installed grid is an ordinary registered buffer,
-so `_cached_scale` and `_frozen_minimum`/`_frozen_maximum` follow the module
-dtype while `_cached_zp` keeps its integer dtype. If a floating-dtype move does
-happen, a per-channel grid rejects the new scale dtype on the next
-`fake_quant()` or `compute_qparams()` call and a per-tensor grid silently
-re-rounds; reset and recalibrate instead of continuing. See
-[Freezing and checkpoints](#freezing-and-checkpoints).
+Dataset MSE observers restore their calibration statistics across a module
+dtype move: the original FP32 ranges, candidate grids and bounds, FP64 SSE, and
+integer counts and zero points keep their storage precision, and device moves
+carry those values to the destination device unchanged. Matmul-aware observers
+inherit this protection. It is a defensive property rather than a supported
+workflow: changing the floating-point dtype after `prepare()` stays
+unsupported, as described in [Quantization flow](#2-quantization-flow).
 
 Use the shared runner so runtime activations receive the two replay passes:
 
@@ -582,9 +578,10 @@ calibration cycle before freezing or conversion.
 
 FP64 operands are formed before weighted products/reductions, accumulation is
 chunk bounded, and exact-zero activation mass is tracked separately under the
-same symmetric/asymmetric solver conventions as ordinary OCTAV. Dtype-only moves
-such as `.half()` preserve range and FP64 scratch precision; device moves preserve
-accumulated values. Non-finite gradients/activations, shape mismatch, invalid
+same symmetric/asymmetric solver conventions as ordinary OCTAV. A dtype move
+keeps range and FP64 scratch precision defensively, and device moves preserve
+accumulated values; changing the floating-point dtype after `prepare()` is
+unsupported. Non-finite gradients/activations, shape mismatch, invalid
 weighted statistics and solver nonconvergence raise diagnostics. Separate nonzero
 mass avoids cancellation against dominant exact-zero weights. Per-bin integer
 sample counts supply an FP64 summation roundoff bound for statistic validation;
@@ -773,10 +770,6 @@ Old whole-module objects lacking the schema require reprepare/recalibrate; Gemma
 old cache-only schema cannot establish whole-model readiness. Percentile frozen
 execution needs no reservoir, but mid-calibration reservoir resumption is not
 promised.
-
-Installed grids are observer buffers rather than protected statistics, so they
-are not dtype-stable. A floating-dtype move after `prepare()` is unsupported;
-if one happens, reset and recalibrate before conversion.
 
 New wrappers implement `_all_observers`/`local_observer_groups`, optional subtree
 capabilities, `_prepare_calibration` for local parameters, and pure
