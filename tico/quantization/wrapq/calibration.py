@@ -294,13 +294,11 @@ def _preflight(root):
                             f"site {site}, step {step.name!r}: missing required context: {', '.join(sorted(missing))}"
                         )
         except ObserverNotReadyError as exc:
-            if item.required:
+            # Only genuinely unavailable disabled optional state is skippable.
+            if item.required or observer.enabled or observer.authoritative_collection:
                 raise ObserverNotReadyError(
                     f"Calibration {item.context()}: {exc}"
                 ) from exc
-            # Only genuinely unavailable disabled optional state is skippable.
-            if observer.enabled or observer.authoritative_collection:
-                raise
             item.status, item.reason = "unavailable", item.unavailable_reason(exc)
         except Exception as exc:
             prefix = f"Calibration {item.context()}:"

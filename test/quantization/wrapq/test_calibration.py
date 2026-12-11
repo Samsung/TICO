@@ -406,6 +406,46 @@ class TestCalibration(unittest.TestCase):
         self.assertIn("site input (override address: 'branch.input')", message)
         self.assertNotIn("step ", message)
 
+    def test_fatal_optional_preflight_readiness_keeps_context_and_cause(self):
+        for fatal_policy in ("enabled", "authoritative"):
+            for ancestry in ("bound", "unbound", "legacy"):
+                with self.subTest(fatal_policy=fatal_policy, ancestry=ancestry):
+                    observer = NoStepFailureObserver(name="local_optional")
+                    model = OptionalWrapper()
+                    model.add_module("optional", observer)
+                    prepared_fixture(model)
+                    if ancestry == "bound":
+                        observer.config_path = "branch.optional"
+                    elif ancestry == "legacy":
+                        del observer.config_path
+                    if fatal_policy == "enabled":
+                        observer.enabled = True
+                        self.assertFalse(observer.authoritative_collection)
+                    else:
+                        observer.compute_qparams()
+                        self.assertTrue(observer.authoritative_collection)
+                        self.assertFalse(observer.enabled)
+                    self.assertEqual(observer.collection_plan(), ())
+                    factory, callback = Mock(), Mock()
+                    with self.assertRaises(ObserverNotReadyError) as raised:
+                        calibrate(model, data_factory=factory, forward_fn=callback)
+                    address = (
+                        " (override address: 'branch.optional')"
+                        if ancestry == "bound"
+                        else ""
+                    )
+                    self.assertEqual(
+                        str(raised.exception),
+                        f"Calibration site optional{address}, pass static: "
+                        "no-data policy is not ready",
+                    )
+                    self.assertNotIn("step ", str(raised.exception))
+                    cause = raised.exception.__cause__
+                    self.assertIsInstance(cause, ObserverNotReadyError)
+                    self.assertEqual(str(cause), "no-data policy is not ready")
+                    factory.assert_not_called()
+                    callback.assert_not_called()
+
     def test_success_and_skipped_reasons_and_report_schema_are_unchanged(self):
         model = prepare(nn.Linear(2, 2, bias=False), PTQConfig(activation=no_quant()))
         report = calibrate(model, data_factory=list, forward_fn=run_sample)
