@@ -20,7 +20,8 @@ import unittest
 import torch
 
 from tico.quantization import convert, prepare
-from tico.quantization.config.ptq import PTQConfig
+from tico.quantization.config import affine, PTQConfig
+from tico.quantization.wrapq.dtypes import DType
 from tico.quantization.wrapq.mode import Mode
 from tico.quantization.wrapq.wrappers.gemma4.quant_model import (
     _get_placeholder_mask,
@@ -125,6 +126,59 @@ def _make_gemma4_model():
 
     config = _make_gemma4_config()
     return Gemma4Model(config).eval()
+
+
+@unittest.skipUnless(_has_gemma4(), _SKIP_MSG)
+class TestGemma4ConfigPaths(unittest.TestCase):
+    """Public wrapping preserves text and vision policy addresses."""
+
+    def test_internal_chains_round_trip_reported_policy_addresses(self):
+        """Editing either chain's address changes only its selected policy."""
+        rng_state = torch.get_rng_state()
+        self.addCleanup(torch.set_rng_state, rng_state)
+        torch.manual_seed(2026)
+        paths = {
+            "language_model.layers.0.self_attn.q_proj.act_in": (
+                "wrapped.language_model.wrapped.layers.0.wrapped.self_attn.wrapped"
+                ".q_proj.wrapped"
+            ),
+            "language_model.layers.0.self_attn.k_proj.act_in": (
+                "wrapped.language_model.wrapped.layers.0.wrapped.self_attn.wrapped"
+                ".k_proj.wrapped"
+            ),
+            "vision_tower.encoder.layers.0.mlp.gate_proj.linear.act_in": (
+                "wrapped.vision_tower.wrapped.encoder.wrapped.layers.0.wrapped"
+                ".mlp.wrapped.gate_proj.wrapped.linear.wrapped"
+            ),
+            "vision_tower.encoder.layers.0.mlp.up_proj.linear.act_in": (
+                "wrapped.vision_tower.wrapped.encoder.wrapped.layers.0.wrapped"
+                ".mlp.wrapped.up_proj.wrapped.linear.wrapped"
+            ),
+        }
+        prepared = prepare(_make_gemma4_model(), PTQConfig())
+        reported = []
+        for address, module_path in paths.items():
+            observer = prepared.get_submodule(module_path).obs_act_in
+            self.assertEqual(observer.config_path, address)
+            self.assertEqual(observer.diagnostic_name, address)
+            self.assertEqual(observer.name, "act_in")
+            reported.append(observer.diagnostic_name)
+
+        for selected in (reported[0], reported[2]):
+            with self.subTest(override_address=selected):
+                config = PTQConfig()
+                config.set_override(selected, affine(DType.uint(4)))
+                fresh = prepare(_make_gemma4_model(), config)
+                for address, module_path in paths.items():
+                    observer = fresh.get_submodule(module_path).obs_act_in
+                    original = prepared.get_submodule(module_path).obs_act_in
+                    self.assertEqual(observer.config_path, address)
+                    self.assertEqual(
+                        observer.dtype,
+                        DType.uint(4) if address == selected else DType.uint(8),
+                    )
+                    self.assertIs(type(observer), type(original))
+                    self.assertEqual(observer.qscheme, original.qscheme)
 
 
 # ---------------------------------------------------------------------------

@@ -16,12 +16,12 @@
 
 import copy
 import unittest
-from typing import Optional
+from typing import cast, Optional
 
 import torch
 
 from tico.quantization import convert, prepare
-from tico.quantization.config.ptq import PTQConfig
+from tico.quantization.config import affine, PTQConfig
 from tico.quantization.wrapq.dtypes import DType
 from tico.quantization.wrapq.mode import Mode
 from tico.quantization.wrapq.wrap_helper import PTQWrapHelper
@@ -218,7 +218,9 @@ class TestPTQWrapHelper(unittest.TestCase):
         prepared = prepare(module, config)
         self.assertIsInstance(prepared, PTQWrapper)
         self.assertIsInstance(prepared.wrapped, ExternalQuantLinear)
-        self.assertIs(prepared.wrapped.qcfg, config)
+        self.assertIsNot(prepared.wrapped.qcfg, config)
+        self.assertEqual(prepared.wrapped.qcfg, config)
+        self.assertIs(prepared.wrapped.qcfg.model_args, config.model_args)
         self.assertIs(prepared.wrapped.module, module)
         self.assertEqual(module.constructor_calls, 1)
         self.assertIs(prepared.wrapped._mode, Mode.CALIB)
@@ -228,6 +230,134 @@ class TestPTQWrapHelper(unittest.TestCase):
         reference.freeze_qparams()
         self.assertIs(quantized.wrapped._mode, Mode.QUANT)
         torch.testing.assert_close(quantized(sample), reference(sample), rtol=0, atol=0)
+
+
+class TestPTQWrapDiagnosticScope(unittest.TestCase):
+    """Bind one configuration root per public wrapping operation."""
+
+    def setUp(self):
+        rng_state = torch.get_rng_state()
+        self.addCleanup(torch.set_rng_state, rng_state)
+        torch.manual_seed(0)
+
+    def test_prepare_and_direct_helper_bind_root_without_copying_model_args(self):
+        tensor = torch.tensor([1.0])
+        config = PTQConfig(model_args={"tensor": tensor})
+        original_dict = dict(vars(config))
+        prepared = cast(PTQWrapper, prepare(nn.Linear(2, 2), config))
+        direct = cast(
+            PTQWrapper,
+            PTQWrapHelper().wrap_supported(
+                nn.Linear(2, 2), config, fp_name="unrelated_python_name"
+            ),
+        )
+        for wrapper in (prepared, direct):
+            wrapped = cast(QuantLinear, wrapper.wrapped)
+            with self.subTest(entrypoint=wrapper):
+                self.assertEqual(wrapped.obs_act_in.config_path, "act_in")
+                self.assertEqual(wrapped.obs_weight.config_path, "weight")
+                self.assertEqual(wrapped.obs_act_in.name, "act_in")
+                self.assertEqual(wrapped.qcfg._diagnostic_scope, ())
+                self.assertIsNot(wrapped.qcfg, config)
+                self.assertIs(wrapped.qcfg.model_args, config.model_args)
+                self.assertIs(wrapped.qcfg.model_args["tensor"], tensor)
+        self.assertEqual(direct.wrapped.fp_name, "unrelated_python_name")
+        self.assertIsNot(prepared.wrapped.qcfg, direct.wrapped.qcfg)
+        self.assertEqual(vars(config), original_dict)
+        self.assertIsNone(config._diagnostic_scope)
+
+    def test_nested_generic_and_container_recursion_keeps_all_prefixes(self):
+        model = nn.Module()
+        original_sequence = nn.Sequential(nn.Linear(2, 2), nn.Linear(2, 2))
+        model.branch = nn.ModuleDict({"block": nn.ModuleList([original_sequence])})
+        config = PTQConfig(
+            strict_wrap=False,
+            overrides={"branch.block.0.0.act_in": {"dtype": DType.uint(4)}},
+        )
+        prepared = prepare(model, config, inplace=False)
+        first, second = prepared.branch["block"][0]
+        self.assertEqual(
+            first.wrapped.obs_act_in.config_path, "branch.block.0.0.act_in"
+        )
+        self.assertEqual(
+            second.wrapped.obs_act_in.config_path, "branch.block.0.1.act_in"
+        )
+        self.assertEqual(first.wrapped.obs_act_in.dtype, DType.uint(4))
+        self.assertEqual(second.wrapped.obs_act_in.dtype, DType.uint(8))
+        self.assertEqual(first.wrapped.fp_name, "branch.block.0.0")
+        self.assertEqual(second.wrapped.fp_name, "branch.block.0.1")
+        self.assertIsInstance(original_sequence[0], nn.Linear)
+        self.assertIsNone(config._diagnostic_scope)
+
+        cloned = copy.deepcopy(prepared)
+        self.assertEqual(
+            cloned.branch["block"][0][0].wrapped.obs_act_in.config_path,
+            "branch.block.0.0.act_in",
+        )
+        self.assertEqual(
+            cloned.branch["block"][0][1].wrapped.qcfg._diagnostic_scope,
+            ("branch", "block", "0", "1"),
+        )
+
+        addresses = [child.wrapped.obs_act_in.config_path for child in (first, second)]
+        for index, address in enumerate(addresses):
+            with self.subTest(override_address=address):
+                fresh_config = PTQConfig(
+                    strict_wrap=False,
+                    overrides={"branch.block.0.0.act_in": affine(DType.uint(4))},
+                )
+                assert address is not None
+                fresh_config.set_override(address, affine(DType.uint(16)))
+                fresh = prepare(copy.deepcopy(model), fresh_config)
+                observers = [
+                    child.wrapped.obs_act_in for child in fresh.branch["block"][0]
+                ]
+                expected = [DType.uint(4), DType.uint(8)]
+                expected[index] = DType.uint(16)
+                self.assertEqual([observer.dtype for observer in observers], expected)
+                self.assertEqual(
+                    [observer.config_path for observer in observers], addresses
+                )
+                self.assertEqual(
+                    [type(observer) for observer in observers],
+                    [type(first.wrapped.obs_act_in), type(second.wrapped.obs_act_in)],
+                )
+
+    def test_selected_subtree_rebases_diagnostics_and_preserves_effective_overrides(
+        self,
+    ):
+        config = PTQConfig(
+            overrides={"selected.act_in": {"dtype": DType.uint(4)}},
+            model_args={"profile": "tiny"},
+        )._with_root_scope()
+        subtree = config.child("selected")
+        original_overrides = copy.deepcopy(subtree.overrides)
+        prepared = cast(PTQWrapper, prepare(nn.Linear(2, 2), subtree))
+        direct = cast(
+            PTQWrapper, PTQWrapHelper().wrap_supported(nn.Linear(2, 2), subtree)
+        )
+        for wrapper in (prepared, direct):
+            wrapped = cast(QuantLinear, wrapper.wrapped)
+            with self.subTest(entrypoint=wrapper):
+                self.assertEqual(wrapped.obs_act_in.config_path, "act_in")
+                self.assertEqual(wrapped.obs_act_in.dtype, DType.uint(4))
+                self.assertEqual(wrapped.qcfg.overrides, original_overrides)
+                self.assertIs(wrapped.qcfg.activation, subtree.activation)
+                self.assertIs(wrapped.qcfg.model_args, subtree.model_args)
+        self.assertEqual(subtree._diagnostic_scope, ("selected",))
+        self.assertEqual(subtree.overrides, original_overrides)
+
+    def test_low_level_wrappers_and_try_wrap_do_not_bind_unknown_scope(self):
+        config = PTQConfig()
+        wrapped = PTQWrapper(nn.Linear(2, 2), qcfg=config, fp_name="module_path")
+        attempted = PTQWrapHelper().try_wrap(
+            nn.Linear(2, 2), config, fp_name="other", raise_on_fail=True
+        )
+        for wrapper in (wrapped, attempted):
+            quant_linear = cast(QuantLinear, cast(PTQWrapper, wrapper).wrapped)
+            self.assertIsNone(quant_linear.obs_act_in.config_path)
+            self.assertEqual(quant_linear.obs_act_in.name, "act_in")
+        self.assertIsNone(config._diagnostic_scope)
 
 
 if __name__ == "__main__":

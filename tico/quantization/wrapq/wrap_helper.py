@@ -42,6 +42,16 @@ class PTQWrapHelper:
         *,
         fp_name: Optional[str] = None,
     ) -> nn.Module:
+        """Wrap using override addresses relative to the supplied config root."""
+        return self._wrap_supported(root, qcfg._with_root_scope(), fp_name=fp_name)
+
+    def _wrap_supported(
+        self,
+        root: nn.Module,
+        qcfg: PTQConfig,
+        *,
+        fp_name: Optional[str] = None,
+    ) -> nn.Module:
         """
         Recursively attempt to wrap boundaries. Strictness is applied at every boundary.
 
@@ -140,7 +150,7 @@ class PTQWrapHelper:
                 )
                 if wrapped is child:
                     assert not self.strict_wrap
-                    wrapped = self.wrap_supported(
+                    wrapped = self._wrap_supported(
                         wrapped,
                         child_cfg,
                         fp_name=child_fp_name,
@@ -161,7 +171,7 @@ class PTQWrapHelper:
                 )
                 if wrapped is child:
                     assert not self.strict_wrap
-                    wrapped = self.wrap_supported(
+                    wrapped = self._wrap_supported(
                         wrapped,
                         child_cfg,
                         fp_name=child_fp_name,
@@ -193,7 +203,7 @@ class PTQWrapHelper:
                 raise_on_fail=self.strict_wrap,
             )
             if wrapped is child:
-                wrapped = self.wrap_supported(
+                wrapped = self._wrap_supported(
                     wrapped,
                     child_cfg,
                     fp_name=child_fp_name,

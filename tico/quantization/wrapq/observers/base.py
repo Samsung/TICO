@@ -130,6 +130,7 @@ class ObserverBase(nn.Module, ABC):
     ):
         super().__init__()
         self.name = name
+        self.config_path: Optional[str] = None
         self.dtype = dtype
         self.qscheme = qscheme
         self.channel_axis = channel_axis if qscheme.is_per_channel() else None
@@ -141,6 +142,12 @@ class ObserverBase(nn.Module, ABC):
         self._provenance: Optional[str] = None
         self._observed_shape: Optional[tuple[int, ...]] = None
         self._reset_collection_progress()
+
+    @property
+    def diagnostic_name(self) -> str:
+        """Configuration owner address, or the local role for unscoped objects."""
+        path = getattr(self, "config_path", None)
+        return self.name if path is None else path
 
     def collection_steps(self) -> tuple[CollectionStep, ...]:
         """Declare stable, ordered steps. Override to opt into explicit collection.

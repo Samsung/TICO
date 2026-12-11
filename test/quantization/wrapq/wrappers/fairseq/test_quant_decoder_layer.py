@@ -13,7 +13,7 @@
 # limitations under the License.
 
 import unittest
-from typing import Dict, Optional
+from typing import Dict, List, Optional
 
 import torch
 import torch.nn as nn
@@ -240,6 +240,71 @@ class TestQuantFairseqDecoderLayer(unittest.TestCase):
         )
         st2 = layer.encoder_attn._get_input_buffer(inc)
         self.assertEqual(st2["prev_key"].shape[-2], L_enc)
+
+    def test_default_names_keep_independent_incremental_cache_identity(self):
+        # Construct separately with the public default fp_name=None. Both layers
+        # share observer roles, but must retain per-instance runtime namespaces.
+        layers = [
+            QuantFairseqDecoderLayer(
+                DummyFSDecoderLayer(embed_dim=8, num_heads=2, use_attn_ln=False),
+                qcfg=PTQConfig(),
+            ).eval()
+            for _ in range(2)
+        ]
+        self.assertTrue(all(layer._mode is Mode.NO_QUANT for layer in layers))
+        self_keys = [layer.self_attn._state_key for layer in layers]
+        cross_keys = [layer.encoder_attn._state_key for layer in layers]
+        self.assertEqual(len(set(self_keys + cross_keys)), 4)
+
+        tokens = torch.randn(2, 1, 8)
+        encoder = torch.randn(3, 1, 8)
+        shared: Dict[str, Dict[str, Optional[torch.Tensor]]] = {}
+        separate: List[Dict[str, Dict[str, Optional[torch.Tensor]]]] = [{}, {}]
+        with torch.no_grad():
+            for step in range(2):
+                shared_x = tokens[step : step + 1]
+                reference_x = shared_x.clone()
+                for index, layer in enumerate(layers):
+                    shared_x, _, _ = layer(
+                        shared_x, encoder_out=encoder, incremental_state=shared
+                    )
+                    reference_x, _, _ = layer(
+                        reference_x,
+                        encoder_out=encoder,
+                        incremental_state=separate[index],
+                    )
+                    torch.testing.assert_close(shared_x, reference_x, rtol=0, atol=0)
+                    # On the first token, the second layer must not append to
+                    # the first layer's self-attention K/V.
+                    for field in ("prev_key", "prev_value"):
+                        cached = shared[self_keys[index]][field]
+                        assert cached is not None
+                        self.assertEqual(cached.shape[-2], step + 1)
+
+            self.assertEqual(set(shared), set(self_keys + cross_keys))
+            for index, layer in enumerate(layers):
+                for key in (self_keys[index], cross_keys[index]):
+                    for field in ("prev_key", "prev_value"):
+                        torch.testing.assert_close(
+                            shared[key][field],
+                            separate[index][key][field],
+                            rtol=0,
+                            atol=0,
+                        )
+                # Static cross-attention must retain this layer's encoder
+                # projections, rather than reusing the other layer's cache.
+                for field, projection in (
+                    ("prev_key", layer.encoder_attn.k_proj),
+                    ("prev_value", layer.encoder_attn.v_proj),
+                ):
+                    expected = projection(encoder).view(3, 1, 2, 4).permute(1, 2, 0, 3)
+                    torch.testing.assert_close(
+                        shared[cross_keys[index]][field], expected, rtol=0, atol=0
+                    )
+            first_key = shared[cross_keys[0]]["prev_key"]
+            second_key = shared[cross_keys[1]]["prev_key"]
+            assert first_key is not None and second_key is not None
+            self.assertFalse(torch.equal(first_key, second_key))
 
     # 5) forward_external single-step: returns new_k/new_v in BH layout and [1,B,E] output
     def test_forward_external_single_step(self):

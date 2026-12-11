@@ -12,10 +12,18 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import copy
+import inspect
+import tempfile
 import unittest
+from dataclasses import asdict
+from pathlib import Path
+
+import torch
 
 from tico.quantization.config.ptq import PTQConfig
 from tico.quantization.config.specs import affine, mx
+from tico.quantization.recipes.config import save_effective_config, to_plain_data
 from tico.quantization.wrapq.dtypes import DType
 from tico.quantization.wrapq.observers.affine_base import AffineObserverBase
 from tico.quantization.wrapq.observers.ema import EMAObserver
@@ -219,6 +227,66 @@ class TestPTQConfigChild(unittest.TestCase):
 
         self.assertNotIn("x", parent.overrides)
         self.assertEqual(child.get_kwargs("x")["qscheme"], QScheme.PER_TENSOR_SYMM)
+
+
+class TestPTQDiagnosticScope(unittest.TestCase):
+    """Keep configuration ancestry separate from public quantization settings."""
+
+    def test_known_root_and_unknown_ancestry_remain_distinct(self):
+        original = PTQConfig()
+        self.assertIsNone(original._diagnostic_scope)
+        # Old configurations have no per-instance diagnostic metadata.
+        del original._diagnostic_scope
+        self.assertIsNone(getattr(original, "_diagnostic_scope", None))
+        self.assertIsNone(original.child("branch")._diagnostic_scope)
+
+        root = original._with_root_scope()
+        left = root.child("left")
+        right = root.child("right")
+        self.assertEqual(root._diagnostic_scope, ())
+        self.assertEqual(left._diagnostic_scope, ("left",))
+        self.assertEqual(left.child("0")._diagnostic_scope, ("left", "0"))
+        self.assertEqual(right._diagnostic_scope, ("right",))
+        self.assertIsNone(getattr(original, "_diagnostic_scope", None))
+
+    def test_copies_preserve_scope_without_cross_contaminating_siblings(self):
+        parent = PTQConfig(
+            overrides={"left.act_in": affine(DType.uint(4))},
+            model_args={"tensor": torch.tensor([1.0])},
+        )._with_root_scope()
+        left = parent.child("left")
+        for clone in (copy.copy(left), copy.deepcopy(left)):
+            with self.subTest(copy=type(clone).__name__):
+                self.assertEqual(clone._diagnostic_scope, ("left",))
+                self.assertEqual(
+                    clone.child("nested")._diagnostic_scope, ("left", "nested")
+                )
+                self.assertEqual(clone.get_kwargs("act_in"), left.get_kwargs("act_in"))
+                clone.set_override("act_in", affine(DType.uint(6)))
+                self.assertEqual(left.get_kwargs("act_in")["dtype"], DType.uint(4))
+        self.assertEqual(parent.child("right")._diagnostic_scope, ("right",))
+        self.assertIs(parent.model_args, left.model_args)
+
+    def test_scope_is_excluded_from_public_config_and_effective_serialization(self):
+        original = PTQConfig(overrides={"act_in": affine(DType.uint(4))})
+        root = original._with_root_scope()
+        scoped = copy.copy(original)
+        scoped._diagnostic_scope = ("private_scope",)
+
+        self.assertNotIn("_diagnostic_scope", inspect.signature(PTQConfig).parameters)
+        for config in (root, scoped):
+            with self.subTest(scope=config._diagnostic_scope):
+                self.assertEqual(config, original)
+                self.assertEqual(repr(config), repr(original))
+                self.assertEqual(asdict(config), asdict(original))
+                self.assertEqual(to_plain_data(config), to_plain_data(original))
+                self.assertNotIn("_diagnostic_scope", asdict(config))
+                with tempfile.TemporaryDirectory() as temp_dir:
+                    path = Path(temp_dir) / "effective_config.yaml"
+                    save_effective_config(path, {"ptq": config})
+                    serialized = path.read_text(encoding="utf-8")
+                self.assertNotIn("_diagnostic_scope", serialized)
+                self.assertNotIn("private_scope", serialized)
 
 
 if __name__ == "__main__":
