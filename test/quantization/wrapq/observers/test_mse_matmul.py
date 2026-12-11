@@ -42,6 +42,11 @@ from test.quantization.wrapq.observers.test_dataset_mse import _reference
 
 _BUDGET_WARNING = r"Observer .*: contraction extent \d+ exceeds search_chunk_size=\d+\."
 
+# Observer name used by the tests. Warning assertions compare against this
+# literal instead of reading it back from the observer, which is the same object
+# the production warning composes its text from.
+_ROLE_NAME = "arbitrary role name"
+
 
 @contextmanager
 def _capture_budget_warnings():
@@ -124,17 +129,19 @@ class MatmulObserverTest(unittest.TestCase):
 
     def _observer(self, kind="linear", **kwargs):
         observer = MSEMatMulObserver if kind == "linear" else MSEBatchedMatMulObserver
-        return observer(name="arbitrary role name", dtype=UINT4, num_grid=8, **kwargs)
+        return observer(name=_ROLE_NAME, dtype=UINT4, num_grid=8, **kwargs)
 
     def _collect_with_budget_warning(self, observer, samples):
         with self.assertWarnsRegex(UserWarning, _BUDGET_WARNING):
             return _collect(observer, samples)
 
-    def _assert_budget_warning(self, caught, observer, extent):
+    def _assert_budget_warning(self, caught, observer, extent, label):
+        # ``label`` is the expected observer identifier spelled out by the test,
+        # not a value read back from the observer under test.
         self.assertEqual(len(caught), 1)
         self.assertIs(caught[0].category, UserWarning)
         message = str(caught[0].message)
-        self.assertIn(f"Observer {observer.name!r}", message)
+        self.assertIn(f"Observer {label!r}", message)
         self.assertIn(
             f"contraction extent {extent} exceeds search_chunk_size="
             f"{observer.search_chunk_size}",
@@ -237,7 +244,7 @@ class MatmulObserverTest(unittest.TestCase):
                     observer.observe(observation)
                     observer.end_step("candidate_error")
                 if extent > budget:
-                    self._assert_budget_warning(caught, observer, extent)
+                    self._assert_budget_warning(caught, observer, extent, _ROLE_NAME)
                 else:
                     self.assertEqual(caught, [])
                 self._assert_reference(observer, [sample, sample])
@@ -279,16 +286,16 @@ class MatmulObserverTest(unittest.TestCase):
             self.assertEqual(caught, [])
             observation = Observation(decode[0], {"attention_matmul": decode[1]})
             observer.observe(observation)
-            self._assert_budget_warning(caught, observer, budget + 1)
+            self._assert_budget_warning(caught, observer, budget + 1, _ROLE_NAME)
             observer.observe(observation)
             observer.end_step("candidate_error")
-        self._assert_budget_warning(caught, observer, budget + 1)
+        self._assert_budget_warning(caught, observer, budget + 1, _ROLE_NAME)
         previous_sse = observer.candidate_sse.clone()
 
         observer.reset()
         with _capture_budget_warnings() as caught:
             _collect(observer, samples)
-        self._assert_budget_warning(caught, observer, budget + 1)
+        self._assert_budget_warning(caught, observer, budget + 1, _ROLE_NAME)
         torch.testing.assert_close(observer.candidate_sse, previous_sse, rtol=0, atol=0)
         self._assert_reference(observer, samples)
 
