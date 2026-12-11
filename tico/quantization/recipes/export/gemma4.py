@@ -71,6 +71,7 @@ from tico.quantization.wrapq.wrappers.gemma4.static_vision_profile import (
 from tico.quantization.wrapq.wrappers.gemma4.utils import (
     assert_gemma4_dense_no_moe,
     gemma4_decode_capacity,
+    gemma4_finalize_layout_issue,
     gemma4_single_token_quantization_supported,
     resolve_gemma4_shared_kv_suffix,
     validate_gemma4_compact_decode_quantization,
@@ -1215,6 +1216,7 @@ def _gemma4_text_pipeline_manifest(
         raise ValueError("Unsupported Gemma4 export.decode_kv_policy.")
     compact = decode_kv_policy == "compact_sliding_v1"
     boundary, producers = resolve_gemma4_shared_kv_suffix(qtext.layers)
+    finalize_layout_issue = gemma4_finalize_layout_issue(qtext.layers[boundary:])
     finalize_supported = gemma4_single_token_quantization_supported(
         qtext.layers[boundary:],
         per_layer_input_observer=getattr(qtext, "obs_per_layer_inputs", None),
@@ -1270,7 +1272,8 @@ def _gemma4_text_pipeline_manifest(
         "finalize_unsupported_reason": (
             None
             if finalize_supported
-            else "Shape-dependent activation quantization is not supported."
+            else finalize_layout_issue
+            or "Shape-dependent activation quantization is not supported."
         ),
         "rope_convention": "pre_negated_sin",
         "execution_mode": "fake_quantize" if artifact_tag == "q" else "native",
@@ -1425,7 +1428,8 @@ def export_gemma4_per_layer(
             if text_manifest is not None and not text_manifest["finalize_supported"]:
                 raise ValueError(
                     "export.ple_prefill_split requires supported single-token decoder "
-                    "quantization; use ple_prefill_split=false for full PLE export."
+                    f"quantization/layout: {text_manifest['finalize_unsupported_reason']} "
+                    "Use ple_prefill_split=false for full PLE export."
                 )
             lookup = Gemma4PLEEmbeddingExportAdapter(qtext)
             resolved_format = _resolve_ple_embedding_format(

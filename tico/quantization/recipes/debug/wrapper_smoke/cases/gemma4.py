@@ -2739,6 +2739,7 @@ class Gemma4TextLogitsCase(Gemma4BaseCase):
 
         owner = getattr(quantized, "wrapped", quantized)
         text = self._text_owner(quantized)
+        adapter = Gemma4TextLogitsPrefillExportAdapter(owner, text).eval()
         with torch.no_grad():
             embeds = text.embed_tokens(eval_sample.kwargs["input_ids"])
             ple = None
@@ -2754,24 +2755,18 @@ class Gemma4TextLogitsCase(Gemma4BaseCase):
             for layer_type in text.unique_layer_types:
                 cos, sin = text.rotary_emb(embeds, positions, layer_type)
                 rope[layer_type] = self._export_text_rope((cos, sin), cfg)
-                masks[layer_type] = _causal_mask(
-                    embeds.shape[1], text.qcfg.attention_mask_fill_value
-                )
-            # These synthetic samples have no padding or extra restrictions.
-            # A keep vector preserves SDPA's UINT8 control-input contract.
-            layer_types = text.config.layer_types
-            assert layer_types is not None
-            for layer, layer_type in zip(text.layers, layer_types):
-                decoder = cast(
-                    "QuantGemma4TextDecoderLayer", cast("PTQWrapper", layer).wrapped
-                )
-                attention = cast("QuantGemma4TextAttention", decoder.self_attn.wrapped)
-                if attention.attn_options.export_layout("prefill") == "sdpa":
+                # The adapter validated that every layer sharing this entry
+                # has the same resolved contract. These samples have no padding.
+                if adapter.mask_optional_by_layer_type[layer_type]:
                     masks[layer_type] = torch.ones(
                         embeds.shape[:2], device=embeds.device, dtype=torch.uint8
                     )
+                else:
+                    masks[layer_type] = _causal_mask(
+                        embeds.shape[1], text.qcfg.attention_mask_fill_value
+                    )
         return ExportInvocation(
-            Gemma4TextLogitsPrefillExportAdapter(owner, text).eval(),
+            adapter,
             ForwardInput((embeds, ple, masks, rope)),
         )
 

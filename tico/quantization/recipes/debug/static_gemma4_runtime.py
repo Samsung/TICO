@@ -798,6 +798,22 @@ class StaticGemma4Runtime:
             self.shared_kv_suffix_start < len(self.prefill_layers)
         )
 
+    def _validate_prefill_finalize(self, enabled: bool) -> None:
+        """Check the selected suffix before allocating cache or split PLE state."""
+        if not enabled or self.shared_kv_suffix_start >= len(self.prefill_layers):
+            return
+        pipeline = getattr(self, "_text_pipeline", None)
+        if pipeline is not None:
+            if not pipeline.finalize_supported:
+                raise ValueError(pipeline.finalize_unsupported_reason)
+            return
+        validate_gemma4_single_token_quantization(
+            self.prefill_layers[self.shared_kv_suffix_start :],
+            per_layer_input_observer=getattr(
+                self.text_model, "obs_per_layer_inputs", None
+            ),
+        )
+
     def _get_split_ple_stages(
         self,
     ) -> tuple[nn.Module, nn.Module, nn.Module, nn.Module]:
@@ -831,6 +847,7 @@ class StaticGemma4Runtime:
         self, input_ids: torch.Tensor, h0: torch.Tensor, valid_len: int
     ) -> _SplitPrefillPLE:
         """Compute only S*K and 1*(L-K) PLE from the original fused H0."""
+        self._validate_prefill_finalize(True)
         prefix_lookup, prefix_projection, suffix_lookup, suffix_projection = (
             self._get_split_ple_stages()
         )
@@ -1106,6 +1123,7 @@ class StaticGemma4Runtime:
             raise ValueError(
                 "last_token_only and ple_prefill_split must be booleans or None."
             )
+        self._validate_prefill_finalize(enabled)
         # An explicit full reference call always uses the original PLE producer.
         split = split and enabled and self._has_split_ple()
         llm_input_ids = batch["llm_input_ids"].to(self.device)
@@ -1141,6 +1159,7 @@ class StaticGemma4Runtime:
         ``[1, max_seq]`` layout, and the configured last-token-only and split
         PLE modes apply as in :meth:`prefill`.
         """
+        self._validate_prefill_finalize(self.last_token_only_prefill)
         llm_input_ids = input_ids.to(self.device)
         valid = _normalize_valid_token_mask(
             llm_input_ids, attention_mask, pad_token_id=None, device=self.device
@@ -1177,6 +1196,9 @@ class StaticGemma4Runtime:
         split: bool,
     ) -> torch.Tensor:
         """Build masks, RoPE and PLE for fused decoder inputs and run prefill."""
+        self._validate_prefill_finalize(
+            self.last_token_only_prefill if last_token_only is None else last_token_only
+        )
         attention_masks, position_embeddings = self.build_prefill_masks_and_rope(
             llm_input_ids,
             attention_mask.to(self.device),
@@ -1287,16 +1309,7 @@ class StaticGemma4Runtime:
             raise ValueError(
                 "Gemma4 prefill valid_len must fit the max_seq - 1 cache capacity."
             )
-        if last_token_only and self.shared_kv_suffix_start < len(self.prefill_layers):
-            pipeline = getattr(self, "_text_pipeline", None)
-            if pipeline is not None and not pipeline.finalize_supported:
-                raise ValueError(pipeline.finalize_unsupported_reason)
-            validate_gemma4_single_token_quantization(
-                self.prefill_layers[self.shared_kv_suffix_start :],
-                per_layer_input_observer=getattr(
-                    self.text_model, "obs_per_layer_inputs", None
-                ),
-            )
+        self._validate_prefill_finalize(last_token_only)
         split_ple = isinstance(per_layer_inputs, _SplitPrefillPLE)
         if split_ple:
             assert isinstance(per_layer_inputs, _SplitPrefillPLE)

@@ -1016,6 +1016,9 @@ class Gemma4TextLogitsPrefillExportAdapter(nn.Module):
     ``attention_masks`` retains additive tensors for explicit attention. For
     SDPA prefill supply ``None`` or a ``(B, S)`` bool/UINT8 keep vector; arbitrary
     additive restrictions and biases cannot be represented by the fused graph.
+    Layers of the same type share one dictionary entry and must have the same
+    resolved prefill mask contract. Different layer types may use different
+    contracts; export per-layer stages when one type needs both contracts.
     """
 
     def __init__(self, wrapped_lm: nn.Module, wrapped_text_model: nn.Module):
@@ -1040,6 +1043,25 @@ class Gemma4TextLogitsPrefillExportAdapter(nn.Module):
             [layer.as_export_module("prefill", return_kv=False) for layer in decoders]
         )
         self.layer_types = tuple(cast(list[str], text.config.layer_types))
+        self.mask_optional_by_layer_type: dict[str, bool] = {}
+        first_layer_by_type: dict[str, int] = {}
+        for index, (layer_type, layer) in enumerate(zip(self.layer_types, self.layers)):
+            mask_optional = cast(
+                Gemma4TextDecoderLayerPrefillExportAdapter, layer
+            ).mask_optional
+            if (
+                layer_type in self.mask_optional_by_layer_type
+                and self.mask_optional_by_layer_type[layer_type] != mask_optional
+            ):
+                raise ValueError(
+                    f"Gemma4 text logits prefill attention_masks[{layer_type!r}] cannot "
+                    f"serve layers {first_layer_by_type[layer_type]} and {index} with "
+                    "incompatible SDPA keep-vector/None and explicit additive-mask "
+                    "contracts. Select one prefill mask contract for each layer type "
+                    "or export per-layer stages."
+                )
+            self.mask_optional_by_layer_type[layer_type] = mask_optional
+            first_layer_by_type.setdefault(layer_type, index)
         self.norm = text.norm
         lm = cast("QuantGemma4ForConditionalGeneration", wrapped_lm)
         self.lm_head = lm.lm_head

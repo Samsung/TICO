@@ -24,6 +24,7 @@ import torch
 from tico.quantization.config.specs import no_quant
 from tico.quantization.recipes.debug.export_regression import _state_contract
 from tico.quantization.recipes.debug.static_gemma4_runtime import (
+    _SplitPrefillPLE,
     StaticGemma4RuntimeConfig,
 )
 
@@ -46,6 +47,65 @@ class _ExplicitPLEStage(torch.nn.Module):
 
 @unittest.skipUnless(_has_gemma4(), "transformers Gemma4 modules are required")
 class TestStaticGemma4SplitPLE(unittest.TestCase):
+    def test_sdpa_finalize_rejection_preserves_split_buffers_and_stages(self):
+        runtime = fixture.make_runtime(prefill_layout="sdpa")
+        batch = fixture.make_batch(4)
+        ids = batch["llm_input_ids"]
+        with torch.no_grad():
+            runtime.prefill(batch, last_token_only=False)
+            runtime.decode_one(torch.tensor([[17]]))
+            hidden = runtime.token_embedding(ids)
+            ple = runtime._build_per_layer_inputs(ids, hidden)
+        boundary = runtime.shared_kv_suffix_start
+        prefix = ple[:, :, :boundary].clone()
+        suffix = ple[:, 3:4, boundary:].clone()
+        split = _SplitPrefillPLE(prefix, suffix, boundary)
+        prefix_values, suffix_values = prefix.clone(), suffix.clone()
+        masks, rope = runtime.build_prefill_masks_and_rope(ids, batch["attention_mask"])
+        stages = runtime._get_split_ple_stages()
+        stage_calls = []
+        handles = [
+            stage.register_forward_pre_hook(
+                lambda module, args: stage_calls.append(module)
+            )
+            for stage in stages
+        ]
+        caches = runtime.layer_caches
+        cache_values = fixture.cache_snapshot(runtime)
+        retained = [cache.retained_len for cache in caches]
+        past_len = runtime.past_len
+        source = runtime._ple_cache_source
+        try:
+            invocations = (
+                lambda: runtime.prefill(
+                    batch, last_token_only=True, ple_prefill_split=True
+                ),
+                lambda: runtime.prefill_decoder(
+                    hidden, split, masks, rope, 4, last_token_only=True
+                ),
+                lambda: runtime._prefill_decoder(
+                    hidden, split, masks, rope, 4, last_token_only=True
+                ),
+                lambda: runtime._build_split_per_layer_inputs(ids, hidden, 4),
+            )
+            for invoke in invocations:
+                with self.assertRaisesRegex(ValueError, "finalize.*(layout|SDPA|sdpa)"):
+                    invoke()
+                self.assertIs(runtime.layer_caches, caches)
+                self.assert_caches_close(runtime, cache_values)
+                self.assertEqual(runtime.past_len, past_len)
+                self.assertEqual([cache.retained_len for cache in caches], retained)
+                self.assertIs(split.prefix, prefix)
+                self.assertIs(split.suffix, suffix)
+                torch.testing.assert_close(prefix, prefix_values, atol=0, rtol=0)
+                torch.testing.assert_close(suffix, suffix_values, atol=0, rtol=0)
+                self.assertIs(runtime._split_ple_stages, stages)
+                self.assertIs(runtime._ple_cache_source, source)
+                self.assertEqual(stage_calls, [])
+        finally:
+            for handle in handles:
+                handle.remove()
+
     def assert_caches_close(self, runtime, expected, *, split=False, quantized=False):
         # A bounded PLE projection changes GEMM width even for the S-token
         # producer prefix. Only float split execution needs the same FP32

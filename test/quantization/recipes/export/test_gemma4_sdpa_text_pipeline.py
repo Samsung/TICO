@@ -32,6 +32,7 @@ from tico.quantization.config.specs import affine
 from tico.quantization.recipes.debug.export_regression import _state_contract
 from tico.quantization.recipes.export.gemma4 import (
     _prepare_gemma4_export_model,
+    _select_export_attention_layouts,
     _unwrap_gemma4_components,
     export_gemma4_per_layer,
 )
@@ -84,7 +85,7 @@ class TestGemma4SDPATextPipeline(unittest.TestCase):
         torch.set_num_threads(1)
         self.addCleanup(torch.set_num_threads, previous_threads)
 
-    def _connected(self, *, quantized, shared):
+    def _connected(self, *, quantized, shared, all_sdpa=False):
         from transformers.models.gemma4.configuration_gemma4 import Gemma4Config
         from transformers.models.gemma4.modeling_gemma4 import (
             Gemma4ForConditionalGeneration,
@@ -143,8 +144,14 @@ class TestGemma4SDPATextPipeline(unittest.TestCase):
             reference = model
         else:
             reference, _ = _prepare_gemma4_export_model(copy.deepcopy(model), args)
-        qmodel, _, _, text = _unwrap_gemma4_components(reference)
-        for index, layer in enumerate(text.layers):
+        qmodel, _, vision, text = _unwrap_gemma4_components(reference)
+        if all_sdpa:
+            # Exercise the normal production option, including the shared
+            # suffix; the prior mixed fixture deliberately kept it unrolled.
+            args["attention"] = {"prefill_layout": "sdpa"}
+            _select_export_attention_layouts(text, vision, args)
+        for index, layer in enumerate(text.layers) if not all_sdpa else ():
+
             # A mixed manifest must represent each layer independently. Keep
             # one shared consumer additive, including its decode/finalize alias.
             _attention(layer).select_prefill_export_layout(
@@ -192,13 +199,34 @@ class TestGemma4SDPATextPipeline(unittest.TestCase):
             manifest = json.loads(manifest_path.read_text())
             self.assertEqual(manifest["schema_version"], 3)
             expected_contracts = ["causal"] * len(text.layers)
-            if shared:
+            if shared and not all_sdpa:
                 expected_contracts[-1] = "additive"
             self.assertEqual(
                 [layer["prefill_attention_mask"] for layer in manifest["layers"]],
                 expected_contracts,
             )
             pipeline = load_gemma4_text_pipeline(root)
+            self.assertEqual(pipeline.finalize_supported, not (shared and all_sdpa))
+            if shared and all_sdpa:
+                self.assertFalse(manifest["finalize_supported"])
+                self.assertIn(
+                    "matching prefill/decode", manifest["finalize_unsupported_reason"]
+                )
+                self.assertIn("layer 2", manifest["finalize_unsupported_reason"])
+                self.assertIs(pipeline.finalize_layers[0], pipeline.decode_layers[2])
+                # Preserve full-prefill/decode loading for older schema-3
+                # writers that incorrectly advertised this optional alias.
+                manifest["finalize_supported"] = True
+                manifest["finalize_unsupported_reason"] = None
+                manifest_path.write_text(json.dumps(manifest))
+                contradictory = load_gemma4_text_pipeline(root)
+                self.assertFalse(contradictory.finalize_supported)
+                reason = contradictory.finalize_unsupported_reason
+                assert reason is not None
+                self.assertIn("matching prefill/decode", reason)
+                self.assertIs(
+                    contradictory.finalize_layers[0], contradictory.decode_layers[2]
+                )
             wrapper_head_inputs: list[torch.Tensor] = []
             saved_head_inputs: list[torch.Tensor] = []
             handle = runtime.lm_head.register_forward_pre_hook(
@@ -238,9 +266,17 @@ class TestGemma4SDPATextPipeline(unittest.TestCase):
                 self.assertEqual(
                     list(output_grid.scale), source_output.scale.flatten().tolist()
                 )
-                normalized = linear.obs_act_in.fake_quant(
-                    text.norm(wrapper_head_inputs[phase])
-                )
+                reference_hidden = wrapper_head_inputs[phase]
+                if all_sdpa:
+                    # This additional capability test exercises one more fused
+                    # shared-consumer layer. Match the head's actual incoming
+                    # boundary rather than accumulating independent per-stage
+                    # frozen-grid rounding across the entire decoder stack.
+                    reference_hidden = saved_head_inputs[phase]
+                    expected = runtime._apply_final_logit_softcapping(
+                        qmodel.lm_head(text.norm(reference_hidden))[:, -1, :]
+                    )
+                normalized = linear.obs_act_in.fake_quant(text.norm(reference_hidden))
                 # Verify the upstream SDPA/decoder/norm difference is at most
                 # one normalized-input quantum before propagating it through
                 # the actual serialized projection weights. Host softcapping
@@ -365,17 +401,30 @@ class TestGemma4SDPATextPipeline(unittest.TestCase):
                         for op in decode.runtime.program.operators
                     )
                 )
-            if shared:
+            if shared and not all_sdpa:
                 self.assertIs(pipeline.finalize_layers[0], pipeline.decode_layers[2])
             hidden = runtime.token_embedding(batch["llm_input_ids"])
             masks, rope = runtime.build_prefill_masks_and_rope(
                 batch["llm_input_ids"], batch["attention_mask"]
             )
             expected = runtime.prefill_decoder(hidden, None, masks, rope, 4)
-            if shared:
+            if shared and not all_sdpa:
                 expected_finalized = runtime.prefill_decoder(
                     hidden, None, masks, rope, 4, last_token_only=True
                 )
+            if shared and all_sdpa:
+                before = cache_snapshot(runtime)
+                past_len = runtime.past_len
+                with self.assertRaisesRegex(ValueError, "matching prefill/decode"):
+                    runtime.prefill_decoder(
+                        hidden, None, masks, rope, 4, last_token_only=True
+                    )
+                self.assertEqual(runtime.past_len, past_len)
+                for actual_pair, expected_pair in zip(cache_snapshot(runtime), before):
+                    for actual_value, expected_value in zip(actual_pair, expected_pair):
+                        torch.testing.assert_close(
+                            actual_value, expected_value, atol=0, rtol=0
+                        )
             token = torch.tensor([[17]])
             reference_runtime = copy.copy(runtime)
             runtime.use_text_pipeline(str(root))
@@ -397,12 +446,14 @@ class TestGemma4SDPATextPipeline(unittest.TestCase):
             # Artifact metadata owns dispatch even when the source selection
             # changes after loading; Circle execution reads no source weights.
             for layer in text.layers:
-                _attention(layer).select_prefill_export_layout("unrolled")
+                _attention(layer).select_prefill_export_layout(
+                    "sdpa" if shared and not all_sdpa else "unrolled"
+                )
             actual = runtime.prefill_decoder(hidden, None, masks, rope, 4)
             assert_logits(actual, expected, 0)
             full_cache = cache_snapshot(runtime)
             assert_cache_copies(full_cache)
-            if shared:
+            if shared and not all_sdpa:
                 finalized = runtime.prefill_decoder(
                     hidden, None, masks, rope, 4, last_token_only=True
                 )
@@ -415,6 +466,20 @@ class TestGemma4SDPATextPipeline(unittest.TestCase):
                             actual_value, expected_value, atol=0, rtol=0
                         )
                 assert_cache_copies(cache_snapshot(runtime))
+            if shared and all_sdpa:
+                past_len = runtime.past_len
+                with self.assertRaisesRegex(ValueError, "matching prefill/decode"):
+                    runtime.prefill_decoder(
+                        hidden, None, masks, rope, 4, last_token_only=True
+                    )
+                self.assertEqual(runtime.past_len, past_len)
+                for actual_pair, expected_pair in zip(
+                    cache_snapshot(runtime), full_cache
+                ):
+                    for actual_value, expected_value in zip(actual_pair, expected_pair):
+                        torch.testing.assert_close(
+                            actual_value, expected_value, atol=0, rtol=0
+                        )
             # Decode's counterpart must start from the actual saved-prefill
             # storage values. Independent Torch prefill can straddle different
             # frozen thresholds, which would otherwise compare different cache
@@ -424,7 +489,9 @@ class TestGemma4SDPATextPipeline(unittest.TestCase):
             reference_runtime.decode_kv_policy = runtime.decode_kv_policy
             expected_decode = reference_runtime.decode_one(token)
             actual_decode = runtime.decode_one(token)
-            assert_logits(actual_decode, expected_decode, 2 if shared else 1)
+            assert_logits(
+                actual_decode, expected_decode, 2 if shared and not all_sdpa else 1
+            )
             assert_cache_copies(cache_snapshot(runtime), previous=full_cache)
             # Removing or contradicting declarations must fail before execution.
             manifest["layers"][0].pop("prefill_attention_mask")
@@ -441,3 +508,8 @@ class TestGemma4SDPATextPipeline(unittest.TestCase):
 
     def test_frozen_int16_mixed_prefill_shared_finalize_and_decode(self):
         self._connected(quantized=True, shared=True)
+
+    def test_frozen_int16_all_sdpa_prefill_supports_full_and_decode_without_finalize(
+        self,
+    ):
+        self._connected(quantized=True, shared=True, all_sdpa=True)

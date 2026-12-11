@@ -29,7 +29,10 @@ import torch
 from torch import nn
 
 from tico.circle.runtime import CircleReferenceRuntime, ExecutionMode
-from tico.quantization.wrapq.wrappers.gemma4.utils import gemma4_decode_capacity
+from tico.quantization.wrapq.wrappers.gemma4.utils import (
+    gemma4_decode_capacity,
+    gemma4_finalize_attention_layout_issue,
+)
 from tico.utils.signature import ModelInputSpec
 
 
@@ -403,6 +406,30 @@ def load_gemma4_text_pipeline(
                     raise ValueError(
                         "Gemma4 shared-KV producer/consumer qparams do not match."
                     )
+    finalize_supported = manifest["finalize_supported"]
+    finalize_reason = manifest.get("finalize_unsupported_reason")
+    incompatible_layer = next(
+        (
+            layer["layer_index"]
+            for layer in layers[boundary:]
+            if layer.get("prefill_attention_mask") == "causal"
+        ),
+        None,
+    )
+    if version == 3 and incompatible_layer is not None:
+        # Schema 3 retains additive/unrolled decode artifacts. A causal SDPA
+        # suffix prefill cannot be replaced by that graph, even if an older
+        # exporter incorrectly advertised the finalize alias as supported.
+        finalize_supported = False
+        finalize_reason = gemma4_finalize_attention_layout_issue(
+            "sdpa", "unrolled", layer_index=incompatible_layer
+        )
+    if not finalize_supported and (
+        not isinstance(finalize_reason, str) or not finalize_reason.strip()
+    ):
+        finalize_reason = (
+            "Gemma4 single-token finalize is unsupported by this pipeline."
+        )
     lm_head = stage(
         manifest["lm_head_artifact"],
         {"hidden_states": [1, 1, hidden]},
@@ -417,8 +444,8 @@ def load_gemma4_text_pipeline(
         producers,
         capacity,
         tuple(layers),
-        manifest["finalize_supported"],
-        manifest.get("finalize_unsupported_reason"),
+        finalize_supported,
+        finalize_reason,
         hidden,
         ple_dim,
         manifest["rope_convention"],

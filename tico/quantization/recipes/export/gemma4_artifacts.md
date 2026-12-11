@@ -163,6 +163,14 @@ logits. Token lookup, vision/fusion and PLE lookup/projection remain separate
 host or staged operations. Shared-KV models use the existing per-layer staged
 export rather than this composite adapter.
 
+The composite mask dictionary is keyed by attention `layer_type`, so every layer
+of one type must use the same actual prefill mask ABI: additive explicit
+attention, or SDPA with no mask/a bool or UINT8 keep vector. Construction rejects
+incompatible layouts within one type with the affected type and layer indices.
+Different types may use different ABIs (for example SDPA full attention and
+unrolled sliding attention). Per-layer export stages have independent mask inputs
+and are not subject to this composite-dictionary restriction.
+
 The adapter requires the actual external-embedding and cache paths to have been
 calibrated before conversion. Its live capability/mode guards preserve frozen
 source state; constructing or exporting it does not collect statistics. The two
@@ -557,6 +565,27 @@ preserving invocation-local KV does the host prepare the latest `C_i-1` prompt
 tokens as persistent past for normal decode at absolute position `L`.
 `last_token_only_prefill` and `ple_prefill_split` retain their existing support
 conditions and frozen observer domains.
+
+A finalize alias also requires each trailing shared-consumer layer's resolved
+prefill and decode attention layouts to match. For example,
+`attention.prefill_layout: sdpa` with the default unrolled decode remains valid
+for full prefill and ordinary decode, but cannot use the decode graph to replace
+an SDPA shared-consumer prefill suffix. Select `last_token_only_prefill: false`
+and `ple_prefill_split: false` for that configuration. A prefix using SDPA with
+an unrolled shared-consumer suffix remains eligible; layers outside the trailing
+suffix do not restrict this alias, and a model without shared consumers needs no
+alias. Existing observer-policy requirements still apply independently.
+
+`text_pipeline.json` records this restriction through the existing
+`finalize_supported: false` and an actionable `finalize_unsupported_reason`.
+No schema, checkpoint, decode artifact, or frozen grid changes are needed. The
+schema-3 loader independently checks the causal-SDPA suffix metadata against
+its additive decode ABI. It disables the effective finalize capability and
+preserves the decode-alias structure even if an older manifest incorrectly
+advertises support; the effective capability and reason identify the incompatible
+layer, while full-prefill and decode stages still load. Public static prefill routes
+reject an unsupported last-token/split-PLE request before cache, position, or
+split-PLE preparation state changes.
 
 Quantized finalize supports identity/per-tensor affine activation observers,
 including the PLE boundary. Per-channel and MX activation policies are rejected

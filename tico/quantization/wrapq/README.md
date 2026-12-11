@@ -855,6 +855,23 @@ for decode. The prefill adapter then takes no `attention_mask` (pass `None`):
 causality and the sliding window are attributes and every key is valid, so
 `key_valid` is omitted.
 
+Last-token-only prefill may reuse decode graphs only when prefill and decode
+layouts match throughout the actual trailing shared-KV consumer suffix. SDPA
+in the producing prefix alone remains eligible, and a model without that suffix
+needs no matching-layout restriction. For an incompatible suffix, select full
+prefill with `last_token_only_prefill: false` and `ple_prefill_split: false`; see
+the [Gemma4 artifact contract](../recipes/export/gemma4_artifacts.md#last-token-only-generation-prefill).
+
+The composite `Gemma4TextLogitsPrefillExportAdapter` keeps its
+`dict[layer_type, Optional[Tensor]]` mask ABI. All layers of one type must
+therefore resolve to the same prefill mask contract: SDPA keep-vector/`None`
+or explicit additive mask. Construction rejects incompatible same-type layers
+before forwarding or tracing, identifying their indices and recommending
+per-layer stages. Different types may mix these contracts. The text-logits
+smoke exporter consumes the resolved adapter contracts and constructs one mask
+per type; per-layer stages retain independent mask operands and may mix layouts
+within a type.
+
 `model_args.vision.attention.layout: sdpa` selects the operator for the vision
 encoder. Vision attention is bidirectional, so padding is the only mask: the
 encoder hands its layers a `(B, S)` keep vector instead of the additive
