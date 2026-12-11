@@ -364,18 +364,15 @@ counts and zero points. Combined device and dtype moves carry those values to
 the destination device at their original precision. Matmul-aware observers
 inherit this protection for their calibration statistics.
 
-This protection covers calibration statistics only. Installed grids are
-separate registered buffers: `_cached_scale` and
-`_frozen_minimum`/`_frozen_maximum` follow the module dtype, while `_cached_zp`
-keeps its integer dtype. A dtype move after freezing therefore re-rounds eager
-fake quantization to the new dtype and does not request recalibration for a
-per-tensor grid. Because the grid is already installed, the move limits the
-precision of the frozen representation rather than the chosen grid. Only
-Dataset MSE, matmul-aware, and OCTAV observers restore their selection
-statistics at storage precision, so a dtype move before freezing can shift the
-selected grid for MinMax and the streaming MSE observer. A per-channel grid
-instead rejects the lowered scale dtype on the next `fake_quant()` or
-`compute_qparams()` call, so the grid has to be reset and recalibrated; see
+The floating-point dtype and the quantization dtype/qscheme are fixed before
+`prepare()`; re-dtyping a prepared model is unsupported, so the protection
+above is defensive rather than a supported workflow. It covers
+calibration statistics only: an installed grid is an ordinary registered buffer,
+so `_cached_scale` and `_frozen_minimum`/`_frozen_maximum` follow the module
+dtype while `_cached_zp` keeps its integer dtype. If a floating-dtype move does
+happen, a per-channel grid rejects the new scale dtype on the next
+`fake_quant()` or `compute_qparams()` call and a per-tensor grid silently
+re-rounds; reset and recalibrate instead of continuing. See
 [Freezing and checkpoints](#freezing-and-checkpoints).
 
 Use the shared runner so runtime activations receive the two replay passes:
@@ -777,12 +774,9 @@ old cache-only schema cannot establish whole-model readiness. Percentile frozen
 execution needs no reservoir, but mid-calibration reservoir resumption is not
 promised.
 
-Installed grids are observer buffers, so a module dtype move after freezing
-re-rounds eager fake quantization to the new dtype. For a per-tensor grid this
-does not request recalibration; see
-[Dataset MSE calibration](#dataset-mse-calibration). A per-channel grid instead
-rejects the lowered scale dtype when frozen execution or `compute_qparams()`
-runs, so the grid has to be reset and recalibrated.
+Installed grids are observer buffers rather than protected statistics, so they
+are not dtype-stable. A floating-dtype move after `prepare()` is unsupported;
+if one happens, reset and recalibrate before conversion.
 
 New wrappers implement `_all_observers`/`local_observer_groups`, optional subtree
 capabilities, `_prepare_calibration` for local parameters, and pure
