@@ -120,9 +120,17 @@ def validate_static_length(length: object, capacity: int) -> int:
     return length
 
 
-def require_static_decoder_inputs(attention_mask, position_embeddings) -> None:
-    """Reject missing host inputs instead of entering an eager fallback."""
-    if not isinstance(attention_mask, torch.Tensor):
+def require_static_decoder_inputs(
+    attention_mask, position_embeddings, *, mask_optional: bool = False
+) -> None:
+    """Reject missing host inputs instead of entering an eager fallback.
+
+    ``mask_optional`` permits ``attention_mask=None`` for graphs whose mask is
+    carried by operator attributes rather than a host tensor.
+    """
+    if mask_optional and attention_mask is None:
+        pass
+    elif not isinstance(attention_mask, torch.Tensor):
         raise ValueError("Static decoder export requires an explicit attention_mask.")
     if (
         not isinstance(position_embeddings, (tuple, list))

@@ -241,20 +241,69 @@ def resolve_gemma4_shared_kv_suffix(
     return boundary, producers
 
 
+def gemma4_finalize_attention_layout_issue(
+    prefill_layout: str, decode_layout: str, *, layer_index: Optional[int] = None
+) -> Optional[str]:
+    """Describe an unsafe substitution of a decode graph for prefill attention."""
+    if prefill_layout == decode_layout:
+        return None
+    return (
+        "Gemma4 single-token finalize requires matching prefill/decode attention "
+        "layouts in the trailing shared-consumer suffix"
+        f"{f' at layer {layer_index}' if layer_index is not None else ''}: "
+        f"prefill={prefill_layout!r}, decode={decode_layout!r}. "
+        "Disable last_token_only_prefill and ple_prefill_split, or use matching "
+        "attention layouts for these suffix layers. Full prefill and ordinary "
+        "decode remain supported."
+    )
+
+
+def gemma4_finalize_layout_issue(layers: Iterable[nn.Module]) -> Optional[str]:
+    """Check only the supplied shared-consumer suffix's resolved export graphs."""
+    for layer in layers:
+        decoder = getattr(layer, "wrapped", layer)
+        wrapper = getattr(decoder, "self_attn", decoder)
+        attention = getattr(wrapper, "wrapped", wrapper)
+        if not bool(getattr(attention, "is_kv_shared_layer", False)):
+            continue
+        options = getattr(attention, "attn_options", None)
+        if options is None:
+            continue
+        issue = gemma4_finalize_attention_layout_issue(
+            options.export_layout("prefill"),
+            options.export_layout("decode"),
+            layer_index=getattr(attention, "layer_idx", None),
+        )
+        if issue is not None:
+            return issue
+    return None
+
+
+def validate_gemma4_finalize_attention_layouts(layers: Iterable[nn.Module]) -> None:
+    """Reject a shared-consumer finalize alias with different attention graphs."""
+    issue = gemma4_finalize_layout_issue(layers)
+    if issue is not None:
+        raise ValueError(issue)
+
+
 def validate_gemma4_single_token_quantization(
     layers: Iterable[nn.Module],
     *,
     per_layer_input_observer: Optional[ObserverBase] = None,
 ) -> None:
-    """Require token-independent frozen activation grids for suffix slicing.
+    """Require compatible attention graphs and frozen grids for suffix slicing.
 
-    The initial implementation supports the canonical static backend's
+    A decode alias must first retain the suffix's selected prefill attention
+    layout. Prefix graphs are unaffected. The quantization check supports the
+    canonical static backend's
     per-tensor affine or identity activations. Arbitrary per-channel activation
     axes and dynamic MX exponent groups can depend on the removed query axis;
     they need a separate shape/domain proof. Weight and bias policies are
     unaffected, including per-channel and MX weights. This check never collects
     statistics, switches modes, or replaces frozen grids.
     """
+    layers = tuple(layers)
+    validate_gemma4_finalize_attention_layouts(layers)
     issue = _gemma4_single_token_quantization_issue(
         layers, per_layer_input_observer=per_layer_input_observer
     )
@@ -271,9 +320,11 @@ def gemma4_single_token_quantization_supported(
     *,
     per_layer_input_observer: Optional[ObserverBase] = None,
 ) -> bool:
-    """Report policy support for manifests without disabling ordinary export."""
+    """Report finalize graph/policy support without disabling ordinary export."""
+    layers = tuple(layers)
     return (
-        _gemma4_single_token_quantization_issue(
+        gemma4_finalize_layout_issue(layers) is None
+        and _gemma4_single_token_quantization_issue(
             layers, per_layer_input_observer=per_layer_input_observer
         )
         is None
@@ -944,3 +995,28 @@ def ensure_static_shape(
     actual_tuple = tuple(int(v) for v in tensor.shape)
     if actual_tuple != expected_tuple:
         raise ValueError(f"{name} expected shape {expected_tuple}, got {actual_tuple}.")
+
+
+def sdpa_logits_absmax(observer: Any, *, owner: str) -> float:
+    """Return the frozen logit range carried as the SDPA ``logits_absmax``.
+
+    SDPA saturates scores symmetrically, so an asymmetric logits grid maps to
+    the smallest symmetric range that contains it; no representable logit is
+    clipped by the operator.
+    """
+    qparams = observer.compute_qparams()
+    if qparams is None:
+        raise RuntimeError(
+            f"{owner} SDPA layout requires an affine logits observer to derive "
+            "logits_absmax."
+        )
+    scale, zero_point = qparams
+    if scale.numel() != 1:
+        raise RuntimeError(
+            f"{owner} SDPA layout requires per-tensor logits qparams; the SDPA "
+            "score range is a single scalar."
+        )
+    dtype = observer.dtype
+    zp = int(zero_point.reshape(-1)[0])
+    steps = max(abs(int(dtype.qmin) - zp), abs(int(dtype.qmax) - zp))
+    return float(scale.reshape(-1)[0]) * float(steps)

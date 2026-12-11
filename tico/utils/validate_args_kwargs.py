@@ -228,6 +228,24 @@ class CircleRMSNormArgs:
 
 @enforce_type
 @dataclass
+class CircleSDPAArgs:
+    """
+    For the Circle custom operator SDPA (circle_custom::sdpa)
+    """
+
+    query: torch.fx.Node
+    key: torch.fx.Node
+    value: torch.fx.Node
+    key_valid: Optional[torch.fx.Node] = None
+    scale: float = 1.0
+    causal: bool = False
+    diagonal_offset: int = 0
+    window: int = 0
+    logits_absmax: float = 0.0
+
+
+@enforce_type
+@dataclass
 class ClampArgs:
     """
     clamp(Tensor self, Scalar? min=None, Scalar? max=None) -> Tensor

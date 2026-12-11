@@ -51,6 +51,9 @@ if TYPE_CHECKING:
     from tico.quantization.wrapq.wrappers.gemma4.quant_text_attention import (
         QuantGemma4TextAttention,
     )
+    from tico.quantization.wrapq.wrappers.gemma4.quant_text_decoder_layer import (
+        QuantGemma4TextDecoderLayer,
+    )
     from tico.quantization.wrapq.wrappers.gemma4.quant_text_model import (
         QuantGemma4TextModel,
     )
@@ -2736,6 +2739,7 @@ class Gemma4TextLogitsCase(Gemma4BaseCase):
 
         owner = getattr(quantized, "wrapped", quantized)
         text = self._text_owner(quantized)
+        adapter = Gemma4TextLogitsPrefillExportAdapter(owner, text).eval()
         with torch.no_grad():
             embeds = text.embed_tokens(eval_sample.kwargs["input_ids"])
             ple = None
@@ -2751,11 +2755,18 @@ class Gemma4TextLogitsCase(Gemma4BaseCase):
             for layer_type in text.unique_layer_types:
                 cos, sin = text.rotary_emb(embeds, positions, layer_type)
                 rope[layer_type] = self._export_text_rope((cos, sin), cfg)
-                masks[layer_type] = _causal_mask(
-                    embeds.shape[1], text.qcfg.attention_mask_fill_value
-                )
+                # The adapter validated that every layer sharing this entry
+                # has the same resolved contract. These samples have no padding.
+                if adapter.mask_optional_by_layer_type[layer_type]:
+                    masks[layer_type] = torch.ones(
+                        embeds.shape[:2], device=embeds.device, dtype=torch.uint8
+                    )
+                else:
+                    masks[layer_type] = _causal_mask(
+                        embeds.shape[1], text.qcfg.attention_mask_fill_value
+                    )
         return ExportInvocation(
-            Gemma4TextLogitsPrefillExportAdapter(owner, text).eval(),
+            adapter,
             ForwardInput((embeds, ple, masks, rope)),
         )
 

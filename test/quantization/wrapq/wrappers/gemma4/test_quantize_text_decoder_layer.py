@@ -21,7 +21,10 @@ import torch
 
 from tico.quantization import convert, prepare
 from tico.quantization.config.ptq import PTQConfig
+from tico.quantization.config.specs import affine
+from tico.quantization.wrapq.dtypes import DType
 from tico.quantization.wrapq.mode import Mode
+from tico.quantization.wrapq.qscheme import QScheme
 from tico.quantization.wrapq.wrappers.ptq_wrapper import PTQWrapper
 
 _SKIP_MSG = "required transformers Gemma4 modules are not installed"
@@ -186,6 +189,81 @@ class TestGemma4TextDecoderLayerSmoke(unittest.TestCase):
         )
         self.assertEqual(output[2].shape, output[1].shape)
         self.assertTrue(torch.isfinite(output[0]).all())
+
+    def test_prefill_sdpa_and_unrolled_decode_from_one_checkpoint(self):
+        """An unrolled checkpoint should fuse prefill only, keeping decode as is."""
+        import tico
+        from circle_schema import circle
+
+        custom = circle.BuiltinOperator.BuiltinOperator.CUSTOM
+        softmax = circle.BuiltinOperator.BuiltinOperator.SOFTMAX
+
+        def builtin_codes(circle_model):
+            model = circle.Model.ModelT.InitFromPackedBuf(circle_model.circle_binary, 0)
+            graph = model.subgraphs[0]
+            return graph, [
+                model.operatorCodes[op.opcodeIndex].builtinCode
+                for op in graph.operators
+            ]
+
+        prepared = prepare(
+            self.fp_layer,
+            PTQConfig(
+                activation=affine(DType.int(16), qscheme=QScheme.PER_TENSOR_SYMM)
+            ),
+        )
+        seq_len = 8
+        heads, head_dim = self.cfg.num_key_value_heads, self.cfg.head_dim
+        prefill_hidden = torch.randn(1, seq_len, self.cfg.hidden_size)
+        prefill_mask = torch.full((1, 1, seq_len, seq_len), -1e4).triu(1)
+        prefill_rope = _rope(1, seq_len, head_dim)
+        decode_hidden = torch.randn(1, 1, self.cfg.hidden_size)
+        past = (
+            torch.randn(1, heads, seq_len - 1, head_dim),
+            torch.randn(1, heads, seq_len - 1, head_dim),
+        )
+        decode_mask = torch.zeros(1, 1, 1, seq_len)
+        decode_rope = _rope(1, 1, head_dim)
+        with torch.no_grad():
+            prepared(
+                hidden_states=prefill_hidden,
+                position_embeddings=prefill_rope,
+                attention_mask=prefill_mask,
+                use_cache=True,
+            )
+            prepared(
+                hidden_states=decode_hidden,
+                position_embeddings=decode_rope,
+                attention_mask=decode_mask,
+                past_key_value=past,
+                use_cache=True,
+            )
+        quantized = convert(prepared)
+
+        attention = quantized.wrapped.self_attn.wrapped
+        attention.select_prefill_export_layout("sdpa")
+        self.assertEqual(attention.attn_options.layout, "unrolled")
+
+        # The default export keeps requiring the canonical NPU profile.
+        prefill = quantized.as_export_module("prefill", return_kv=True).eval()
+        graph, codes = builtin_codes(
+            tico.convert(prefill, (prefill_hidden, None, prefill_rope))
+        )
+        self.assertEqual(codes.count(custom), 1)
+        self.assertNotIn(softmax, codes)
+        # Hidden states and the two RoPE tables; no mask tensor.
+        self.assertEqual(len(graph.inputs), 3)
+
+        decode = quantized.as_export_module("decode", return_kv=True).eval()
+        _, codes = builtin_codes(
+            tico.convert(
+                decode,
+                (decode_hidden, decode_mask, decode_rope),
+                kwargs={"past_key_value": past},
+            )
+        )
+        self.assertNotIn(custom, codes)
+        self.assertIn(softmax, codes)
 
 
 if __name__ == "__main__":

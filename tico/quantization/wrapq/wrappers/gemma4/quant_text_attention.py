@@ -20,7 +20,11 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from tico.quantization.config.gemma4_attention import get_gemma4_text_attention_options
+from tico.quantization.config.gemma4_attention import (
+    AttentionLayout,
+    get_gemma4_text_attention_options,
+    with_prefill_layout,
+)
 from tico.quantization.config.ptq import ExportMode, PTQConfig
 from tico.quantization.wrapq.dtypes import INT16, UINT8
 from tico.quantization.wrapq.mode import Mode
@@ -36,6 +40,7 @@ from tico.quantization.wrapq.wrappers.gemma4.export_adapters import (
     Gemma4TextAttentionDecodeExportAdapter,
     Gemma4TextAttentionPrefillExportAdapter,
 )
+from tico.quantization.wrapq.wrappers.gemma4.utils import sdpa_logits_absmax
 from tico.quantization.wrapq.wrappers.ptq_wrapper import PTQWrapper
 from tico.quantization.wrapq.wrappers.quant_module_base import QuantModuleBase
 from tico.quantization.wrapq.wrappers.registry import try_register
@@ -59,6 +64,14 @@ class QuantGemma4TextAttention(QuantModuleBase):
       intended for reference evaluation.
     - ``unrolled`` groups query rows sharing K/V in rank-3 matmuls and avoids
       head-axis broadcasting for static NPU export.
+    - ``sdpa`` (opt-in) emits the fused ``SDPA`` custom operator from
+      token-major Q/K/V. Only the calibrated logit range and the output grid
+      are quantization state; the mask is the operator's static causal/window
+      band plus an optional per-key keep vector.
+
+    ``attn_options.prefill_layout="sdpa"`` selects ``sdpa`` for the static
+    prefill export graph only: calibration, eager execution, and the decode
+    export keep ``layout``, whose observers already cover the operator.
 
     The dense Gemma4 scope supports regular K/V-owning layers, global layers where
     ``attention_k_eq_v=True``, and shared-KV consumer layers. Dynamic runtime
@@ -115,6 +128,7 @@ class QuantGemma4TextAttention(QuantModuleBase):
             )
         self._cache_checkpoint_version = 2
         self.attn_options = get_gemma4_text_attention_options(self.qcfg)
+        self._sdpa_export_logits_absmax: Optional[float] = None
 
         self.module = fp_attn
         self.config = fp_attn.config
@@ -729,6 +743,10 @@ class QuantGemma4TextAttention(QuantModuleBase):
         for observer in self.cache_storage_observers():
             observer.require_frozen()
         self._validate_cache_conversion()
+        if self.attn_options.export_layout(mode) == "sdpa":
+            # Tracing cannot read observer buffers as Python scalars, so the
+            # attribute value is resolved here, before the export trace starts.
+            self._sdpa_export_logits_absmax = self._sdpa_logits_absmax()
 
     def observation_sources(self):
         """Declare local observations delivered by this wrapper during forward.
@@ -1346,6 +1364,212 @@ class QuantGemma4TextAttention(QuantModuleBase):
         )
         return self.o_proj(attn_output), attn_weights
 
+    def _sdpa_logits_absmax(self) -> float:
+        """Return the frozen logit range carried as ``logits_absmax``."""
+        return sdpa_logits_absmax(self.obs_logits, owner="Gemma4")
+
+    def select_prefill_export_layout(
+        self, prefill_layout: Optional[AttentionLayout]
+    ) -> None:
+        """Select the static prefill export layout of a prepared wrapper.
+
+        The observers calibrated for ``attn_options.layout`` cover the fused
+        operator, so a frozen checkpoint can switch its prefill graph to
+        ``"sdpa"`` without recalibration. Quantization state is not touched.
+        """
+        self.attn_options = with_prefill_layout(self.attn_options, prefill_layout)
+        self._sdpa_export_logits_absmax = None
+
+    def _forward_sdpa(
+        self,
+        *,
+        query_token_major: torch.Tensor,
+        key_states: torch.Tensor,
+        value_states: torch.Tensor,
+        attention_mask: Optional[torch.Tensor],
+        static_export: bool,
+    ) -> tuple[torch.Tensor, None]:
+        """Run the fused SDPA operator on token-major ``[B, S, H, D]`` tensors.
+
+        Causality, the cache offset, and the sliding window are operator
+        attributes. A ``(B, K)`` bool/uint8 keep mask becomes ``key_valid``. A
+        floating additive mask cannot be expressed by the operator: eager
+        execution evaluates the same score/softmax/PV definition with it, and
+        static export rejects it. Attention weights are internal to the
+        operator and are not returned.
+        """
+        batch_size, q_len, num_heads, head_dim = query_token_major.shape
+        num_kv_heads, k_len = key_states.size(1), key_states.size(2)
+        if (
+            num_heads != num_kv_heads * self.num_key_value_groups
+            or tuple(value_states.shape) != tuple(key_states.shape)
+            or key_states.size(0) != batch_size
+            or key_states.size(-1) != head_dim
+        ):
+            raise RuntimeError(
+                "Invalid Gemma4 SDPA tensor relationship: "
+                f"Q={tuple(query_token_major.shape)}, K={tuple(key_states.shape)}, "
+                f"V={tuple(value_states.shape)}, "
+                f"num_key_value_groups={self.num_key_value_groups}."
+            )
+        if self.training and self.attention_dropout > 0.0:
+            raise RuntimeError("Gemma4 SDPA layout does not support dropout.")
+
+        key_valid: Optional[torch.Tensor] = None
+        additive_mask: Optional[torch.Tensor] = None
+        if attention_mask is not None:
+            if torch.is_floating_point(attention_mask):
+                if static_export or torch.compiler.is_compiling():
+                    raise RuntimeError(
+                        "Gemma4 SDPA layout cannot export an additive attention "
+                        "mask: causality and the sliding window are SDPA "
+                        "attributes. Pass a (B, K) bool/uint8 keep mask or None."
+                    )
+                additive_mask = self._normalize_attention_mask_shape(
+                    attention_mask.to(query_token_major.device),
+                    q_len=q_len,
+                    k_len=k_len,
+                )
+            elif attention_mask.dtype not in (torch.bool, torch.uint8):
+                raise RuntimeError(
+                    "Gemma4 SDPA layout accepts a bool/uint8 keep mask, got "
+                    f"dtype={attention_mask.dtype}."
+                )
+            elif tuple(attention_mask.shape) != (batch_size, k_len):
+                raise RuntimeError(
+                    "Gemma4 SDPA keep mask must be shaped (B, K) = "
+                    f"({batch_size}, {k_len}), got {tuple(attention_mask.shape)}."
+                )
+            else:
+                key_valid = attention_mask.to(query_token_major.device)
+                if key_valid.dtype != torch.uint8:
+                    key_valid = key_valid.to(torch.uint8)
+
+        # The cache layout [B, Hkv, K, D] is token-major up to a singleton head
+        # axis for one KV head, so that case is a reshape rather than a permute.
+        if num_kv_heads == 1:
+            key_token_major = key_states.reshape(batch_size, k_len, 1, head_dim)
+            value_token_major = value_states.reshape(batch_size, k_len, 1, head_dim)
+        else:
+            key_token_major = key_states.transpose(1, 2)
+            value_token_major = value_states.transpose(1, 2)
+
+        needs_key_context = self._requires_observation_context(
+            self.obs_present_key, "attention_matmul"
+        )
+        needs_value_context = self._requires_observation_context(
+            self.obs_present_value, "attention_matmul"
+        )
+        if needs_key_context:
+            self._fq(
+                key_states,
+                self.obs_present_key,
+                context={
+                    "attention_matmul": AttentionKeyContext(
+                        query_token_major.float().transpose(1, 2),
+                        self.num_key_value_groups,
+                    )
+                },
+            )
+
+        logits_absmax = 0.0
+        calibration_logits: Optional[torch.Tensor] = None
+        if self._mode is Mode.CALIB:
+            # The fused operator computes scores in FLOAT32, independently of
+            # boundary storage. Reuse these scores only when V calibration
+            # actually requires probabilities; ordinary observers need no P.
+            query_heads = query_token_major.float().transpose(1, 2)
+            keys = key_states.float()
+            if self.num_key_value_groups != 1:
+                keys = keys.repeat_interleave(self.num_key_value_groups, dim=1)
+            calibration_logits = (query_heads @ keys.transpose(-2, -1)) * self.scaling
+            self._fq(calibration_logits, self.obs_logits)
+        elif self._mode is Mode.QUANT:
+            if torch.compiler.is_compiling():
+                if self._sdpa_export_logits_absmax is None:
+                    raise RuntimeError(
+                        "Gemma4 SDPA layout must be exported through "
+                        "as_export_module(), which resolves logits_absmax "
+                        "before tracing."
+                    )
+                logits_absmax = self._sdpa_export_logits_absmax
+            else:
+                logits_absmax = self._sdpa_logits_absmax()
+
+        window = int(cast(int, self.sliding_window)) if self.is_sliding else 0
+        weights: Optional[torch.Tensor] = None
+        if additive_mask is None:
+            if needs_value_context:
+                assert calibration_logits is not None
+                own = torch.arange(q_len, device=query_token_major.device).unsqueeze(1)
+                own = own + k_len - q_len
+                columns = torch.arange(
+                    k_len, device=query_token_major.device
+                ).unsqueeze(0)
+                allowed = columns <= own
+                if window > 0:
+                    allowed = allowed & (columns > own - window)
+                allowed = allowed.reshape(1, 1, q_len, k_len)
+                if key_valid is not None:
+                    allowed = allowed & (key_valid != 0).reshape(
+                        batch_size, 1, 1, k_len
+                    )
+                weights = torch.softmax(
+                    calibration_logits.masked_fill(~allowed, float("-inf")), dim=-1
+                ).masked_fill(~allowed, 0.0)
+            attn_out = torch.ops.circle_custom.sdpa(
+                query_token_major,
+                key_token_major,
+                value_token_major,
+                key_valid,
+                self.scaling,
+                True,
+                k_len - q_len,
+                window,
+                logits_absmax,
+            )
+        else:
+            query_heads = query_token_major.transpose(1, 2)
+            keys, values = key_states, value_states
+            if self.num_key_value_groups != 1:
+                keys = keys.repeat_interleave(self.num_key_value_groups, dim=1)
+                values = values.repeat_interleave(self.num_key_value_groups, dim=1)
+            logits = (query_heads @ keys.transpose(-2, -1)) * self.scaling
+            if logits_absmax > 0:
+                logits = logits.clamp(-logits_absmax, logits_absmax)
+            weights = torch.softmax(
+                logits + additive_mask, dim=-1, dtype=torch.float32
+            ).to(query_heads.dtype)
+            attn_out = (weights @ values).transpose(1, 2)
+
+        if needs_value_context:
+            assert weights is not None
+            self._fq(
+                value_states,
+                self.obs_present_value,
+                context={
+                    "attention_matmul": AttentionValueContext(
+                        weights, self.num_key_value_groups
+                    )
+                },
+            )
+
+        # Prefill selection leaves the calibration/eager layout unchanged.
+        # A batched output grid belongs to [B, H, S, D], whereas unrolled and
+        # direct SDPA grids belong to [B, S, H, D]. Preserve that semantic axis
+        # without modifying the shared frozen observer or its qparams.
+        if (
+            self.attn_options.layout == "batched"
+            and self.obs_attn_out_h.channel_axis is not None
+        ):
+            attn_out = self._fq(
+                attn_out.transpose(1, 2), self.obs_attn_out_h
+            ).transpose(1, 2)
+        else:
+            attn_out = self._fq(attn_out, self.obs_attn_out_h)
+        attn_output = attn_out.reshape(batch_size, q_len, -1)
+        return self.o_proj(attn_output), None
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -1356,6 +1580,7 @@ class QuantGemma4TextAttention(QuantModuleBase):
         use_cache: bool = False,
         cache_output_mode: str = "delta",
         static_export: bool = False,
+        export_mode: Optional[ExportMode] = None,
         **kwargs,
     ):
         """Run Gemma4 text attention with selectable execution layout.
@@ -1378,6 +1603,9 @@ class QuantGemma4TextAttention(QuantModuleBase):
                 cache object.
             static_export: Enforce the configured static capacity when an
                 export adapter runs eagerly for deployment parity checks.
+            export_mode: Set by the static export adapters to select the
+                layout of that export graph (``attn_options.export_layout``).
+                ``None`` uses ``attn_options.layout``.
 
         Returns:
             ``(attn_output, attn_weights)`` and an optional third cache item when
@@ -1425,6 +1653,7 @@ class QuantGemma4TextAttention(QuantModuleBase):
             self.obs_q_rot,
             branch="q",
         )
+        query_token_major = query_states
         query_states = query_states.transpose(1, 2)
 
         new_key_value: Optional[LayerKV]
@@ -1469,6 +1698,34 @@ class QuantGemma4TextAttention(QuantModuleBase):
             if self.store_full_length_kv and shared_kv_states is not None:
                 shared_kv_states[self.layer_type] = storage_key_value
 
+        layout = (
+            self.attn_options.layout
+            if export_mode is None
+            else self.attn_options.export_layout(export_mode)
+        )
+        if layout == "sdpa":
+            attn_output, attn_weights = self._forward_sdpa(
+                query_token_major=query_token_major,
+                key_states=key_states,
+                value_states=value_states,
+                attention_mask=attention_mask,
+                static_export=static_export,
+            )
+            if use_cache:
+                return (
+                    attn_output,
+                    attn_weights,
+                    self._cache_output(
+                        mode=cache_output_mode_normalized,
+                        new_key_value=new_key_value,
+                        present_key_value=(
+                            storage_key_value if new_key_value is not None else None
+                        ),
+                        cache_object_out=cache_object_out,
+                    ),
+                )
+            return attn_output, attn_weights
+
         attn_mask = self._build_attention_mask(
             attention_mask=attention_mask,
             q_len=query_states.size(-2),
@@ -1477,14 +1734,14 @@ class QuantGemma4TextAttention(QuantModuleBase):
             static_export=static_export,
         )
 
-        if self.attn_options.layout == "batched":
+        if layout == "batched":
             attn_output, attn_weights = self._forward_batched(
                 query_states=query_states,
                 key_states=key_states,
                 value_states=value_states,
                 attention_mask=attn_mask,
             )
-        elif self.attn_options.layout == "unrolled":
+        elif layout == "unrolled":
             attn_output, attn_weights = self._forward_unrolled(
                 query_states=query_states,
                 key_states=key_states,
@@ -1492,9 +1749,7 @@ class QuantGemma4TextAttention(QuantModuleBase):
                 attention_mask=attn_mask,
             )
         else:
-            raise RuntimeError(
-                f"Invalid Gemma4 attention layout: {self.attn_options.layout!r}."
-            )
+            raise RuntimeError(f"Invalid Gemma4 attention layout: {layout!r}.")
 
         if use_cache:
             return (
@@ -1550,18 +1805,25 @@ class QuantGemma4TextAttention(QuantModuleBase):
             self.obs_q_rot,
             self.obs_present_key,
             self.obs_present_value,
-            self.obs_attn_mask,
-            self.obs_logits_raw,
-            self.obs_logits,
-            self.obs_mask_add,
-            self.obs_softmax,
-            self.obs_attn_out,
-            self.obs_attn_weights,
-            self.obs_attn_out_h,
         ]
+        if self.attn_options.layout == "sdpa":
+            # Scores and weights are internal to the SDPA operator: only the
+            # logit range and the output grid are quantization state.
+            common += [self.obs_logits, self.obs_attn_out_h]
+        else:
+            common += [
+                self.obs_attn_mask,
+                self.obs_logits_raw,
+                self.obs_logits,
+                self.obs_mask_add,
+                self.obs_softmax,
+                self.obs_attn_out,
+                self.obs_attn_weights,
+                self.obs_attn_out_h,
+            ]
         if self.attn_options.rope == "hf":
             common.append(self.obs_q_neg)
-        if self.scaling != 1.0:
+        if self.scaling != 1.0 and self.attn_options.layout != "sdpa":
             common.append(self.obs_scale)
         if not self.is_kv_shared_layer:
             if not self._rope_domains["k"]:

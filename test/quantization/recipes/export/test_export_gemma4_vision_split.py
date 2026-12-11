@@ -135,7 +135,7 @@ class FakeVisionLayer(torch.nn.Module):
         """Consume all shared context inputs and update hidden states."""
         hidden_states = self.obs_act_in.fake_quant(hidden_states)
         cos, sin = position_embeddings
-        context = attention_mask.mean() + cos.mean() - sin.mean()
+        context = attention_mask.float().mean() + cos.mean() - sin.mean()
         hidden_states = hidden_states + self.bias + 0.03125 * context
         return self.obs_output.fake_quant(hidden_states)
 
@@ -192,6 +192,36 @@ class FakeEncoder(torch.nn.Module):
             hidden_states = layer(
                 hidden_states,
                 attention_mask=attention_mask,
+                position_embeddings=(cos, sin),
+            )
+        return self.obs_encoder_out.fake_quant(hidden_states)
+
+
+class FakeSDPAEncoder(FakeEncoder):
+    """Model an encoder whose layers use the fused ``sdpa`` attention layout."""
+
+    key_valid_template: torch.Tensor
+
+    def uses_sdpa_attention(self) -> bool:
+        """Report the fused layout, as the production encoder does."""
+        return True
+
+    def materialize_templates(self, pixel_position_ids: torch.Tensor) -> None:
+        """Add a constant keep vector that marks the last patch as padding."""
+        super().materialize_templates(pixel_position_ids)
+        key_valid = torch.ones(pixel_position_ids.shape[:2], dtype=torch.uint8)
+        key_valid[:, -1] = 0
+        self.register_buffer("key_valid_template", key_valid, persistent=False)
+
+    def forward_export(self, inputs_embeds: torch.Tensor) -> torch.Tensor:
+        """Run the monolithic path with the constant keep vector."""
+        cos = self.obs_position_cos.fake_quant(self.position_embeddings_cos_template)
+        sin = self.obs_position_sin.fake_quant(self.position_embeddings_sin_template)
+        hidden_states = self.obs_act_in.fake_quant(inputs_embeds)
+        for layer in self.layers:
+            hidden_states = layer(
+                hidden_states,
+                attention_mask=self.key_valid_template,
                 position_embeddings=(cos, sin),
             )
         return self.obs_encoder_out.fake_quant(hidden_states)
@@ -450,9 +480,11 @@ def _model_args() -> dict:
 class TestGemma4VisionSplitBundle(unittest.TestCase):
     """Validate split-stage numerical and export contracts."""
 
-    def _build_bundle(self):
+    def _build_bundle(self, *, sdpa: bool = False):
         """Build a deterministic split bundle and its example pixel input."""
         gemma_model = FakeGemmaModel(num_vision_layers=3)
+        if sdpa:
+            gemma_model.vision_tower.wrapped.encoder = FakeSDPAEncoder(3)
         pixel_values = torch.tensor(
             [
                 [
@@ -560,9 +592,139 @@ class TestGemma4VisionSplitBundle(unittest.TestCase):
         pooled = bundle.pooler(hidden_states)
         torch.export.export(bundle.post_projection, (pooled,), strict=False)
 
+    def test_sdpa_stages_embed_key_valid_and_take_no_mask_input(self) -> None:
+        """SDPA encoder stages should match the monolithic graph without a mask."""
+        _, bundle, pixel_values = self._build_bundle(sdpa=True)
+        self.assertIsNone(bundle.attention_mask)
+
+        torch.testing.assert_close(
+            self._run_split(bundle, pixel_values), bundle.monolithic(pixel_values)
+        )
+
+        hidden_states = bundle.patch_embedder(pixel_values)
+        context = (bundle.position_embeddings_cos, bundle.position_embeddings_sin)
+        for stage in (*bundle.encoder_layers, bundle.encoder, bundle.encoder_with_post):
+            exported = torch.export.export(
+                stage, (hidden_states, None, *context), strict=False
+            )
+            # The ``None`` mask argument is recorded as a constant, not a tensor.
+            tensor_inputs = [
+                name
+                for name in exported.graph_signature.user_inputs
+                if isinstance(name, str)
+            ]
+            self.assertEqual(len(tensor_inputs), 3)
+        for stage in (*bundle.encoder_layers, bundle.encoder):
+            self.assertEqual(stage.key_valid.tolist(), [[1, 1, 1, 0]])
+            self.assertEqual(stage.key_valid.dtype, torch.uint8)
+            with self.assertRaisesRegex(ValueError, "take no attention_mask input"):
+                stage(hidden_states, torch.zeros(1, 1, 4, 4), *context)
+
+    def test_explicit_stages_still_require_the_mask_input(self) -> None:
+        """The explicit graph must not silently run without its mask."""
+        _, bundle, pixel_values = self._build_bundle()
+        hidden_states = bundle.patch_embedder(pixel_values)
+        with self.assertRaisesRegex(ValueError, "require attention_mask"):
+            bundle.encoder_layers[0](
+                hidden_states,
+                None,
+                bundle.position_embeddings_cos,
+                bundle.position_embeddings_sin,
+            )
+
 
 class TestGemma4VisionSplitRecipe(unittest.TestCase):
     """Validate staged artifact routing, naming, and manifests."""
+
+    def test_sdpa_split_manifest_has_no_mask_input(self) -> None:
+        """SDPA stages should drop the mask from the context and manifest."""
+        export_model = FakeExportModel(num_vision_layers=3)
+        gemma_model = cast(FakeGemmaModel, export_model.wrapped.model.wrapped)
+        vision = cast(FakeVision, gemma_model.vision_tower.wrapped)
+        vision.encoder = FakeSDPAEncoder(3)
+        example_inputs: dict[str, tuple] = {}
+
+        def fake_convert_and_save(module, inputs, save_path, **kwargs):
+            del module, kwargs
+            example_inputs[save_path.name] = inputs
+
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            patch.object(
+                gemma_export,
+                "_prepare_gemma4_export_model",
+                return_value=(export_model, "q"),
+            ),
+            patch.object(gemma_export, "_convert_and_save", fake_convert_and_save),
+        ):
+            gemma_export.export_gemma4_per_layer(
+                q_model=torch.nn.Identity(),
+                max_seq_len=4,
+                output_dir=tmpdir,
+                model_args=_model_args(),
+                prefill_decode=True,
+                vision_granularity="layer",
+            )
+            output_dir = Path(tmpdir)
+            context = torch.load(
+                output_dir / "vision_context.pt",
+                map_location="cpu",
+                weights_only=True,
+            )
+            manifest = json.loads(
+                (output_dir / "vision_pipeline.json").read_text(encoding="utf-8")
+            )
+
+        expected = ["position_embeddings_cos", "position_embeddings_sin"]
+        self.assertEqual(sorted(context), expected)
+        self.assertEqual(
+            [entry["name"] for entry in manifest["shared_encoder_inputs"]], expected
+        )
+        self.assertEqual(sorted(manifest["shared_encoder_input_observers"]), expected)
+        layer_stage = next(
+            stage for stage in manifest["stages"] if stage["kind"] == "encoder_layer"
+        )
+        self.assertEqual(
+            [entry["name"] for entry in layer_stage["inputs"]],
+            ["hidden_states", *expected],
+        )
+        self.assertIsNone(example_inputs["vision_encoder_layer_00.q.circle"][1])
+
+    def test_export_time_layout_selection_reaches_every_attention(self) -> None:
+        """Explicit export-time layouts should be applied to loaded wrappers."""
+        text_calls: list[object] = []
+        vision_calls: list[object] = []
+
+        def layer(calls):
+            attention = SimpleNamespace(
+                select_prefill_export_layout=calls.append,
+                select_layout=calls.append,
+            )
+            decoder = SimpleNamespace(self_attn=SimpleNamespace(wrapped=attention))
+            return SimpleNamespace(wrapped=decoder)
+
+        qtext: Any = SimpleNamespace(layers=[layer(text_calls), layer(text_calls)])
+        qvision: Any = SimpleNamespace(
+            encoder=SimpleNamespace(
+                wrapped=SimpleNamespace(layers=[layer(vision_calls)])
+            )
+        )
+        base = _model_args()
+
+        gemma_export._select_export_attention_layouts(qtext, qvision, base)
+        self.assertEqual((text_calls, vision_calls), ([], []))
+
+        requested = gemma_export._normalize_model_args(
+            {
+                **base,
+                "attention": {"prefill_layout": "sdpa"},
+                "vision": {**base["vision"], "attention": {"layout": "sdpa"}},
+            },
+            max_seq_len=4,
+        )
+        gemma_export._select_export_attention_layouts(qtext, qvision, requested)
+        self.assertEqual(text_calls, ["sdpa", "sdpa"])
+        self.assertEqual(vision_calls, ["sdpa"])
 
     def test_both_mode_exports_monolithic_and_split_stages(self) -> None:
         """Both mode should retain the old graph and add all split artifacts."""

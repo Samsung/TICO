@@ -36,7 +36,9 @@ from tico.circle.runtime.kernels.base import (
     apply_fused_activation,
     KernelContext,
     KernelRegistry,
+    tensor_type_value,
 )
+from tico.circle.runtime.program import tensor_type_name
 
 PADDING_SAME = 0
 PADDING_VALID = 1
@@ -632,6 +634,174 @@ def _rms_norm(ctx: KernelContext) -> tuple[np.ndarray, ...]:
     return (result.astype(value.dtype),)
 
 
+def _validate_sdpa_tensor_contract(ctx: KernelContext) -> None:
+    """Validate serialized storage even when fake quantization computes in FLOAT32."""
+
+    float32 = tensor_type_value("FLOAT32")
+    int16 = tensor_type_value("INT16")
+    boundaries = [
+        ("query", ctx.input_tensor(0)),
+        ("key", ctx.input_tensor(1)),
+        ("value", ctx.input_tensor(2)),
+        ("output", ctx.output_tensor()),
+    ]
+    family = boundaries[0][1].tensor_type
+    for name, tensor in boundaries:
+        quantization = tensor.quantization
+        actual = tensor_type_name(tensor.tensor_type)
+        has_qparams = quantization is not None and (
+            bool(quantization.scale)
+            or bool(quantization.zero_point)
+            or quantization.details_type != 0
+        )
+        if tensor.tensor_type == float32:
+            if has_qparams:
+                raise ctx.invalid(
+                    f"SDPA {name} requires unquantized FLOAT32; found {actual} "
+                    "with quantization parameters."
+                )
+        elif tensor.tensor_type == int16:
+            if quantization is None or not quantization.scale:
+                raise ctx.invalid(
+                    f"SDPA {name} requires affine INT16 with valid scales and "
+                    f"zero points; found {actual} without affine qparams."
+                )
+            scales = np.asarray(quantization.scale)
+            zero_points = np.asarray(quantization.zero_point)
+            axis = quantization.quantized_dimension
+            if (
+                quantization.details_type != 0
+                or np.any(scales <= 0)
+                or not np.all(np.isfinite(scales))
+                or zero_points.size != scales.size
+                or np.any(zero_points < -32768)
+                or np.any(zero_points > 32767)
+                or axis < 0
+                or axis >= len(tensor.shape)
+                or (scales.size > 1 and tensor.shape[axis] != scales.size)
+            ):
+                raise ctx.invalid(
+                    f"SDPA {name} requires affine INT16 with finite positive scales, "
+                    "matching INT16 zero points and a valid quantized dimension; "
+                    f"found {actual} with scales={scales.tolist()}, "
+                    f"zero_points={zero_points.tolist()}, axis={axis}."
+                )
+        else:
+            raise ctx.invalid(
+                f"SDPA {name} requires unquantized FLOAT32 or affine INT16; "
+                f"found {actual}."
+            )
+        if tensor.tensor_type != family:
+            raise ctx.invalid(
+                f"SDPA {name} must use the same boundary family as query "
+                f"({tensor_type_name(family)}); found {actual}."
+            )
+    if ctx.has_input(3):
+        tensor = ctx.input_tensor(3)
+        quantization = tensor.quantization
+        if tensor.tensor_type != tensor_type_value("UINT8") or (
+            quantization is not None
+            and (
+                bool(quantization.scale)
+                or bool(quantization.zero_point)
+                or quantization.details_type != 0
+            )
+        ):
+            raise ctx.invalid(
+                "SDPA key_valid requires unquantized UINT8; found "
+                f"{tensor_type_name(tensor.tensor_type)}"
+                f"{' with quantization parameters' if tensor.is_quantized else ''}."
+            )
+
+
+def _sdpa(ctx: KernelContext) -> tuple[np.ndarray, ...]:
+    """Execute the custom SDPA operator (token-major fused attention).
+
+    The contract mirrors ``tico.utils.register_custom_op.sdpa_reference``.
+    """
+
+    ctx.require_inputs(3, 4)
+    ctx.require_outputs(1)
+    _validate_sdpa_tensor_contract(ctx)
+    query, key, value = ctx.input(0), ctx.input(1), ctx.input(2)
+    key_valid = ctx.optional_input(3)
+    for position, operand in enumerate((query, key, value)):
+        if operand.dtype.kind != "f":
+            raise ctx.fail(
+                f"SDPA input {position} must be floating point, found {operand.dtype}."
+            )
+        if operand.ndim != 4:
+            raise ctx.invalid(
+                f"SDPA input {position} must be rank 4 [B, S, H, D], "
+                f"found shape {operand.shape}."
+            )
+    batch, q_len, q_heads, head_dim = query.shape
+    kv_len, kv_heads = key.shape[1], key.shape[2]
+    if (
+        key.shape[0] != batch
+        or key.shape[3] != head_dim
+        or value.shape[:3] != key.shape[:3]
+    ):
+        raise ctx.invalid(
+            "SDPA requires key/value to share [B, Skv, Hkv] and query/key to share "
+            f"B and D; found {query.shape}, {key.shape}, {value.shape}."
+        )
+    if kv_heads == 0 or q_heads % kv_heads != 0:
+        raise ctx.invalid(
+            f"SDPA query heads ({q_heads}) must be a multiple of key/value heads "
+            f"({kv_heads})."
+        )
+    if key_valid is not None and key_valid.shape != (batch, kv_len):
+        raise ctx.invalid(
+            f"SDPA key_valid must have shape ({batch}, {kv_len}), "
+            f"found {key_valid.shape}."
+        )
+
+    options = ctx.custom_options()
+    known = {"scale", "causal", "diagonal_offset", "window", "logits_absmax"}
+    unknown = sorted(set(options) - known)
+    if unknown:
+        raise ctx.fail(f"SDPA does not define the options {unknown}.")
+    scale = float(options.get("scale", 1.0))
+    causal = bool(options.get("causal", False))
+    diagonal_offset = int(options.get("diagonal_offset", 0))
+    window = int(options.get("window", 0))
+    logits_absmax = float(options.get("logits_absmax", 0.0))
+    if window < 0 or (window > 0 and not causal):
+        raise ctx.invalid("SDPA window must be non-negative and requires causal.")
+    if logits_absmax < 0:
+        raise ctx.invalid("SDPA logits_absmax must be non-negative.")
+
+    groups = q_heads // kv_heads
+    query_h = query.astype(np.float64).transpose(0, 2, 1, 3)
+    key_h = np.repeat(key.astype(np.float64).transpose(0, 2, 3, 1), groups, axis=1)
+    value_h = np.repeat(value.astype(np.float64).transpose(0, 2, 1, 3), groups, axis=1)
+    logits = np.matmul(query_h, key_h) * scale
+    if logits_absmax > 0:
+        logits = np.clip(logits, -logits_absmax, logits_absmax)
+
+    allowed = np.ones((batch, 1, q_len, kv_len), dtype=bool)
+    if causal:
+        own = np.arange(q_len)[:, None] + diagonal_offset
+        keys = np.arange(kv_len)[None, :]
+        band = keys <= own
+        if window > 0:
+            band &= keys > own - window
+        allowed = allowed & band
+    if key_valid is not None:
+        allowed = allowed & (key_valid != 0).reshape(batch, 1, 1, kv_len)
+    allowed = np.broadcast_to(allowed, logits.shape)
+
+    peak = np.max(np.where(allowed, logits, -np.inf), axis=-1, keepdims=True)
+    peak = np.where(np.isfinite(peak), peak, 0.0)
+    weights = np.where(allowed, np.exp(logits - peak), 0.0)
+    total = weights.sum(axis=-1, keepdims=True)
+    # A row without any attendable key is unspecified; zeros avoid 0/0.
+    weights = np.divide(weights, total, out=np.zeros_like(weights), where=total > 0)
+    result = np.matmul(weights, value_h).transpose(0, 2, 1, 3)
+    return (np.ascontiguousarray(result).astype(value.dtype),)
+
+
 def register_nn_kernels(registry: KernelRegistry) -> None:
     """Register convolution, pooling, matrix, resize, and normalization kernels."""
 
@@ -646,6 +816,7 @@ def register_nn_kernels(registry: KernelRegistry) -> None:
     registry.register_named("RESIZE_NEAREST_NEIGHBOR", _resize_nearest_neighbor)
     registry.register_named("INSTANCE_NORM", _instance_norm)
     registry.register_named("RMS_NORM", _rms_norm)
+    registry.register_custom("SDPA", _sdpa)
 
 
 __all__ = ["register_nn_kernels"]

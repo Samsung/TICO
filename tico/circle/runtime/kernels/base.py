@@ -22,6 +22,7 @@ from enum import Enum
 from typing import Any
 
 import numpy as np
+from flatbuffers import flexbuffers
 
 from tico.circle._schema import circle_schema
 from tico.circle.runtime.errors import (
@@ -123,6 +124,22 @@ class KernelContext:
             return default
         value = getattr(options, field, default)
         return default if value is None else value
+
+    def custom_options(self) -> dict[str, Any]:
+        """Decode a custom operator's FlexBuffers options map."""
+
+        raw = self.operator.custom_options
+        if raw is None:
+            return {}
+        try:
+            decoded = flexbuffers.Loads(bytearray(raw))
+        except Exception as error:
+            raise self.invalid(
+                f"{self.name} custom options are not valid FlexBuffers: {error}"
+            ) from error
+        if not isinstance(decoded, dict):
+            raise self.invalid(f"{self.name} custom options must be a FlexBuffers map.")
+        return decoded
 
     def describe(self) -> str:
         """Return the full operator description used in error messages."""
@@ -269,14 +286,54 @@ Kernel = Callable[[KernelContext], tuple[np.ndarray, ...]]
 
 
 class KernelRegistry:
-    """Map Circle builtin operator codes to reference kernels."""
+    """Map Circle builtin operator codes and custom codes to reference kernels."""
 
-    def __init__(self, entries: Iterable[tuple[int, Kernel]] = ()) -> None:
-        """Create a registry and reject duplicate builtin codes."""
+    def __init__(
+        self,
+        entries: Iterable[tuple[int, Kernel]] = (),
+        custom_entries: Iterable[tuple[str, Kernel]] = (),
+    ) -> None:
+        """Create a registry and reject duplicate builtin or custom codes."""
 
         self._kernels: dict[int, Kernel] = {}
+        self._custom_kernels: dict[str, Kernel] = {}
         for code, kernel in entries:
             self.register(code, kernel)
+        for custom_code, kernel in custom_entries:
+            self.register_custom(custom_code, kernel)
+
+    def register_custom(self, custom_code: str, kernel: Kernel) -> None:
+        """Register one kernel for a Circle CUSTOM operator code."""
+
+        if not custom_code:
+            raise ValueError("A custom operator code must not be empty.")
+        if custom_code in self._custom_kernels:
+            raise ValueError(
+                f"A kernel is already registered for custom code {custom_code!r}."
+            )
+        self._custom_kernels[custom_code] = kernel
+
+    def get_custom(self, custom_code: str) -> Kernel | None:
+        """Return the kernel for a custom operator code, if registered."""
+
+        return self._custom_kernels.get(custom_code)
+
+    @property
+    def custom_codes(self) -> tuple[str, ...]:
+        """Return the registered custom operator codes in sorted order."""
+
+        return tuple(sorted(self._custom_kernels))
+
+    def resolve(self, operator: RuntimeOperator) -> Kernel | None:
+        """Return the kernel that executes one operator, if registered.
+
+        A custom operator resolves only through its custom code; it never
+        falls back to a builtin kernel.
+        """
+
+        if operator.custom_code:
+            return self.get_custom(operator.custom_code)
+        return self.get(operator.builtin_code)
 
     def register(self, code: int, kernel: Kernel) -> None:
         """Register one kernel for a builtin operator code."""
@@ -313,7 +370,7 @@ class KernelRegistry:
     def copy(self) -> KernelRegistry:
         """Return an independently mutable copy."""
 
-        return KernelRegistry(self._kernels.items())
+        return KernelRegistry(self._kernels.items(), self._custom_kernels.items())
 
 
 def normalize_axis(axis: int, rank: int, ctx: KernelContext, *, name: str) -> int:

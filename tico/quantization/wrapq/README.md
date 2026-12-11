@@ -645,8 +645,8 @@ declaration: `_runtime_observation_sources(contexts=...)` records the context
 keys an observer's delivery path supplies, and `_fq_context_gated()` returns the
 operand uncollected while an active step requires context.
 
-Llama, Gemma4 text and Qwen-VL text attention supply these payloads for both of
-their layouts and support prefill and connected decode. The unrolled layout
+Llama, Gemma4 text and Qwen-VL text attention supply these payloads for their
+explicit layouts and support prefill and connected decode. The unrolled layout
 collects one canonical `[B,1,Tkv,D]` operand per KV head, pairing all of its query
 heads at once. K collection uses post-RoPE Q. V collection waits until the actual
 P is available with every past-plus-current `Tkv` column. Only an active
@@ -656,6 +656,16 @@ quantization locations. `new_k/new_v` retain their separate storage grids.
 Linear output/weight, storage K/V, RoPE and masks are unsupported matmul sites.
 Gemma4 vision attention declares no matmul-aware site because it keeps no
 persistent KV operand.
+
+Gemma4 text also supplies these contexts during direct SDPA calibration. The key
+counterpart is the post-RoPE query; the value counterpart includes all cached and
+current columns, GQA grouping, the causal cache offset, sliding window, and
+`key_valid`. Probabilities follow the fused operator's FLOAT32 computation and
+zero fully masked rows. They are reconstructed only for an active value-observer
+step requiring `attention_matmul`; the eager additive-mask path reuses its actual
+weights. QUANT and exported graphs retain the fused core without observer-only
+QK, softmax, or PV operations. Selecting only `prefill_layout: sdpa` retains the
+configured explicit calibration layout.
 
 Reconstruction arithmetic and accumulated SSE use FP64. Scoring multiplies
 matrix tiles containing multiple activation and counterpart rows. When the
@@ -1017,6 +1027,86 @@ MinMax receives the resolved dtype, qscheme, and channel axis and drops
 algorithm-specific settings. Explicitly selecting an incompatible observer at
 one of these sites raises a configuration error. Legacy `mse` retains its
 existing selection behavior. MinMax still requires a finite range to freeze.
+
+### Gemma4 SDPA attention layout
+
+`model_args.attention.layout: sdpa` is an opt-in experimental layout that
+replaces the QK, mask-add, Softmax and PV sites with one `SDPA` custom operator
+(`docs/sdpa.md`). It is not part of the canonical `npu_export` contract.
+
+- Q, K and V reach the operator token-major. Their existing boundary observers
+  and `obs_attn_out_h` are
+  the only attention-core grids; scores and weights carry no qparams.
+- `obs_logits` is still calibrated, but only to derive the `logits_absmax`
+  attribute: the smallest symmetric range enclosing the frozen logits grid.
+  It must be per-tensor.
+- Causality and the sliding window are operator attributes, with
+  `diagonal_offset = K - T`. Export rejects an additive attention mask; a
+  `(B, K)` bool or uint8 keep mask becomes the `key_valid` input.
+- Export must go through `as_export_module()`, which resolves `logits_absmax`
+  before tracing.
+
+`model_args.attention.prefill_layout: sdpa` fuses only the static prefill
+graph. `layout` stays `unrolled`, so calibration, eager evaluation, observers
+and the decode graph are unchanged and the `npu_export` contract still holds
+for decode. The prefill adapter then takes no `attention_mask` (pass `None`):
+causality and the sliding window are attributes and every key is valid, so
+`key_valid` is omitted.
+
+Last-token-only prefill may reuse decode graphs only when prefill and decode
+layouts match throughout the actual trailing shared-KV consumer suffix. SDPA
+in the producing prefix alone remains eligible, and a model without that suffix
+needs no matching-layout restriction. For an incompatible suffix, select full
+prefill with `last_token_only_prefill: false` and `ple_prefill_split: false`; see
+the [Gemma4 artifact contract](../recipes/export/gemma4_artifacts.md#last-token-only-generation-prefill).
+
+The composite `Gemma4TextLogitsPrefillExportAdapter` keeps its
+`dict[layer_type, Optional[Tensor]]` mask ABI. All layers of one type must
+therefore resolve to the same prefill mask contract: SDPA keep-vector/`None`
+or explicit additive mask. Construction rejects incompatible same-type layers
+before forwarding or tracing, identifying their indices and recommending
+per-layer stages. Different types may mix these contracts. The text-logits
+smoke exporter consumes the resolved adapter contracts and constructs one mask
+per type; per-layer stages retain independent mask operands and may mix layouts
+within a type.
+
+`model_args.vision.attention.layout: sdpa` selects the operator for the vision
+encoder. Vision attention is bidirectional, so padding is the only mask: the
+encoder hands its layers a `(B, S)` keep vector instead of the additive
+`(B, 1, S, S)` mask, and `obs_attention_mask` is unused. Static export bakes
+the profile's padding as a constant `key_valid` operand, omitted when the
+profile has no padding. Padding keys are excluded for every query; padding
+query rows still attend the valid keys, which only changes outputs that no
+consumer reads.
+
+Both options reuse the observers of the explicit graph. A checkpoint prepared
+and calibrated as `unrolled` can therefore switch without recalibration through
+`select_prefill_export_layout("sdpa")` on text attention and
+`select_layout("sdpa")` on vision attention; the per-layer Gemma4 export applies
+them when its `model_args` set the options above.
+
+The output observer's channel axis keeps its calibration meaning when the core
+layout changes. Vision uses the canonical `[B, H, S, D]` output-observer layout
+for both explicit and SDPA attention, preserving established unrolled checkpoint
+grids. New direct-SDPA vision calibration uses that same layout. Vision checkpoints
+record output-observer layout provenance separately from the selected core layout,
+including the optional `attn_out_h_token_major` field in wrapper schema-v1 extra
+state. Legacy unrolled checkpoints retain their head-major contract; per-tensor
+grids remain layout independent. Loading an older SDPA per-channel checkpoint
+without provenance rejects with a migration diagnostic: the selected core and
+tensor extents cannot establish its calibration layout. Migrate only from a known
+calibration layout, recording `True` for `[B,S,H,D]` or `False` for `[B,H,S,D]` in
+that extra-state field (or the `_attn_out_h_token_major` whole-module attribute).
+No scales, zero points, policies, or channel axes change during this migration.
+Text keeps `[B, H, S, D]` for `batched` calibration and `[B, S, H, D]` for
+`unrolled` or direct `sdpa` calibration. Selecting a text prefill layout retains
+the calibration/eager layout and applies the frozen output observer in that
+layout. These selections never change the observer's policy, axis, scales, zero
+points, or ownership. Per-tensor grids need no layout operations at the output.
+Per-channel output-grid regression coverage includes PyTorch export and exported
+execution; Circle conversion of these wrappers currently supports per-tensor
+attention activation grids and rejects unsupported per-channel activation
+quantization operators.
 
 ### LLaMA attention and cache
 

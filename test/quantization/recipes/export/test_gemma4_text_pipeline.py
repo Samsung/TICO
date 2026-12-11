@@ -252,6 +252,7 @@ class TestGemma4TextPipeline(unittest.TestCase):
             del manifest["decode_kv_policy"]
             for layer in manifest["layers"]:
                 del layer["decode_capacity"]
+                layer.pop("prefill_attention_mask", None)
             for index, module in enumerate((self.producer, self.consumer)):
                 kwargs = dict(
                     attention_mask=torch.zeros(1, 1, 4),

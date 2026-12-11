@@ -278,6 +278,9 @@ def _runtime_decode_capacity(runtime: Any, layer_idx: int) -> int:
 
 
 def _runtime_sliding_window(runtime: Any, layer_idx: int) -> Optional[int]:
+    pipeline = getattr(runtime, "_text_pipeline", None)
+    if pipeline is not None:
+        return pipeline.layers[layer_idx]["sliding_window"]
     if runtime.text_config.layer_types[layer_idx] != "sliding_attention":
         return None
     text = getattr(runtime, "text_model", None)
@@ -289,6 +292,49 @@ def _runtime_sliding_window(runtime: Any, layer_idx: int) -> Optional[int]:
         if attention is not None:
             return int(attention.sliding_window)
     return int(getattr(runtime.text_config, "sliding_window", 1024))
+
+
+def _runtime_prefill_mask(
+    runtime: Any, layer_idx: int, mask: torch.Tensor, valid_len: int
+) -> Optional[torch.Tensor]:
+    """Omit only the host's established right-padded causal/window mask.
+
+    The mask-free graph agrees on valid query rows: causal attention cannot
+    reach right padding. Padding outputs are never consumed or cached. Any
+    other bias or restriction needs an additive graph (or a keep-vector ABI).
+    """
+    if not getattr(runtime.prefill_layers[layer_idx], "mask_optional", False):
+        return mask
+    size = runtime.layout.max_seq
+    if (
+        not isinstance(mask, torch.Tensor)
+        or not torch.is_floating_point(mask)
+        or tuple(mask.shape) != (1, 1, size, size)
+    ):
+        raise ValueError(
+            f"Gemma4 layer {layer_idx} mask-free SDPA runtime requires a "
+            f"floating additive host mask shaped (1, 1, {size}, {size}) for "
+            "right-padding validation. Keep vectors require a graph with an "
+            "explicit UINT8 key_valid input."
+        )
+    valid = torch.arange(size, device=mask.device).unsqueeze(0) < valid_len
+    window = _runtime_sliding_window(runtime, layer_idx)
+    fill = float(getattr(runtime, "attention_mask_fill_value", -120.0))
+    expected = (
+        _build_full_attention_mask(valid, mask.device, mask.dtype, fill)
+        if window is None
+        else _build_sliding_window_attention_mask(
+            valid, window, mask.device, mask.dtype, fill
+        )
+    )
+    if mask.shape != expected.shape or not torch.equal(mask, expected):
+        raise ValueError(
+            f"Gemma4 layer {layer_idx} mask-free SDPA prefill requires the "
+            "standard right-padded causal/sliding mask. Additive restrictions "
+            "or biases, left padding and noncontiguous validity cannot be "
+            "discarded; use an additive/unrolled prefill graph."
+        )
+    return None
 
 
 def _compact_finalize_kv(
@@ -752,6 +798,22 @@ class StaticGemma4Runtime:
             self.shared_kv_suffix_start < len(self.prefill_layers)
         )
 
+    def _validate_prefill_finalize(self, enabled: bool) -> None:
+        """Check the selected suffix before allocating cache or split PLE state."""
+        if not enabled or self.shared_kv_suffix_start >= len(self.prefill_layers):
+            return
+        pipeline = getattr(self, "_text_pipeline", None)
+        if pipeline is not None:
+            if not pipeline.finalize_supported:
+                raise ValueError(pipeline.finalize_unsupported_reason)
+            return
+        validate_gemma4_single_token_quantization(
+            self.prefill_layers[self.shared_kv_suffix_start :],
+            per_layer_input_observer=getattr(
+                self.text_model, "obs_per_layer_inputs", None
+            ),
+        )
+
     def _get_split_ple_stages(
         self,
     ) -> tuple[nn.Module, nn.Module, nn.Module, nn.Module]:
@@ -785,6 +847,7 @@ class StaticGemma4Runtime:
         self, input_ids: torch.Tensor, h0: torch.Tensor, valid_len: int
     ) -> _SplitPrefillPLE:
         """Compute only S*K and 1*(L-K) PLE from the original fused H0."""
+        self._validate_prefill_finalize(True)
         prefix_lookup, prefix_projection, suffix_lookup, suffix_projection = (
             self._get_split_ple_stages()
         )
@@ -1060,6 +1123,7 @@ class StaticGemma4Runtime:
             raise ValueError(
                 "last_token_only and ple_prefill_split must be booleans or None."
             )
+        self._validate_prefill_finalize(enabled)
         # An explicit full reference call always uses the original PLE producer.
         split = split and enabled and self._has_split_ple()
         llm_input_ids = batch["llm_input_ids"].to(self.device)
@@ -1095,6 +1159,7 @@ class StaticGemma4Runtime:
         ``[1, max_seq]`` layout, and the configured last-token-only and split
         PLE modes apply as in :meth:`prefill`.
         """
+        self._validate_prefill_finalize(self.last_token_only_prefill)
         llm_input_ids = input_ids.to(self.device)
         valid = _normalize_valid_token_mask(
             llm_input_ids, attention_mask, pad_token_id=None, device=self.device
@@ -1131,6 +1196,9 @@ class StaticGemma4Runtime:
         split: bool,
     ) -> torch.Tensor:
         """Build masks, RoPE and PLE for fused decoder inputs and run prefill."""
+        self._validate_prefill_finalize(
+            self.last_token_only_prefill if last_token_only is None else last_token_only
+        )
         attention_masks, position_embeddings = self.build_prefill_masks_and_rope(
             llm_input_ids,
             attention_mask.to(self.device),
@@ -1241,16 +1309,7 @@ class StaticGemma4Runtime:
             raise ValueError(
                 "Gemma4 prefill valid_len must fit the max_seq - 1 cache capacity."
             )
-        if last_token_only and self.shared_kv_suffix_start < len(self.prefill_layers):
-            pipeline = getattr(self, "_text_pipeline", None)
-            if pipeline is not None and not pipeline.finalize_supported:
-                raise ValueError(pipeline.finalize_unsupported_reason)
-            validate_gemma4_single_token_quantization(
-                self.prefill_layers[self.shared_kv_suffix_start :],
-                per_layer_input_observer=getattr(
-                    self.text_model, "obs_per_layer_inputs", None
-                ),
-            )
+        self._validate_prefill_finalize(last_token_only)
         split_ple = isinstance(per_layer_inputs, _SplitPrefillPLE)
         if split_ple:
             assert isinstance(per_layer_inputs, _SplitPrefillPLE)
@@ -1277,15 +1336,25 @@ class StaticGemma4Runtime:
                 for index, layer in enumerate(self.text_model.layers)
                 if _runtime_decode_capacity(self, index) < self.layout.max_seq
             )
+        # Validate every omitted mask before changing persistent cache state.
+        boundary = (
+            self.shared_kv_suffix_start if last_token_only else len(self.prefill_layers)
+        )
+        prefill_masks = [
+            _runtime_prefill_mask(
+                self,
+                index,
+                attention_masks[self.text_config.layer_types[index]],
+                valid_len,
+            )
+            for index in range(boundary)
+        ]
         self.layer_caches = self._allocate_empty_cache(
             hidden_states.shape[0], hidden_states.dtype
         )
         # Keep invocation-local full S-slot KV separate from the C_i-1 persistent
         # cache: finalize includes the last valid prompt token's own KV.
         shared_kv_states: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
-        boundary = (
-            self.shared_kv_suffix_start if last_token_only else len(self.prefill_layers)
-        )
         p = valid_len - 1  # physical slot equals logical position for right padding
 
         for layer_idx, prefill_layer in enumerate(self.prefill_layers):
@@ -1339,7 +1408,7 @@ class StaticGemma4Runtime:
                 )
             out = layer(
                 hidden_states=hidden_states,
-                attention_mask=mask,
+                attention_mask=mask if finalize else prefill_masks[layer_idx],
                 position_embeddings=(cos, sin),
                 per_layer_input=per_layer_input,
                 shared_key_value=shared_kv,

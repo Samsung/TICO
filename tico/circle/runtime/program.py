@@ -168,6 +168,7 @@ class RuntimeOperator:
     options: Any
     inputs: tuple[int, ...]
     outputs: tuple[int, ...]
+    custom_options: bytes | None = None
 
     @property
     def name(self) -> str:
@@ -176,6 +177,15 @@ class RuntimeOperator:
         if self.custom_code:
             return f"CUSTOM({self.custom_code})"
         return builtin_operator_name(self.builtin_code)
+
+
+def _custom_options_bytes(operator: Any) -> bytes | None:
+    """Return an operator's inline custom options as bytes, or None when absent."""
+
+    raw = getattr(operator, "customOptions", None)
+    if raw is None or len(raw) == 0:
+        return None
+    return bytes(bytearray(int(item) & 0xFF for item in raw))
 
 
 class CircleProgram:
@@ -366,6 +376,7 @@ class CircleProgram:
             options=getattr(operator, "builtinOptions", None),
             inputs=inputs,
             outputs=outputs,
+            custom_options=_custom_options_bytes(operator),
         )
 
     def _validate_interface(self) -> None:

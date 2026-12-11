@@ -156,6 +156,9 @@ class QuantGemma4VisionEncoderLayer(QuantModuleBase):
     def as_export_module(self, mode: ExportMode = "prefill") -> nn.Module:
         """Return a static export adapter for the requested execution mode."""
         if mode == "prefill":
+            prepare = getattr(self.self_attn.wrapped, "prepare_static_export", None)
+            if prepare is not None:
+                prepare()
             return Gemma4VisionEncoderLayerPrefillExportAdapter(self)
         raise ValueError(
             f"Unsupported Gemma4 vision encoder-layer export mode: {mode!r}"

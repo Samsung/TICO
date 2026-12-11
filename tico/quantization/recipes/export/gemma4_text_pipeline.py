@@ -29,7 +29,10 @@ import torch
 from torch import nn
 
 from tico.circle.runtime import CircleReferenceRuntime, ExecutionMode
-from tico.quantization.wrapq.wrappers.gemma4.utils import gemma4_decode_capacity
+from tico.quantization.wrapq.wrappers.gemma4.utils import (
+    gemma4_decode_capacity,
+    gemma4_finalize_attention_layout_issue,
+)
 from tico.utils.signature import ModelInputSpec
 
 
@@ -45,12 +48,20 @@ def gemma4_text_stage_inputs(
     """Return the semantic, static input shapes of a saved decoder stage."""
     inputs = {
         "hidden_states": [1, query_length, hidden_size],
-        "attention_mask": (
-            [1, query_length, capacity] if decode else [1, 1, query_length, capacity]
-        ),
-        "position_embeddings_0": [1, query_length, layer["head_dim"]],
-        "position_embeddings_1": [1, query_length, layer["head_dim"]],
     }
+    mask_contract = layer.get("prefill_attention_mask", "additive")
+    if mask_contract not in ("additive", "causal"):
+        raise ValueError("Unsupported Gemma4 prefill attention mask contract.")
+    if decode or mask_contract == "additive":
+        inputs["attention_mask"] = (
+            [1, query_length, capacity] if decode else [1, 1, query_length, capacity]
+        )
+    inputs.update(
+        {
+            "position_embeddings_0": [1, query_length, layer["head_dim"]],
+            "position_embeddings_1": [1, query_length, layer["head_dim"]],
+        }
+    )
     if ple_dim:
         inputs["per_layer_input"] = [1, query_length, ple_dim]
     if layer["is_shared"] or decode:
@@ -78,6 +89,7 @@ class Gemma4CircleTextStage(nn.Module):
         self.input_spec = ModelInputSpec(binary)
         self.runtime = CircleReferenceRuntime(binary)
         self.execution_mode = execution_mode
+        self.mask_optional = "attention_mask" not in input_shapes
         actual_inputs = {
             name: list(shape)
             for name, shape in zip(self.input_spec.names, self.input_spec.shapes)
@@ -169,18 +181,18 @@ def load_gemma4_text_pipeline(
         )
     manifest = json.loads(manifest_path.read_text())
     version = manifest.get("schema_version")
-    if version not in (1, 2) or manifest.get("model_family") != "gemma4":
+    if version not in (1, 2, 3) or manifest.get("model_family") != "gemma4":
         raise ValueError("Unsupported Gemma4 text pipeline schema.")
     policy = "full_capacity_v1" if version == 1 else manifest.get("decode_kv_policy")
     if (
         not isinstance(policy, str)
         or (version == 1 and manifest.get("decode_kv_policy", policy) != policy)
-        or (version == 2 and policy not in {"compact_sliding_v1", "full_capacity_v1"})
+        or (version >= 2 and policy not in {"compact_sliding_v1", "full_capacity_v1"})
     ):
         raise ValueError("Unsupported Gemma4 decode KV policy for pipeline schema.")
     if expected_decode_kv_policy is not None and policy != expected_decode_kv_policy:
         raise ValueError("Gemma4 decode KV policy does not match the runtime.")
-    expected_finalize = f"shared_consumer_decode_alias_v{version}"
+    expected_finalize = f"shared_consumer_decode_alias_v{min(version, 2)}"
     if manifest.get("finalize_contract") != expected_finalize:
         raise ValueError("Unsupported Gemma4 finalize contract.")
     if type(manifest.get("finalize_supported")) is not bool:
@@ -241,6 +253,16 @@ def load_gemma4_text_pipeline(
     for index, layer in enumerate(layers):
         if layer["layer_index"] != index:
             raise ValueError("Gemma4 text pipeline layers must be in decoder order.")
+        mask_contract = layer.get("prefill_attention_mask")
+        if version == 3:
+            if mask_contract not in ("additive", "causal"):
+                raise ValueError(
+                    "Gemma4 schema 3 requires a per-layer prefill attention mask contract."
+                )
+        elif mask_contract not in (None, "additive"):
+            raise ValueError(
+                "Legacy Gemma4 pipelines require the additive prefill mask ABI."
+            )
         producer = layer["producer_index"]
         if layer["layer_type"] not in {"full_attention", "sliding_attention"} or any(
             type(layer[key]) is not int or layer[key] < 1
@@ -256,7 +278,7 @@ def load_gemma4_text_pipeline(
         decode_capacity = gemma4_decode_capacity(
             capacity, window, compact=policy == "compact_sliding_v1"
         )
-        if version == 2 and (
+        if version >= 2 and (
             type(layer.get("decode_capacity")) is not int
             or layer["decode_capacity"] != decode_capacity
         ):
@@ -384,6 +406,30 @@ def load_gemma4_text_pipeline(
                     raise ValueError(
                         "Gemma4 shared-KV producer/consumer qparams do not match."
                     )
+    finalize_supported = manifest["finalize_supported"]
+    finalize_reason = manifest.get("finalize_unsupported_reason")
+    incompatible_layer = next(
+        (
+            layer["layer_index"]
+            for layer in layers[boundary:]
+            if layer.get("prefill_attention_mask") == "causal"
+        ),
+        None,
+    )
+    if version == 3 and incompatible_layer is not None:
+        # Schema 3 retains additive/unrolled decode artifacts. A causal SDPA
+        # suffix prefill cannot be replaced by that graph, even if an older
+        # exporter incorrectly advertised the finalize alias as supported.
+        finalize_supported = False
+        finalize_reason = gemma4_finalize_attention_layout_issue(
+            "sdpa", "unrolled", layer_index=incompatible_layer
+        )
+    if not finalize_supported and (
+        not isinstance(finalize_reason, str) or not finalize_reason.strip()
+    ):
+        finalize_reason = (
+            "Gemma4 single-token finalize is unsupported by this pipeline."
+        )
     lm_head = stage(
         manifest["lm_head_artifact"],
         {"hidden_states": [1, 1, hidden]},
@@ -398,8 +444,8 @@ def load_gemma4_text_pipeline(
         producers,
         capacity,
         tuple(layers),
-        manifest["finalize_supported"],
-        manifest.get("finalize_unsupported_reason"),
+        finalize_supported,
+        finalize_reason,
         hidden,
         ple_dim,
         manifest["rope_convention"],

@@ -96,6 +96,17 @@ def _apply_export_boundary_observer(
     return observer.fake_quant(tensor)
 
 
+def _sdpa_prefill_export(attention: Optional[nn.Module]) -> bool:
+    """Return whether the attention's static prefill graph uses ``SDPA``.
+
+    That graph carries causality and the sliding window as operator
+    attributes, so it takes no additive mask: ``attention_mask`` is ``None``
+    or a ``(B, K)`` keep vector.
+    """
+    options = getattr(attention, "attn_options", None)
+    return options is not None and options.export_layout("prefill") == "sdpa"
+
+
 def _flatten_hidden_and_kv(output: Any, *, return_kv: bool) -> Any:
     """Return ``hidden`` or ``(hidden, key, value)`` from a layer-wrapper output."""
     if isinstance(output, tuple):
@@ -718,7 +729,8 @@ class Gemma4TextAttentionPrefillExportAdapter(nn.Module):
 
     Input contract:
         ``hidden_states`` has shape ``(1, S, hidden_size)``.
-        ``attention_mask`` is broadcastable to ``(1, heads, S, S)``.
+        ``attention_mask`` is broadcastable to ``(1, heads, S, S)``. When the
+        prefill graph uses ``SDPA`` it is ``None`` or a ``(1, S)`` keep vector.
         ``position_embeddings`` is a ``(cos, sin)`` tuple for ``S`` tokens.
         ``shared_key_value`` is optional and is used only by shared-KV consumers.
 
@@ -734,16 +746,22 @@ class Gemma4TextAttentionPrefillExportAdapter(nn.Module):
         super().__init__()
         self.wrapped = wrapped
         self.return_kv = bool(return_kv)
+        self.mask_optional = _sdpa_prefill_export(wrapped)
+        # Only a prefill-specific layout is announced to the wrapper, so the
+        # default call contract is unchanged.
+        self.layout_kwargs = {"export_mode": "prefill"} if self.mask_optional else {}
 
     def forward(
         self,
         hidden_states: torch.Tensor,
-        attention_mask: torch.Tensor,
+        attention_mask: Optional[torch.Tensor],
         position_embeddings: Tuple[torch.Tensor, torch.Tensor],
         shared_key_value: Optional[LayerKV] = None,
     ) -> Any:
         """Run the fixed-shape prefill graph and return an optional K/V delta."""
-        require_static_decoder_inputs(attention_mask, position_embeddings)
+        require_static_decoder_inputs(
+            attention_mask, position_embeddings, mask_optional=self.mask_optional
+        )
         output = self.wrapped(
             hidden_states=hidden_states,
             attention_mask=attention_mask,
@@ -753,6 +771,7 @@ class Gemma4TextAttentionPrefillExportAdapter(nn.Module):
             use_cache=self.return_kv,
             cache_output_mode="delta",
             static_export=True,
+            **self.layout_kwargs,
         )
         return _flatten_attention_and_kv(output, return_kv=self.return_kv)
 
@@ -808,8 +827,9 @@ class Gemma4TextDecoderLayerPrefillExportAdapter(nn.Module):
 
     Input contract:
         ``hidden_states`` has shape ``(1, S, hidden_size)``. ``attention_mask``
-        is a static additive or keep mask. ``position_embeddings`` is ``(cos,
-        sin)`` for the current layer type.
+        is a static additive or keep mask; when the prefill graph uses ``SDPA``
+        it is ``None`` or a ``(1, S)`` keep vector. ``position_embeddings`` is
+        ``(cos, sin)`` for the current layer type.
 
     Output contract:
         If ``return_kv=True`` and the wrapped layer owns K/V projection weights,
@@ -833,6 +853,10 @@ class Gemma4TextDecoderLayerPrefillExportAdapter(nn.Module):
             mode,
             stage_name="Gemma4 text decoder-layer prefill",
         )
+        self.mask_optional = _sdpa_prefill_export(
+            getattr(getattr(wrapped_layer, "self_attn", None), "wrapped", None)
+        )
+        self.layout_kwargs = {"export_mode": "prefill"} if self.mask_optional else {}
         self._capability_guard = ExportCapabilityGuard(
             wrapped_layer, "required", mode=mode
         )
@@ -840,7 +864,7 @@ class Gemma4TextDecoderLayerPrefillExportAdapter(nn.Module):
     def forward(
         self,
         hidden_states: torch.Tensor,
-        attention_mask: torch.Tensor,
+        attention_mask: Optional[torch.Tensor],
         position_embeddings: Tuple[torch.Tensor, torch.Tensor],
         per_layer_input: Optional[torch.Tensor] = None,
         shared_key_value: Optional[LayerKV] = None,
@@ -852,7 +876,9 @@ class Gemma4TextDecoderLayerPrefillExportAdapter(nn.Module):
             self.per_layer_input_observer,
             quantized=self.quantized,
         )
-        require_static_decoder_inputs(attention_mask, position_embeddings)
+        require_static_decoder_inputs(
+            attention_mask, position_embeddings, mask_optional=self.mask_optional
+        )
         output = self.wrapped(
             hidden_states,
             per_layer_input=per_layer_input,
@@ -863,6 +889,7 @@ class Gemma4TextDecoderLayerPrefillExportAdapter(nn.Module):
             use_cache=self.return_kv,
             cache_output_mode="delta",
             static_export=True,
+            **self.layout_kwargs,
         )
         return _flatten_hidden_and_kv(output, return_kv=self.return_kv)
 
@@ -985,6 +1012,13 @@ class Gemma4TextLogitsPrefillExportAdapter(nn.Module):
     This composes the production decoder adapters, final norm, LM head and the
     top-level model's logit softcapping, without calling an HF positional ABI.
     Shared-KV models require the per-layer staged orchestration instead.
+
+    ``attention_masks`` retains additive tensors for explicit attention. For
+    SDPA prefill supply ``None`` or a ``(B, S)`` bool/UINT8 keep vector; arbitrary
+    additive restrictions and biases cannot be represented by the fused graph.
+    Layers of the same type share one dictionary entry and must have the same
+    resolved prefill mask contract. Different layer types may use different
+    contracts; export per-layer stages when one type needs both contracts.
     """
 
     def __init__(self, wrapped_lm: nn.Module, wrapped_text_model: nn.Module):
@@ -1009,6 +1043,25 @@ class Gemma4TextLogitsPrefillExportAdapter(nn.Module):
             [layer.as_export_module("prefill", return_kv=False) for layer in decoders]
         )
         self.layer_types = tuple(cast(list[str], text.config.layer_types))
+        self.mask_optional_by_layer_type: dict[str, bool] = {}
+        first_layer_by_type: dict[str, int] = {}
+        for index, (layer_type, layer) in enumerate(zip(self.layer_types, self.layers)):
+            mask_optional = cast(
+                Gemma4TextDecoderLayerPrefillExportAdapter, layer
+            ).mask_optional
+            if (
+                layer_type in self.mask_optional_by_layer_type
+                and self.mask_optional_by_layer_type[layer_type] != mask_optional
+            ):
+                raise ValueError(
+                    f"Gemma4 text logits prefill attention_masks[{layer_type!r}] cannot "
+                    f"serve layers {first_layer_by_type[layer_type]} and {index} with "
+                    "incompatible SDPA keep-vector/None and explicit additive-mask "
+                    "contracts. Select one prefill mask contract for each layer type "
+                    "or export per-layer stages."
+                )
+            self.mask_optional_by_layer_type[layer_type] = mask_optional
+            first_layer_by_type.setdefault(layer_type, index)
         self.norm = text.norm
         lm = cast("QuantGemma4ForConditionalGeneration", wrapped_lm)
         self.lm_head = lm.lm_head
@@ -1030,7 +1083,7 @@ class Gemma4TextLogitsPrefillExportAdapter(nn.Module):
         self,
         inputs_embeds: torch.Tensor,
         per_layer_inputs: Optional[torch.Tensor],
-        attention_masks: dict[str, torch.Tensor],
+        attention_masks: dict[str, Optional[torch.Tensor]],
         position_embeddings: dict[str, tuple[torch.Tensor, torch.Tensor]],
     ) -> torch.Tensor:
         """Return all token logits, including the frozen softcapping path."""
@@ -1043,6 +1096,13 @@ class Gemma4TextLogitsPrefillExportAdapter(nn.Module):
             per_layer_inputs = self._fq(per_layer_inputs, self.ple_observer)
         for index, layer in enumerate(self.layers):
             layer_type = self.layer_types[index]
+            mask = attention_masks[layer_type]
+            # SDPA's keep vector is an unquantized UINT8 control input. It
+            # must never pass through the additive-mask activation observer.
+            if mask is not None and not layer.mask_optional:
+                mask = self._fq(
+                    mask, cast(ObserverBase, self.mask_observers[layer_type])
+                )
             cos, sin = position_embeddings[layer_type]
             rope = (
                 self._fq(cos, cast(ObserverBase, self.cos_observers[layer_type])),
@@ -1055,10 +1115,7 @@ class Gemma4TextLogitsPrefillExportAdapter(nn.Module):
                     if per_layer_inputs is not None
                     else None
                 ),
-                attention_mask=self._fq(
-                    attention_masks[layer_type],
-                    cast(ObserverBase, self.mask_observers[layer_type]),
-                ),
+                attention_mask=mask,
                 position_embeddings=rope,
             )
         return self._apply_softcap(self.lm_head(self.norm(hidden)))

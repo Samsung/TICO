@@ -18,7 +18,8 @@ from typing import Any, cast, Literal, Mapping, Optional
 from tico.quantization.config.ptq import PTQConfig
 
 ExecutionProfile = Literal["reference_eval", "npu_export"]
-AttentionLayout = Literal["batched", "unrolled"]
+AttentionLayout = Literal["batched", "unrolled", "sdpa"]
+VisionAttentionLayout = Literal["unrolled", "sdpa"]
 RopeConvention = Literal["hf", "pre_negated_sin"]
 
 DEFAULT_EXECUTION_PROFILE: ExecutionProfile = "npu_export"
@@ -43,6 +44,12 @@ class Gemma4TextAttentionOptions:
         ``"batched"`` uses a Hugging Face-like batched GQA graph and is useful
         for reference evaluation. ``"unrolled"`` groups query rows sharing K/V
         in rank-3 QK/PV matmuls and avoids KV-head broadcasting for NPU export.
+        ``"sdpa"`` is an opt-in experimental layout that emits the fused
+        Circle custom operator ``SDPA`` (``docs/sdpa.md``) from token-major
+        Q/K/V. It carries causality and the sliding window as operator
+        attributes, so it accepts no additive mask at export; a ``(B, K)``
+        bool/uint8 keep mask becomes the operator's ``key_valid`` input. It is
+        not part of the canonical ``npu_export`` contract.
     rope : RopeConvention
         ``"hf"`` consumes ordinary sine tables and uses ``[-x2, x1]``.
         ``"pre_negated_sin"`` consumes sine tables with their first half
@@ -54,10 +61,43 @@ class Gemma4TextAttentionOptions:
         construction defaults to ``"hf"``; execution-profile policy
         belongs to the presets resolved by
         ``get_gemma4_text_attention_options``.
+    prefill_layout : Optional[AttentionLayout]
+        Layout used only by the static ``"prefill"`` export adapters. ``None``
+        follows ``layout``. ``"sdpa"`` exports the prefill graph with the fused
+        ``SDPA`` operator while calibration, eager execution, and the
+        ``"decode"`` export keep ``layout``; the prefill graph then takes no
+        additive mask input. Only ``None``, ``"sdpa"``, or the value of
+        ``layout`` is accepted, because the observers that ``layout``
+        calibrates must cover the prefill graph.
     """
 
     layout: AttentionLayout = "unrolled"
     rope: RopeConvention = "hf"
+    prefill_layout: Optional[AttentionLayout] = None
+
+    def export_layout(self, mode: str) -> AttentionLayout:
+        """Return the attention layout of the static export graph for ``mode``."""
+        if mode == "prefill" and self.prefill_layout is not None:
+            return self.prefill_layout
+        return self.layout
+
+
+@dataclass(frozen=True)
+class Gemma4VisionAttentionOptions:
+    """Execution options for quantized Gemma4 vision attention.
+
+    Attributes
+    ----------
+    layout : VisionAttentionLayout
+        ``"unrolled"`` keeps the QK, mask-add, Softmax, and PV sites explicit
+        per key/value head. ``"sdpa"`` is an opt-in experimental layout that
+        emits the fused Circle custom operator ``SDPA`` (``docs/sdpa.md``) from
+        token-major Q/K/V. Vision attention is bidirectional, so the only mask
+        is a ``(B, S)`` keep vector that becomes the operator's ``key_valid``
+        input; static export bakes it as a constant.
+    """
+
+    layout: VisionAttentionLayout = "unrolled"
 
 
 _PRESETS: dict[ExecutionProfile, Gemma4TextAttentionOptions] = {
@@ -173,6 +213,16 @@ def get_gemma4_text_attention_options(
     return options
 
 
+def with_prefill_layout(
+    options: Gemma4TextAttentionOptions,
+    prefill_layout: Optional[AttentionLayout],
+) -> Gemma4TextAttentionOptions:
+    """Return validated ``options`` with another prefill export layout."""
+    updated = replace(options, prefill_layout=prefill_layout)
+    _validate_gemma4_text_attention_options(updated)
+    return updated
+
+
 def is_npu_export_text_attention_options(
     options: Gemma4TextAttentionOptions,
 ) -> bool:
@@ -181,15 +231,74 @@ def is_npu_export_text_attention_options(
     An explicit ``rope="hf"`` override remains valid for eager execution,
     but does not satisfy the NPU export contract. This predicate checks
     execution options, not the convention of host-provided sine tensors.
+    ``prefill_layout`` is an explicit opt-in on top of the canonical graph and
+    is not inspected here: it replaces only the attention core of the prefill
+    artifact and leaves the decode graph canonical.
     """
     return options.layout == "unrolled" and options.rope == "pre_negated_sin"
+
+
+def get_gemma4_vision_attention_options(
+    qcfg: Optional[PTQConfig],
+) -> Gemma4VisionAttentionOptions:
+    """Resolve Gemma4 vision-attention options from a PTQ configuration.
+
+    Options are read from ``model_args["vision"]["attention"]``, a mapping of
+    ``Gemma4VisionAttentionOptions`` fields. When omitted, the explicit
+    ``"unrolled"`` graph is used.
+
+    Examples
+    --------
+    Emit the fused operator from the vision encoder::
+
+        PTQConfig(model_args={"vision": {"attention": {"layout": "sdpa"}}})
+    """
+    if qcfg is None:
+        return Gemma4VisionAttentionOptions()
+
+    vision_args = qcfg.get_model_arg("vision", {})
+    if vision_args is None:
+        vision_args = {}
+    if not isinstance(vision_args, Mapping):
+        raise TypeError("PTQConfig.model_args['vision'] must be a mapping or None.")
+    raw_attention = vision_args.get("attention", {})
+    if raw_attention is None:
+        raw_attention = {}
+    if not isinstance(raw_attention, Mapping):
+        raise TypeError(
+            "PTQConfig.model_args['vision']['attention'] must be a mapping or None."
+        )
+
+    raw = dict(raw_attention)
+    valid_keys = {field.name for field in fields(Gemma4VisionAttentionOptions)}
+    unknown_keys = sorted(set(raw) - valid_keys)
+    if unknown_keys:
+        raise ValueError(f"Unknown Gemma4 vision attention option(s): {unknown_keys}.")
+
+    options = Gemma4VisionAttentionOptions(**raw)
+    validate_gemma4_vision_attention_options(options)
+    return options
+
+
+def validate_gemma4_vision_attention_options(
+    options: Gemma4VisionAttentionOptions,
+) -> None:
+    """Validate a fully resolved Gemma4 vision-attention option set."""
+    if options.layout not in ("unrolled", "sdpa"):
+        raise ValueError(f"Unsupported vision attention layout: {options.layout!r}.")
 
 
 def _validate_gemma4_text_attention_options(
     options: Gemma4TextAttentionOptions,
 ) -> None:
     """Validate a fully resolved Gemma4 text-attention option set."""
-    if options.layout not in ("batched", "unrolled"):
+    if options.layout not in ("batched", "unrolled", "sdpa"):
         raise ValueError(f"Unsupported attention layout: {options.layout!r}.")
+    if options.prefill_layout not in (None, "sdpa", options.layout):
+        raise ValueError(
+            "Unsupported prefill attention layout: "
+            f"{options.prefill_layout!r} with layout={options.layout!r}. "
+            "prefill_layout must be None, 'sdpa', or equal to layout."
+        )
     if options.rope not in ("hf", "pre_negated_sin"):
         raise ValueError(f"Unsupported RoPE convention: {options.rope!r}.")

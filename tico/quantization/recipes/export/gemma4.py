@@ -57,6 +57,9 @@ from tico.quantization.wrapq.wrappers.gemma4.quant_text_decoder_layer import (
 from tico.quantization.wrapq.wrappers.gemma4.quant_text_model import (
     QuantGemma4TextModel,
 )
+from tico.quantization.wrapq.wrappers.gemma4.quant_vision_encoder import (
+    QuantGemma4VisionEncoder,
+)
 from tico.quantization.wrapq.wrappers.gemma4.quant_vision_model import (
     QuantGemma4VisionModel,
 )
@@ -68,6 +71,7 @@ from tico.quantization.wrapq.wrappers.gemma4.static_vision_profile import (
 from tico.quantization.wrapq.wrappers.gemma4.utils import (
     assert_gemma4_dense_no_moe,
     gemma4_decode_capacity,
+    gemma4_finalize_layout_issue,
     gemma4_single_token_quantization_supported,
     resolve_gemma4_shared_kv_suffix,
     validate_gemma4_compact_decode_quantization,
@@ -229,6 +233,39 @@ def _unwrap_gemma4_components(
     return qmodel, gemma_model, qvision, qtext
 
 
+def _select_export_attention_layouts(
+    qtext: QuantGemma4TextModel,
+    qvision: QuantGemma4VisionModel,
+    model_args: Mapping[str, Any],
+) -> None:
+    """Apply explicitly requested SDPA export layouts to a prepared model.
+
+    A quantized checkpoint froze its attention options at prepare time. The
+    observers calibrated for the explicit graph also cover the fused operator,
+    so ``attention.prefill_layout`` and ``vision.attention.layout`` given at
+    export time are applied to the loaded wrappers. Absent keys change nothing.
+    """
+    attention_args = model_args.get("attention")
+    if isinstance(attention_args, Mapping) and "prefill_layout" in attention_args:
+        for layer in qtext.layers:
+            decoder = cast(QuantGemma4TextDecoderLayer, cast(PTQWrapper, layer).wrapped)
+            cast(
+                QuantGemma4TextAttention, decoder.self_attn.wrapped
+            ).select_prefill_export_layout(attention_args["prefill_layout"])
+
+    vision_args = model_args.get("vision")
+    vision_attention_args = (
+        vision_args.get("attention") if isinstance(vision_args, Mapping) else None
+    )
+    if isinstance(vision_attention_args, Mapping) and "layout" in vision_attention_args:
+        encoder = cast(QuantGemma4VisionEncoder, qvision.encoder.wrapped)
+        for layer in encoder.layers:
+            encoder_layer = cast(Any, cast(PTQWrapper, layer).wrapped)
+            encoder_layer.self_attn.wrapped.select_layout(
+                vision_attention_args["layout"]
+            )
+
+
 def _resolve_vision_contract(
     *,
     gemma_model: torch.nn.Module,
@@ -345,14 +382,23 @@ def _save_vision_context(
     bundle: Gemma4VisionSplitExportBundle,
 ) -> None:
     """Save the shared raw mask and RoPE tensors used by every encoder stage."""
-    torch.save(
-        {
-            "attention_mask": bundle.attention_mask,
-            "position_embeddings_cos": bundle.position_embeddings_cos,
-            "position_embeddings_sin": bundle.position_embeddings_sin,
-        },
-        path,
-    )
+    torch.save(dict(_vision_shared_context(bundle)), path)
+
+
+def _vision_shared_context(
+    bundle: Gemma4VisionSplitExportBundle,
+) -> tuple[tuple[str, torch.Tensor], ...]:
+    """Return the named external inputs shared by the encoder stages.
+
+    SDPA encoder stages embed padding as a constant ``key_valid`` operand, so
+    their bundle carries no ``attention_mask`` input.
+    """
+    context: list[tuple[str, torch.Tensor]] = []
+    if bundle.attention_mask is not None:
+        context.append(("attention_mask", bundle.attention_mask))
+    context.append(("position_embeddings_cos", bundle.position_embeddings_cos))
+    context.append(("position_embeddings_sin", bundle.position_embeddings_sin))
+    return tuple(context)
 
 
 def _save_vision_pipeline_manifest(
@@ -384,15 +430,8 @@ def _save_vision_pipeline_manifest(
         "monolithic_artifact": monolithic_artifact,
         "shared_encoder_inputs_artifact": context_artifact,
         "shared_encoder_inputs": [
-            _tensor_manifest("attention_mask", bundle.attention_mask),
-            _tensor_manifest(
-                "position_embeddings_cos",
-                bundle.position_embeddings_cos,
-            ),
-            _tensor_manifest(
-                "position_embeddings_sin",
-                bundle.position_embeddings_sin,
-            ),
+            _tensor_manifest(name, tensor)
+            for name, tensor in _vision_shared_context(bundle)
         ],
         "shared_encoder_input_observers": {
             name: _observer_manifest(observer)
@@ -401,6 +440,7 @@ def _save_vision_pipeline_manifest(
                 ("position_embeddings_cos", bundle.encoder.position_cos_observer),
                 ("position_embeddings_sin", bundle.encoder.position_sin_observer),
             )
+            if name != "attention_mask" or bundle.attention_mask is not None
         },
         "quantized_export": bundle.encoder.quantized,
         "boundaries": [
@@ -525,11 +565,7 @@ def _export_gemma4_vision_stages(
         }
     )
 
-    shared_context = (
-        bundle.attention_mask,
-        bundle.position_embeddings_cos,
-        bundle.position_embeddings_sin,
-    )
+    shared_context = _vision_shared_context(bundle)
     encoder_stages: list[tuple[str, str, torch.nn.Module, dict[str, int]]]
     if granularity in {"encoder", "encoder_with_post"}:
         encoder_module = (
@@ -559,7 +595,12 @@ def _export_gemma4_vision_stages(
         artifact = _circle_name(stem, artifact_tag)
         _convert_and_save(
             encoder_stage,
-            (hidden_states, *shared_context),
+            (
+                hidden_states,
+                bundle.attention_mask,
+                bundle.position_embeddings_cos,
+                bundle.position_embeddings_sin,
+            ),
             output_dir / artifact,
             strict=strict,
             config=compile_config,
@@ -584,14 +625,7 @@ def _export_gemma4_vision_stages(
                     },
                     *[
                         _tensor_manifest(name, tensor)
-                        for name, tensor in zip(
-                            (
-                                "attention_mask",
-                                "position_embeddings_cos",
-                                "position_embeddings_sin",
-                            ),
-                            shared_context,
-                        )
+                        for name, tensor in shared_context
                     ],
                 ],
                 "outputs": [
@@ -1182,6 +1216,7 @@ def _gemma4_text_pipeline_manifest(
         raise ValueError("Unsupported Gemma4 export.decode_kv_policy.")
     compact = decode_kv_policy == "compact_sliding_v1"
     boundary, producers = resolve_gemma4_shared_kv_suffix(qtext.layers)
+    finalize_layout_issue = gemma4_finalize_layout_issue(qtext.layers[boundary:])
     finalize_supported = gemma4_single_token_quantization_supported(
         qtext.layers[boundary:],
         per_layer_input_observer=getattr(qtext, "obs_per_layer_inputs", None),
@@ -1202,6 +1237,12 @@ def _gemma4_text_pipeline_manifest(
                 "num_kv_heads": heads,
                 "head_dim": head_dim,
                 "sliding_window": window,
+                "prefill_attention_mask": (
+                    "causal"
+                    if isinstance(attention, QuantGemma4TextAttention)
+                    and attention.attn_options.export_layout("prefill") == "sdpa"
+                    else "additive"
+                ),
                 "decode_capacity": gemma4_decode_capacity(
                     max_seq_len, window, compact=compact
                 ),
@@ -1219,7 +1260,11 @@ def _gemma4_text_pipeline_manifest(
             }
         )
     return {
-        "schema_version": 2,
+        "schema_version": (
+            3
+            if any(layer["prefill_attention_mask"] == "causal" for layer in layers)
+            else 2
+        ),
         "model_family": "gemma4",
         "decode_kv_policy": decode_kv_policy,
         "finalize_contract": "shared_consumer_decode_alias_v2",
@@ -1227,7 +1272,8 @@ def _gemma4_text_pipeline_manifest(
         "finalize_unsupported_reason": (
             None
             if finalize_supported
-            else "Shape-dependent activation quantization is not supported."
+            else finalize_layout_issue
+            or "Shape-dependent activation quantization is not supported."
         ),
         "rope_convention": "pre_negated_sin",
         "execution_mode": "fake_quantize" if artifact_tag == "q" else "native",
@@ -1322,6 +1368,7 @@ def export_gemma4_per_layer(
         normalized_model_args,
     )
     qmodel, gemma_model, qvision, qtext = _unwrap_gemma4_components(export_model)
+    _select_export_attention_layouts(qtext, qvision, normalized_model_args)
     # The arithmetic-only fusion stage has no quantized child entry to guard it.
     ExportCapabilityGuard(gemma_model, "multimodal_fusion")
     assert_gemma4_dense_no_moe(qtext.config)
@@ -1381,7 +1428,8 @@ def export_gemma4_per_layer(
             if text_manifest is not None and not text_manifest["finalize_supported"]:
                 raise ValueError(
                     "export.ple_prefill_split requires supported single-token decoder "
-                    "quantization; use ple_prefill_split=false for full PLE export."
+                    f"quantization/layout: {text_manifest['finalize_unsupported_reason']} "
+                    "Use ple_prefill_split=false for full PLE export."
                 )
             lookup = Gemma4PLEEmbeddingExportAdapter(qtext)
             resolved_format = _resolve_ple_embedding_format(
@@ -1529,17 +1577,27 @@ def export_gemma4_per_layer(
 
     for layer_idx, layer in enumerate(qtext.layers):
         (
-            _attention,
+            attention,
             num_kv_heads,
             head_dim,
             sliding_window,
             is_shared,
         ) = _attention_contract(layer, max_seq_len=max_seq_len)
 
+        # An SDPA prefill graph carries causality and the sliding window as
+        # operator attributes and every key is valid, so it has no mask input.
+        sdpa_prefill = (
+            isinstance(attention, QuantGemma4TextAttention)
+            and attention.attn_options.export_layout("prefill") == "sdpa"
+        )
         prefill_kwargs: dict[str, Any] = {
-            "attention_mask": _make_prefill_attention_mask(
-                max_seq_len=max_seq_len,
-                sliding_window=sliding_window,
+            "attention_mask": (
+                None
+                if sdpa_prefill
+                else _make_prefill_attention_mask(
+                    max_seq_len=max_seq_len,
+                    sliding_window=sliding_window,
+                )
             ),
             "position_embeddings": _make_position_embeddings(
                 seq_len=max_seq_len,

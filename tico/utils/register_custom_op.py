@@ -1132,6 +1132,142 @@ def CircleAttention():
         return hidden_states
 
 
+def sdpa_reference(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    key_valid: Optional[torch.Tensor],
+    scale: float,
+    causal: bool,
+    diagonal_offset: int,
+    window: int,
+    logits_absmax: float,
+) -> torch.Tensor:
+    """Compute token-major scaled dot-product attention with a structured mask.
+
+    Shapes are ``query [B, Sq, Hq, D]``, ``key [B, Skv, Hkv, D]``,
+    ``value [B, Skv, Hkv, Dv]`` and optional ``key_valid [B, Skv]``; the result
+    is ``[B, Sq, Hq, Dv]``. Query head ``h`` reads key/value head
+    ``h // (Hq // Hkv)``. Query ``i`` may attend key ``j`` when all of the
+    following hold:
+
+    - ``key_valid[b, j] != 0`` (when ``key_valid`` is given);
+    - ``j <= i + diagonal_offset`` (when ``causal``);
+    - ``j > i + diagonal_offset - window`` (when ``window > 0``).
+
+    Scores are saturated to ``[-logits_absmax, logits_absmax]`` when
+    ``logits_absmax > 0``. The output of a query row without any attendable key is unspecified
+    by the operator; this reference yields zeros.
+    """
+    if query.dim() != 4 or key.dim() != 4 or value.dim() != 4:
+        raise RuntimeError("SDPA query, key and value must be rank-4 tensors.")
+    batch, q_len, q_heads, head_dim = query.shape
+    kv_len, kv_heads = key.shape[1], key.shape[2]
+    if key.shape[0] != batch or value.shape[0] != batch:
+        raise RuntimeError("SDPA query, key and value must share the batch size.")
+    if key.shape[3] != head_dim:
+        raise RuntimeError("SDPA query and key must share the head dimension.")
+    if value.shape[1] != kv_len or value.shape[2] != kv_heads:
+        raise RuntimeError("SDPA key and value must share [Skv, Hkv].")
+    if kv_heads <= 0 or q_heads % kv_heads != 0:
+        raise RuntimeError(
+            f"SDPA query heads ({q_heads}) must be a multiple of key/value "
+            f"heads ({kv_heads})."
+        )
+    if window < 0:
+        raise RuntimeError("SDPA window must be non-negative.")
+    if window > 0 and not causal:
+        raise RuntimeError("SDPA window requires causal=True.")
+    if logits_absmax < 0:
+        raise RuntimeError("SDPA logits_absmax must be non-negative.")
+    if key_valid is not None and tuple(key_valid.shape) != (batch, kv_len):
+        raise RuntimeError(
+            f"SDPA key_valid must have shape [{batch}, {kv_len}], "
+            f"found {list(key_valid.shape)}."
+        )
+
+    groups = q_heads // kv_heads
+    compute_dtype = torch.float32
+    query_h = query.to(compute_dtype).permute(0, 2, 1, 3)
+    key_h = key.to(compute_dtype).permute(0, 2, 3, 1)
+    value_h = value.to(compute_dtype).permute(0, 2, 1, 3)
+    if groups != 1:
+        key_h = key_h.repeat_interleave(groups, dim=1)
+        value_h = value_h.repeat_interleave(groups, dim=1)
+
+    logits = (query_h @ key_h) * scale
+    if logits_absmax > 0:
+        logits = logits.clamp(-logits_absmax, logits_absmax)
+
+    allowed = torch.ones(
+        (batch, 1, q_len, kv_len), dtype=torch.bool, device=query.device
+    )
+    if causal:
+        own = torch.arange(q_len, device=query.device).unsqueeze(1) + diagonal_offset
+        keys = torch.arange(kv_len, device=query.device).unsqueeze(0)
+        band = keys <= own
+        if window > 0:
+            band = band & (keys > own - window)
+        allowed = allowed & band
+    if key_valid is not None:
+        allowed = allowed & (key_valid != 0).reshape(batch, 1, 1, kv_len)
+
+    weights = torch.softmax(logits.masked_fill(~allowed, float("-inf")), dim=-1)
+    # A fully masked row is NaN after softmax. The contract leaves it
+    # unspecified; zeros keep NaN out of downstream consumers.
+    weights = weights.masked_fill(~allowed, 0.0)
+    output = (weights @ value_h).permute(0, 2, 1, 3)
+    return output.to(value.dtype).contiguous()
+
+
+def CircleSDPA():
+    """
+    Fused scaled dot-product attention (QK^T -> mask -> softmax -> PV).
+
+    The operator is serialized as the Circle custom operator ``SDPA``. See
+    `sdpa_reference` for the tensor layout and mask contract.
+    """
+
+    @custom_op("circle_custom::sdpa", mutates_args=())
+    def sdpa(
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        key_valid: Optional[torch.Tensor] = None,
+        scale: float = 1.0,
+        causal: bool = False,
+        diagonal_offset: int = 0,
+        window: int = 0,
+        logits_absmax: float = 0.0,
+    ) -> torch.Tensor:
+        return sdpa_reference(
+            query,
+            key,
+            value,
+            key_valid,
+            scale,
+            causal,
+            diagonal_offset,
+            window,
+            logits_absmax,
+        )
+
+    @register_fake("circle_custom::sdpa")
+    def _(
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        key_valid: Optional[torch.Tensor] = None,
+        scale: float = 1.0,
+        causal: bool = False,
+        diagonal_offset: int = 0,
+        window: int = 0,
+        logits_absmax: float = 0.0,
+    ) -> torch.Tensor:
+        batch, q_len, q_heads, _ = query.shape
+        return value.new_empty((batch, q_len, q_heads, value.shape[3]))
+
+
 def CircleShape():
     """
     Custom operator to extract the shape of a tensor.
@@ -1253,5 +1389,6 @@ def RegisterOps():
     CircleDequantizeMX()
     CircleRMSNorm()
     CircleAttention()
+    CircleSDPA()
     CircleShape()
     RegisterGatherNdOp()
