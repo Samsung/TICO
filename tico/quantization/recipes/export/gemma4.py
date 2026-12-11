@@ -1235,6 +1235,12 @@ def _gemma4_text_pipeline_manifest(
                 "num_kv_heads": heads,
                 "head_dim": head_dim,
                 "sliding_window": window,
+                "prefill_attention_mask": (
+                    "causal"
+                    if isinstance(attention, QuantGemma4TextAttention)
+                    and attention.attn_options.export_layout("prefill") == "sdpa"
+                    else "additive"
+                ),
                 "decode_capacity": gemma4_decode_capacity(
                     max_seq_len, window, compact=compact
                 ),
@@ -1252,7 +1258,11 @@ def _gemma4_text_pipeline_manifest(
             }
         )
     return {
-        "schema_version": 2,
+        "schema_version": (
+            3
+            if any(layer["prefill_attention_mask"] == "causal" for layer in layers)
+            else 2
+        ),
         "model_family": "gemma4",
         "decode_kv_policy": decode_kv_policy,
         "finalize_contract": "shared_consumer_decode_alias_v2",

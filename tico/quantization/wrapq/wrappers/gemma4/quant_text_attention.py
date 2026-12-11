@@ -1454,17 +1454,36 @@ class QuantGemma4TextAttention(QuantModuleBase):
             key_token_major = key_states.transpose(1, 2)
             value_token_major = value_states.transpose(1, 2)
 
+        needs_key_context = self._requires_observation_context(
+            self.obs_present_key, "attention_matmul"
+        )
+        needs_value_context = self._requires_observation_context(
+            self.obs_present_value, "attention_matmul"
+        )
+        if needs_key_context:
+            self._fq(
+                key_states,
+                self.obs_present_key,
+                context={
+                    "attention_matmul": AttentionKeyContext(
+                        query_token_major.float().transpose(1, 2),
+                        self.num_key_value_groups,
+                    )
+                },
+            )
+
         logits_absmax = 0.0
+        calibration_logits: Optional[torch.Tensor] = None
         if self._mode is Mode.CALIB:
-            # Collect the score range that QUANT hands to the operator.
-            query_heads = query_token_major.transpose(1, 2)
-            keys = key_states
+            # The fused operator computes scores in FLOAT32, independently of
+            # boundary storage. Reuse these scores only when V calibration
+            # actually requires probabilities; ordinary observers need no P.
+            query_heads = query_token_major.float().transpose(1, 2)
+            keys = key_states.float()
             if self.num_key_value_groups != 1:
                 keys = keys.repeat_interleave(self.num_key_value_groups, dim=1)
-            self._fq(
-                (query_heads @ keys.transpose(-2, -1)) * self.scaling,
-                self.obs_logits,
-            )
+            calibration_logits = (query_heads @ keys.transpose(-2, -1)) * self.scaling
+            self._fq(calibration_logits, self.obs_logits)
         elif self._mode is Mode.QUANT:
             if torch.compiler.is_compiling():
                 if self._sdpa_export_logits_absmax is None:
@@ -1478,7 +1497,26 @@ class QuantGemma4TextAttention(QuantModuleBase):
                 logits_absmax = self._sdpa_logits_absmax()
 
         window = int(cast(int, self.sliding_window)) if self.is_sliding else 0
+        weights: Optional[torch.Tensor] = None
         if additive_mask is None:
+            if needs_value_context:
+                assert calibration_logits is not None
+                own = torch.arange(q_len, device=query_token_major.device).unsqueeze(1)
+                own = own + k_len - q_len
+                columns = torch.arange(
+                    k_len, device=query_token_major.device
+                ).unsqueeze(0)
+                allowed = columns <= own
+                if window > 0:
+                    allowed = allowed & (columns > own - window)
+                allowed = allowed.reshape(1, 1, q_len, k_len)
+                if key_valid is not None:
+                    allowed = allowed & (key_valid != 0).reshape(
+                        batch_size, 1, 1, k_len
+                    )
+                weights = torch.softmax(
+                    calibration_logits.masked_fill(~allowed, float("-inf")), dim=-1
+                ).masked_fill(~allowed, 0.0)
             attn_out = torch.ops.circle_custom.sdpa(
                 query_token_major,
                 key_token_major,
@@ -1504,7 +1542,31 @@ class QuantGemma4TextAttention(QuantModuleBase):
             ).to(query_heads.dtype)
             attn_out = (weights @ values).transpose(1, 2)
 
-        attn_out = self._fq(attn_out, self.obs_attn_out_h)
+        if needs_value_context:
+            assert weights is not None
+            self._fq(
+                value_states,
+                self.obs_present_value,
+                context={
+                    "attention_matmul": AttentionValueContext(
+                        weights, self.num_key_value_groups
+                    )
+                },
+            )
+
+        # Prefill selection leaves the calibration/eager layout unchanged.
+        # A batched output grid belongs to [B, H, S, D], whereas unrolled and
+        # direct SDPA grids belong to [B, S, H, D]. Preserve that semantic axis
+        # without modifying the shared frozen observer or its qparams.
+        if (
+            self.attn_options.layout == "batched"
+            and self.obs_attn_out_h.channel_axis is not None
+        ):
+            attn_out = self._fq(
+                attn_out.transpose(1, 2), self.obs_attn_out_h
+            ).transpose(1, 2)
+        else:
+            attn_out = self._fq(attn_out, self.obs_attn_out_h)
         attn_output = attn_out.reshape(batch_size, q_len, -1)
         return self.o_proj(attn_output), None
 

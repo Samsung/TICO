@@ -524,8 +524,8 @@ declaration: `_runtime_observation_sources(contexts=...)` records the context
 keys an observer's delivery path supplies, and `_fq_context_gated()` returns the
 operand uncollected while an active step requires context.
 
-Llama, Gemma4 text and Qwen-VL text attention supply these payloads for both of
-their layouts and support prefill and connected decode. The unrolled layout
+Llama, Gemma4 text and Qwen-VL text attention supply these payloads for their
+explicit layouts and support prefill and connected decode. The unrolled layout
 collects one canonical `[B,1,Tkv,D]` operand per KV head, pairing all of its query
 heads at once. K collection uses post-RoPE Q. V collection waits until the actual
 P is available with every past-plus-current `Tkv` column. Only an active
@@ -535,6 +535,16 @@ quantization locations. `new_k/new_v` retain their separate storage grids.
 Linear output/weight, storage K/V, RoPE and masks are unsupported matmul sites.
 Gemma4 vision attention declares no matmul-aware site because it keeps no
 persistent KV operand.
+
+Gemma4 text also supplies these contexts during direct SDPA calibration. The key
+counterpart is the post-RoPE query; the value counterpart includes all cached and
+current columns, GQA grouping, the causal cache offset, sliding window, and
+`key_valid`. Probabilities follow the fused operator's FLOAT32 computation and
+zero fully masked rows. They are reconstructed only for an active value-observer
+step requiring `attention_matmul`; the eager additive-mask path reuses its actual
+weights. QUANT and exported graphs retain the fused core without observer-only
+QK, softmax, or PV operations. Selecting only `prefill_layout: sdpa` retains the
+configured explicit calibration layout.
 
 Reconstruction arithmetic and accumulated SSE use FP64. Scoring multiplies
 matrix tiles containing multiple activation and counterpart rows. When the
@@ -859,6 +869,29 @@ and calibrated as `unrolled` can therefore switch without recalibration through
 `select_prefill_export_layout("sdpa")` on text attention and
 `select_layout("sdpa")` on vision attention; the per-layer Gemma4 export applies
 them when its `model_args` set the options above.
+
+The output observer's channel axis keeps its calibration meaning when the core
+layout changes. Vision uses the canonical `[B, H, S, D]` output-observer layout
+for both explicit and SDPA attention, preserving established unrolled checkpoint
+grids. New direct-SDPA vision calibration uses that same layout. Vision checkpoints
+record output-observer layout provenance separately from the selected core layout,
+including the optional `attn_out_h_token_major` field in wrapper schema-v1 extra
+state. Legacy unrolled checkpoints retain their head-major contract; per-tensor
+grids remain layout independent. Loading an older SDPA per-channel checkpoint
+without provenance rejects with a migration diagnostic: the selected core and
+tensor extents cannot establish its calibration layout. Migrate only from a known
+calibration layout, recording `True` for `[B,S,H,D]` or `False` for `[B,H,S,D]` in
+that extra-state field (or the `_attn_out_h_token_major` whole-module attribute).
+No scales, zero points, policies, or channel axes change during this migration.
+Text keeps `[B, H, S, D]` for `batched` calibration and `[B, S, H, D]` for
+`unrolled` or direct `sdpa` calibration. Selecting a text prefill layout retains
+the calibration/eager layout and applies the frozen output observer in that
+layout. These selections never change the observer's policy, axis, scales, zero
+points, or ownership. Per-tensor grids need no layout operations at the output.
+Per-channel output-grid regression coverage includes PyTorch export and exported
+execution; Circle conversion of these wrappers currently supports per-tensor
+attention activation grids and rejects unsupported per-channel activation
+quantization operators.
 
 ### LLaMA attention and cache
 

@@ -47,7 +47,9 @@ from test.quantization.wrapq.wrappers.gemma4.test_quant_text_model import (
 )
 
 
-def make_runtime(*, quantized=False, ple=True, shared=True, visual_tokens=0):
+def make_runtime(
+    *, quantized=False, ple=True, shared=True, visual_tokens=0, prefill_layout=None
+):
     """Use production wrappers and stage boundaries around a tiny random model."""
     torch.manual_seed(136)
     config = _make_text_config(
@@ -60,9 +62,10 @@ def make_runtime(*, quantized=False, ple=True, shared=True, visual_tokens=0):
         max_position_embeddings=16,
     )
     original = _make_text_model(config)
-    text = QuantGemma4TextModel(
-        original, qcfg=PTQConfig(model_args={"text": {"max_seq": 10}})
-    ).eval()
+    model_args: dict[str, Any] = {"text": {"max_seq": 10}}
+    if prefill_layout is not None:
+        model_args["attention"] = {"prefill_layout": prefill_layout}
+    text = QuantGemma4TextModel(original, qcfg=PTQConfig(model_args=model_args)).eval()
     if quantized:
         # Collect full prefill statistics, including cache storage. The comparison
         # uses these same frozen grids in both adapters; no decode recalibration.
@@ -289,6 +292,74 @@ class TestStaticGemma4Finalize(unittest.TestCase):
         mask = torch.tensor([[0, 1, 1, 1, 0, 0, 0, 0, 0, 0]])
         with self.assertRaisesRegex(ValueError, "Right padding"):
             runtime.prefill_text(ids, mask)
+
+    def test_sdpa_prefill_right_padding_cache_and_decode(self):
+        runtime = make_runtime(prefill_layout="sdpa", ple=False)
+        batch = make_batch(4)
+        inputs = []
+        handles = [
+            layer.register_forward_pre_hook(
+                lambda module, args, kwargs: inputs.append(kwargs["attention_mask"]),
+                with_kwargs=True,
+            )
+            for layer in runtime.prefill_layers
+        ]
+        with torch.no_grad():
+            expected = runtime.prefill_text(
+                batch["llm_input_ids"], batch["attention_mask"]
+            )
+            self.assertEqual(inputs, [None] * 4)
+            caches = cache_snapshot(runtime)
+            self.assertEqual(runtime.past_len, 4)
+            for cache in runtime.layer_caches:
+                self.assertLessEqual(cache.retained_len, cache.past_k.shape[2])
+            decode = runtime.decode_one(torch.tensor([[17]]))
+            expected_decode_caches = cache_snapshot(runtime)
+            runtime.last_token_only_prefill = True
+            actual = runtime.prefill_text(
+                batch["llm_input_ids"], batch["attention_mask"]
+            )
+            # The consumer suffix still uses the existing single-query decode
+            # adapters, while producer layers use fused mask-free prefill.
+            torch.testing.assert_close(actual, expected, atol=1e-5, rtol=1e-5)
+            self.assert_caches_equal(runtime, caches)
+            torch.testing.assert_close(
+                runtime.decode_one(torch.tensor([[17]])), decode, atol=1e-5, rtol=1e-5
+            )
+            self.assert_caches_equal(runtime, expected_decode_caches)
+        for handle in handles:
+            handle.remove()
+
+    def test_sdpa_prefill_rejects_additive_restrictions_before_cache_reset(self):
+        runtime = make_runtime(prefill_layout="sdpa", ple=False)
+        batch = make_batch(4)
+        ids = batch["llm_input_ids"]
+        masks, rope = runtime.build_prefill_masks_and_rope(ids, batch["attention_mask"])
+        hidden = runtime.token_embedding(ids)
+        for bias in (-120.0, 0.25):
+            with self.subTest(bias=bias):
+                masks["full_attention"][:, :, 3, 1] = bias
+                with self.assertRaisesRegex(ValueError, "mask-free SDPA.*right-padded"):
+                    runtime._prefill_decoder(hidden, None, masks, rope, 4)
+                self.assertEqual(runtime.layer_caches, [])
+                self.assertEqual(runtime.past_len, 0)
+
+    def test_sdpa_mask_free_runtime_rejects_keep_vectors_and_missing_masks(self):
+        runtime = make_runtime(prefill_layout="sdpa", ple=False)
+        batch = make_batch(4)
+        ids = batch["llm_input_ids"]
+        masks, rope = runtime.build_prefill_masks_and_rope(ids, batch["attention_mask"])
+        hidden = runtime.token_embedding(ids)
+        for invalid in (
+            None,
+            torch.ones(1, 10, dtype=torch.uint8),
+            torch.ones(1, 1, 10, 10, dtype=torch.bool),
+        ):
+            with self.subTest(mask=invalid):
+                masks["full_attention"] = invalid
+                with self.assertRaisesRegex(ValueError, "floating additive host mask"):
+                    runtime._prefill_decoder(hidden, None, masks, rope, 4)
+                self.assertEqual(runtime.layer_caches, [])
 
     def test_invalid_decoder_padding_and_length_fail_before_execution(self):
         runtime = make_runtime()

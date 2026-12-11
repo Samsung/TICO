@@ -21,7 +21,10 @@ import torch
 
 from tico.quantization import convert, prepare
 from tico.quantization.config.ptq import PTQConfig
+from tico.quantization.config.specs import affine
+from tico.quantization.wrapq.dtypes import DType
 from tico.quantization.wrapq.mode import Mode
+from tico.quantization.wrapq.qscheme import QScheme
 from tico.quantization.wrapq.wrappers.ptq_wrapper import PTQWrapper
 
 _SKIP_MSG = "required transformers Gemma4 modules are not installed"
@@ -203,7 +206,12 @@ class TestGemma4TextDecoderLayerSmoke(unittest.TestCase):
                 for op in graph.operators
             ]
 
-        prepared = prepare(self.fp_layer, PTQConfig())
+        prepared = prepare(
+            self.fp_layer,
+            PTQConfig(
+                activation=affine(DType.int(16), qscheme=QScheme.PER_TENSOR_SYMM)
+            ),
+        )
         seq_len = 8
         heads, head_dim = self.cfg.num_key_value_heads, self.cfg.head_dim
         prefill_hidden = torch.randn(1, seq_len, self.cfg.hidden_size)

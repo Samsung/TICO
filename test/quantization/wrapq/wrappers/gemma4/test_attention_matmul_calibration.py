@@ -15,6 +15,7 @@
 """Gemma4 text attention delivers matmul-aware key/value calibration context."""
 
 import unittest
+from typing import Any
 from unittest.mock import Mock, patch
 
 import torch
@@ -65,7 +66,7 @@ def _has_gemma4() -> bool:
     return True
 
 
-def _fp_attention():
+def _fp_attention(*, layer_type="full_attention"):
     from transformers.models.gemma4.configuration_gemma4 import Gemma4TextConfig
     from transformers.models.gemma4.modeling_gemma4 import Gemma4TextAttention
 
@@ -74,7 +75,7 @@ def _fp_attention():
             vocab_size=128,
             hidden_size=HIDDEN_SIZE,
             intermediate_size=32,
-            num_hidden_layers=1,
+            num_hidden_layers=2 if layer_type == "sliding_attention" else 1,
             num_attention_heads=NUM_HEADS,
             num_key_value_heads=NUM_KV_HEADS,
             num_global_key_value_heads=NUM_KV_HEADS,
@@ -84,8 +85,12 @@ def _fp_attention():
             attention_dropout=0.0,
             max_position_embeddings=128,
             rms_norm_eps=1e-6,
-            sliding_window=8,
-            layer_types=["full_attention"],
+            sliding_window=3 if layer_type == "sliding_attention" else 8,
+            layer_types=(
+                [layer_type, "full_attention"]
+                if layer_type == "sliding_attention"
+                else [layer_type]
+            ),
             hidden_size_per_layer_input=0,
             attention_k_eq_v=False,
             num_kv_shared_layers=0,
@@ -107,15 +112,23 @@ def _matmul_spec(num_grid: int = 5):
     )
 
 
-def _prepared(*, profile="npu_export", sites=COMPUTE_SITES, activation=None):
+def _prepared(
+    *,
+    profile="npu_export",
+    sites=COMPUTE_SITES,
+    activation=None,
+    attention=None,
+    layer_type="full_attention",
+    dtype=torch.float32,
+):
     config = PTQConfig(
         activation=affine(INT16) if activation is None else activation,
         weight=affine(INT16),
-        model_args={"profile": profile},
+        model_args={"profile": profile, "attention": attention or {}},
     )
     for site in sites:
         config.set_override(site, _matmul_spec())
-    return prepare(_fp_attention(), config)
+    return prepare(_fp_attention(layer_type=layer_type).to(dtype), config)
 
 
 def _sample(wrapper, batch: int, length: int):
@@ -248,6 +261,252 @@ class TestQuantGemma4TextAttentionMatmulCalibration(unittest.TestCase):
                     )
                 with torch.no_grad():
                     _prefill_and_decode(prepared, samples[0])
+
+    def test_sdpa_contexts_match_independent_reconstruction(self):
+        self.addCleanup(torch.set_num_threads, torch.get_num_threads())
+        torch.set_num_threads(1)
+        # Each configuration exercises public prepare -> two-pass calibration ->
+        # convert, including GQA and every past/current column in decode.
+        for sites in (("present_key",), ("present_value",), COMPUTE_SITES):
+            for layer_type in ("full_attention", "sliding_attention"):
+                for mask_kind in ("keep", "additive"):
+                    with self.subTest(sites=sites, layer=layer_type, mask=mask_kind):
+                        dtype = (
+                            torch.bfloat16
+                            if sites == COMPUTE_SITES
+                            and layer_type == "sliding_attention"
+                            and mask_kind == "keep"
+                            else torch.float32
+                        )
+                        prepared = _prepared(
+                            sites=sites,
+                            dtype=dtype,
+                            attention={"layout": "sdpa"},
+                            layer_type=layer_type,
+                        )
+                        wrapper = prepared.wrapped
+                        hidden, rope = _sample(wrapper, 2, 4)
+                        sample = (
+                            hidden.to(dtype),
+                            tuple(part.to(dtype) for part in rope),
+                        )
+                        records = []
+                        active: dict[str, Any] = {}
+                        original_attention = wrapper._forward_sdpa
+                        original_observe = MSEBatchedMatMulObserver._observe
+
+                        def attention(**kwargs):
+                            active.clear()
+                            active.update(kwargs)
+                            return original_attention(**kwargs)
+
+                        def observe(observer, observation):
+                            step = observer.active_collection_step
+                            if step.name == "candidate_error":
+                                payload = observation.context["attention_matmul"]
+                                query = active["query_token_major"].transpose(1, 2)
+                                key, value = (
+                                    active["key_states"],
+                                    active["value_states"],
+                                )
+                                expected = (
+                                    key
+                                    if observer is wrapper.obs_present_key
+                                    else value
+                                )
+                                torch.testing.assert_close(
+                                    observation.tensor, expected, rtol=0, atol=0
+                                )
+                                self.assertEqual(payload.kv_rep, KV_REP)
+                                if isinstance(payload, AttentionKeyContext):
+                                    torch.testing.assert_close(
+                                        payload.query, query.float(), rtol=0, atol=0
+                                    )
+                                else:
+                                    # Reconstruct each head and query row separately;
+                                    # do not use the SDPA implementation/helper.
+                                    batch, heads, q_len, _ = query.shape
+                                    k_len = key.shape[-2]
+                                    expected_p = torch.zeros(batch, heads, q_len, k_len)
+                                    mask = active["attention_mask"]
+                                    for b in range(batch):
+                                        for h in range(heads):
+                                            for q in range(q_len):
+                                                logits = (
+                                                    query[b, h, q].float()
+                                                    * key[b, h // KV_REP].float()
+                                                ).sum(-1) * wrapper.scaling
+                                                if mask_kind == "additive":
+                                                    expected_p[b, h, q] = (
+                                                        logits + mask[b, 0, q]
+                                                    ).softmax(-1)
+                                                else:
+                                                    own = k_len - q_len + q
+                                                    allowed = (
+                                                        torch.arange(k_len) <= own
+                                                    ) & mask[b].bool()
+                                                    if wrapper.is_sliding:
+                                                        allowed &= (
+                                                            torch.arange(k_len)
+                                                            > own
+                                                            - wrapper.sliding_window
+                                                        )
+                                                    if allowed.any():
+                                                        expected_p[b, h, q, allowed] = (
+                                                            logits[allowed].softmax(-1)
+                                                        )
+                                    self.assertEqual(
+                                        payload.probabilities.dtype, torch.float32
+                                    )
+                                    torch.testing.assert_close(
+                                        payload.probabilities,
+                                        expected_p,
+                                        rtol=1e-6,
+                                        atol=1e-7,
+                                    )
+                                    if mask_kind == "keep" and q_len > 1:
+                                        self.assertEqual(
+                                            torch.count_nonzero(
+                                                payload.probabilities[:, :, 0]
+                                            ),
+                                            0,
+                                        )
+                                records.append(
+                                    (
+                                        observer,
+                                        observation.tensor.shape[-2],
+                                        query.shape[-2],
+                                    )
+                                )
+                            return original_observe(observer, observation)
+
+                        def forward(model, inputs):
+                            hidden, (cos, sin) = inputs
+                            batch, length = hidden.shape[:2]
+                            keep = torch.ones(batch, length, dtype=torch.uint8)
+                            keep[:, 0] = 0  # Fully masked first causal row.
+                            if mask_kind == "keep":
+                                mask = keep
+                            else:
+                                mask = torch.triu(
+                                    torch.full((batch, 1, length, length), -120.0),
+                                    diagonal=1,
+                                )
+                                mask[..., 0] -= 1.5
+                            _, _, present = model(
+                                hidden,
+                                (cos, sin),
+                                attention_mask=mask,
+                                use_cache=True,
+                                cache_output_mode="present",
+                            )
+                            decode_mask = torch.cat(
+                                (keep, torch.ones(batch, 1, dtype=torch.uint8)), dim=1
+                            )
+                            if mask_kind == "additive":
+                                decode_mask = torch.zeros(batch, 1, 1, length + 1)
+                                decode_mask[..., 0] = -1.5
+                            model(
+                                hidden[:, -1:],
+                                (cos[:, -1:], sin[:, -1:]),
+                                attention_mask=decode_mask,
+                                past_key_value=present,
+                                use_cache=True,
+                            )
+
+                        with (
+                            patch.object(wrapper, "_forward_sdpa", attention),
+                            patch.object(MSEBatchedMatMulObserver, "_observe", observe),
+                        ):
+                            report = calibrate(
+                                prepared,
+                                data_factory=lambda: iter([sample]),
+                                forward_fn=forward,
+                            )
+                        self.assertEqual(report.runtime_passes, 2)
+                        self.assertEqual(len(records), 2 * len(sites))
+                        self.assertTrue(
+                            any(k_len > q_len == 1 for _, k_len, q_len in records)
+                        )
+                        convert(prepared)
+                        for site in sites:
+                            getattr(wrapper, "obs_" + site).require_frozen()
+
+    def test_sdpa_quant_and_export_do_not_reconstruct_counterparts(self):
+        import tico
+        from circle_schema import circle
+
+        prepared = _prepared(attention={"layout": "sdpa"})
+        wrapper = prepared.wrapped
+        hidden, rope = _sample(wrapper, 1, 4)
+        report = calibrate(
+            prepared,
+            data_factory=lambda: iter([(hidden, rope)]),
+            forward_fn=lambda model, sample: model(*sample),
+        )
+        self.assertEqual(report.runtime_passes, 2)
+        convert(prepared)
+        with (
+            patch(
+                "tico.quantization.wrapq.wrappers.gemma4.quant_text_attention.AttentionKeyContext",
+                side_effect=AssertionError("QUANT must not construct contexts"),
+            ),
+            patch(
+                "tico.quantization.wrapq.wrappers.gemma4.quant_text_attention.AttentionValueContext",
+                side_effect=AssertionError("QUANT must not construct contexts"),
+            ),
+        ):
+            prepared(hidden, rope)
+            adapter = wrapper.as_export_module("prefill", return_kv=False).eval()
+            converted = tico.convert(adapter, (hidden, None, rope))
+        model = circle.Model.ModelT.InitFromPackedBuf(converted.circle_binary, 0)
+        codes = [
+            model.operatorCodes[op.opcodeIndex] for op in model.subgraphs[0].operators
+        ]
+        self.assertEqual(sum(code.customCode == b"SDPA" for code in codes), 1)
+        self.assertNotIn(
+            circle.BuiltinOperator.BuiltinOperator.BATCH_MATMUL,
+            [code.builtinCode for code in codes],
+        )
+        self.assertNotIn(
+            circle.BuiltinOperator.BuiltinOperator.SOFTMAX,
+            [code.builtinCode for code in codes],
+        )
+
+    def test_sdpa_ordinary_observers_do_not_request_counterparts(self):
+        prepared = _prepared(sites=(), attention={"layout": "sdpa"})
+        wrapper = prepared.wrapped
+        module = "tico.quantization.wrapq.wrappers.gemma4.quant_text_attention"
+        with (
+            patch(
+                module + ".AttentionKeyContext",
+                side_effect=AssertionError("unused key context"),
+            ),
+            patch(
+                module + ".AttentionValueContext",
+                side_effect=AssertionError("unused value context"),
+            ),
+        ):
+            report = calibrate(
+                prepared,
+                data_factory=lambda: iter(_samples(wrapper)),
+                forward_fn=lambda model, sample: model(*sample),
+            )
+        self.assertEqual(report.runtime_passes, 1)
+        convert(prepared)
+
+    def test_prefill_only_sdpa_keeps_unrolled_calibration(self):
+        prepared = _prepared(attention={"prefill_layout": "sdpa"})
+        wrapper = prepared.wrapped
+        self.assertEqual(wrapper.attn_options.layout, "unrolled")
+        self.assertEqual(wrapper.attn_options.export_layout("prefill"), "sdpa")
+        report = calibrate(
+            prepared,
+            data_factory=lambda: iter(_samples(wrapper)),
+            forward_fn=_prefill_and_decode,
+        )
+        self.assertEqual(report.runtime_passes, 2)
+        convert(prepared)
 
     def test_same_shaped_incorrect_context_is_rejected(self):
         module = "tico.quantization.wrapq.wrappers.gemma4.quant_text_attention"

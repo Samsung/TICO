@@ -68,6 +68,9 @@ class QuantGemma4VisionAttention(QuantModuleBase):
         fp_attn = cast("Gemma4VisionAttention", fp_attn)
         super().__init__(qcfg, fp_name=fp_name)
         self.attn_options = get_gemma4_vision_attention_options(self.qcfg)
+        # Both implementations use the established explicit observer layout.
+        # Keep provenance separate from select_layout(), including on restore.
+        self._attn_out_h_token_major = False
         self._sdpa_export_logits_absmax: Optional[float] = None
         self.module = fp_attn
         self.config = fp_attn.config
@@ -172,6 +175,50 @@ class QuantGemma4VisionAttention(QuantModuleBase):
         if "attn_options" not in state:
             self.attn_options = Gemma4VisionAttentionOptions()
             self._sdpa_export_logits_absmax = None
+        if "_attn_out_h_token_major" not in state:
+            self._attn_out_h_token_major = self._legacy_output_observer_layout()
+
+    def _legacy_output_observer_layout(self) -> bool:
+        if (
+            self.attn_options.layout == "sdpa"
+            and self.obs_attn_out_h.channel_axis is not None
+        ):
+            raise RuntimeError(
+                "Gemma4 vision legacy SDPA per-channel checkpoint lacks output-observer "
+                "layout provenance. Explicitly migrate attn_out_h_token_major using the "
+                "known calibration layout before loading (True for [B,S,H,D], False "
+                "for [B,H,S,D]); the selected core layout cannot establish it."
+            )
+        return False
+
+    def get_extra_state(self):
+        state = super().get_extra_state()
+        state["attn_out_h_token_major"] = self._attn_out_h_token_major
+        return state
+
+    def set_extra_state(self, state):
+        super().set_extra_state(state)
+        layout = (
+            state["attn_out_h_token_major"]
+            if "attn_out_h_token_major" in state
+            else self._legacy_output_observer_layout()
+        )
+        if not isinstance(layout, bool):
+            raise RuntimeError(
+                "Invalid Gemma4 vision output-observer layout provenance."
+            )
+        self._attn_out_h_token_major = layout
+
+    def _fq_attention_output(
+        self, tensor: torch.Tensor, *, token_major: bool
+    ) -> torch.Tensor:
+        # Per-tensor grids are layout independent and need no export operations.
+        if (
+            self.obs_attn_out_h.channel_axis is not None
+            and token_major != self._attn_out_h_token_major
+        ):
+            return self._fq(tensor.transpose(1, 2), self.obs_attn_out_h).transpose(1, 2)
+        return self._fq(tensor, self.obs_attn_out_h)
 
     def select_layout(self, layout: VisionAttentionLayout) -> None:
         """Select the attention layout of a prepared wrapper.
@@ -473,9 +520,9 @@ class QuantGemma4VisionAttention(QuantModuleBase):
             torch.cat(attn_weights_parts, dim=1),
             self.obs_attn_weights,
         )
-        attn_out_h = self._fq(
+        attn_out_h = self._fq_attention_output(
             torch.cat(attn_out_parts, dim=1),
-            self.obs_attn_out_h,
+            token_major=False,
         )
         attn_output = attn_out_h.transpose(1, 2).reshape(batch_size, q_len, -1)
         return self.o_proj(attn_output), attn_weights
@@ -579,7 +626,7 @@ class QuantGemma4VisionAttention(QuantModuleBase):
                 values = values.repeat_interleave(self.num_key_value_groups, dim=1)
             attn_out = (weights @ values).transpose(1, 2)
 
-        attn_out = self._fq(attn_out, self.obs_attn_out_h)
+        attn_out = self._fq_attention_output(attn_out, token_major=True)
         attn_output = attn_out.reshape(batch_size, seq_len, -1)
         return self.o_proj(attn_output), None
 

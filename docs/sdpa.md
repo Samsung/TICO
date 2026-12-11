@@ -86,6 +86,23 @@ Scores and attention weights are internal and carry no qparams; the operator is
 defined on dequantized values, and `logits_absmax` conveys the calibrated score
 range that an integer backend may use to size its score representation.
 
+All four boundaries must be unquantized FLOAT32, or all four must use affine
+INT16 storage. INT16 scales must be finite and positive, with one matching INT16
+zero point per scale. Per-channel grids use the declared `quantizedDimension`
+and must match that channel extent. Scales and zero points may differ across
+boundaries; asymmetric and per-channel grids are supported. `key_valid` must
+remain unquantized UINT8. UINT8 activation policies, including the default PTQ
+policy, are outside this operator's ABI; select a compatible INT16 activation
+policy before calibration when exporting quantized SDPA.
+
+Export validates effective Circle tensor metadata after quantization folding,
+including the output boundary. FLOAT32 FX values do not imply FLOAT32 serialized
+storage. The reference runtime validates the same serialized contract for
+externally supplied files, including in fake-quantize mode where arrays are
+dequantized for computation. Unsupported contracts raise diagnostics naming
+the operand and the expected and actual storage/qparam contract; they are not
+cast or expanded into explicit attention.
+
 The reference runtime executes `SDPA` in FLOAT32 and in
 `ExecutionMode.FAKE_QUANTIZE`; that is a semantic reference, not bit-exact
 integer-backend behavior.

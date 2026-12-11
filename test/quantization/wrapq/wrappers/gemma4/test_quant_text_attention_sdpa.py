@@ -21,6 +21,7 @@ import tico
 import torch
 from circle_schema import circle
 from flatbuffers import flexbuffers
+from tico.quantization import convert, prepare
 from tico.quantization.config.ptq import PTQConfig
 from tico.quantization.config.specs import affine
 from tico.quantization.wrapq.dtypes import DType
@@ -302,6 +303,97 @@ class TestGemma4TextAttentionSDPAPrefillLayout(unittest.TestCase):
             attn.obs_attn_out_h,
         ):
             self.assertIn(id(observer), active)
+
+    def test_batched_prefill_preserves_calibrated_output_axis(self):
+        from transformers.models.gemma4.modeling_gemma4 import Gemma4TextAttention
+
+        cfg = _make_text_config()
+        for seq_len in (6, cfg.num_attention_heads):
+            with self.subTest(seq_len=seq_len):
+                qcfg = _qcfg("batched")
+                qcfg.set_override(
+                    "attn_out_h",
+                    affine(
+                        DType.int(16),
+                        qscheme=QScheme.PER_CHANNEL_SYMM,
+                        channel_axis=1,
+                    ),
+                )
+                prepared = prepare(Gemma4TextAttention(cfg, layer_idx=0).eval(), qcfg)
+                hidden = torch.randn(1, seq_len, cfg.hidden_size)
+                rope = _rope_for_attention(
+                    prepared.wrapped, _rope(seq_len, cfg.head_dim)
+                )
+                with torch.no_grad():
+                    prepared(hidden, rope)
+                attention = convert(prepared).wrapped
+                observer = attention.obs_attn_out_h
+                scale, zp = (t.clone() for t in observer.compute_qparams())
+                policy = observer.require_frozen().policy
+                attention.select_prefill_export_layout("sdpa")
+                self.assertEqual(attention.attn_options.layout, "batched")
+                self.assertEqual(
+                    attention.attn_options.export_layout("decode"), "batched"
+                )
+
+                query = torch.randn(1, seq_len, cfg.num_attention_heads, cfg.head_dim)
+                key = torch.randn(1, cfg.num_key_value_heads, seq_len, cfg.head_dim)
+                value = torch.randn_like(key)
+                keys = key.repeat_interleave(attention.num_key_value_groups, dim=1)
+                values = value.repeat_interleave(attention.num_key_value_groups, dim=1)
+                logits = (
+                    query.transpose(1, 2) @ keys.transpose(-2, -1)
+                ) * attention.scaling
+                bound = attention._sdpa_logits_absmax()
+                causal = torch.ones(seq_len, seq_len, dtype=torch.bool).triu(1)
+                logits = logits.clamp(-bound, bound).masked_fill(causal, -torch.inf)
+                raw = logits.softmax(-1) @ values
+                expected = (
+                    torch.fake_quantize_per_channel_affine(
+                        raw, scale, zp, 1, -32768, 32767
+                    )
+                    .transpose(1, 2)
+                    .reshape(1, seq_len, -1)
+                )
+                projected = []
+                hook = attention.o_proj.register_forward_pre_hook(
+                    lambda _module, args: projected.append(args[0].detach().clone())
+                )
+                try:
+                    with torch.no_grad():
+                        attention._forward_sdpa(
+                            query_token_major=query,
+                            key_states=key,
+                            value_states=value,
+                            attention_mask=None,
+                            static_export=True,
+                        )
+                finally:
+                    hook.remove()
+                torch.testing.assert_close(projected[0], expected, atol=0, rtol=0)
+                if seq_len == cfg.num_attention_heads:
+                    wrong = torch.fake_quantize_per_channel_affine(
+                        raw.transpose(1, 2), scale, zp, 1, -32768, 32767
+                    ).reshape_as(expected)
+                    self.assertFalse(torch.equal(wrong, expected))
+                self.assertIs(attention.obs_attn_out_h, observer)
+                self.assertEqual(observer.channel_axis, 1)
+                self.assertEqual(observer.require_frozen().policy, policy)
+                for actual, original in zip(observer.compute_qparams(), (scale, zp)):
+                    torch.testing.assert_close(actual, original, atol=0, rtol=0)
+
+                adapter = attention.as_export_module("prefill", return_kv=False).eval()
+                exported = torch.export.export(adapter, (hidden, None, rope))
+                targets = [node.target for node in exported.graph.nodes]
+                self.assertEqual(targets.count(torch.ops.circle_custom.sdpa.default), 1)
+                self.assertNotIn(torch.ops.aten.softmax.int, targets)
+                with torch.no_grad():
+                    torch.testing.assert_close(
+                        exported.module()(hidden, None, rope),
+                        adapter(hidden, None, rope),
+                        atol=0,
+                        rtol=0,
+                    )
 
     def test_prefill_export_emits_sdpa_without_mask_input(self):
         cfg = _make_text_config(

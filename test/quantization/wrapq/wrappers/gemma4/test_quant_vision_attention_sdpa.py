@@ -150,6 +150,190 @@ class TestGemma4VisionAttentionSDPALayout(unittest.TestCase):
         for unused in ("softmax", "mask_add", "attn_weights", "attn_out"):
             self.assertNotIn(unused, names)
 
+    def test_output_grid_keeps_head_major_axes_across_layouts(self):
+        """Equal extents must not silently reinterpret a frozen channel grid."""
+        for axis in (1, 2):
+            for seq_len in (SEQ_LEN, self.cfg.num_attention_heads):
+                with self.subTest(axis=axis, seq_len=seq_len):
+                    qcfg = _qcfg("unrolled")
+                    qcfg.set_override(
+                        "attn_out_h",
+                        affine(
+                            DType.int(16),
+                            qscheme=QScheme.PER_CHANNEL_SYMM,
+                            channel_axis=axis,
+                        ),
+                    )
+                    prepared = prepare(copy.deepcopy(self.fp_attn), qcfg)
+                    hidden = torch.randn(1, seq_len, self.cfg.hidden_size)
+                    rope = _rope(seq_len, self.cfg.head_dim)
+                    with torch.no_grad():
+                        prepared(hidden, rope)
+                    quantized = convert(prepared)
+                    attention = quantized.wrapped
+                    observer = attention.obs_attn_out_h
+                    scale, zp = (t.clone() for t in observer.compute_qparams())
+                    policy = observer.require_frozen().policy
+                    with torch.no_grad():
+                        quantized(hidden, rope)
+                    attention.select_layout("sdpa")
+                    with torch.no_grad():
+                        quantized(hidden, rope)
+
+                    # Independently reconstruct the fused core, then apply the
+                    # calibrated head-major grid before the output projection.
+                    query = torch.randn(
+                        1, seq_len, attention.num_heads, attention.head_dim
+                    )
+                    key = torch.randn(
+                        1, seq_len, attention.num_key_value_heads, attention.head_dim
+                    )
+                    value = torch.randn_like(key)
+                    keys = key.transpose(1, 2).repeat_interleave(
+                        attention.num_key_value_groups, dim=1
+                    )
+                    values = value.transpose(1, 2).repeat_interleave(
+                        attention.num_key_value_groups, dim=1
+                    )
+                    logits = (
+                        query.transpose(1, 2) @ keys.transpose(-2, -1)
+                    ) * attention.scaling
+                    bound = attention._sdpa_logits_absmax()
+                    raw = logits.clamp(-bound, bound).softmax(-1) @ values
+                    expected = (
+                        torch.fake_quantize_per_channel_affine(
+                            raw, scale, zp, axis, -32768, 32767
+                        )
+                        .transpose(1, 2)
+                        .reshape(1, seq_len, -1)
+                    )
+                    projected = []
+                    hook = attention.o_proj.register_forward_pre_hook(
+                        lambda _module, args: projected.append(args[0].detach().clone())
+                    )
+                    try:
+                        with torch.no_grad():
+                            attention._forward_sdpa(
+                                query_states=query,
+                                key_states=key,
+                                value_states=value,
+                                attention_mask=None,
+                            )
+                    finally:
+                        hook.remove()
+                    torch.testing.assert_close(projected[0], expected, atol=0, rtol=0)
+                    if seq_len == attention.num_heads:
+                        wrong = torch.fake_quantize_per_channel_affine(
+                            raw.transpose(1, 2), scale, zp, axis, -32768, 32767
+                        ).reshape_as(expected)
+                        self.assertFalse(torch.equal(wrong, expected))
+                    self.assertIs(attention.obs_attn_out_h, observer)
+                    self.assertEqual(observer.channel_axis, axis)
+                    self.assertEqual(observer.require_frozen().policy, policy)
+                    for actual, original in zip(
+                        observer.compute_qparams(), (scale, zp)
+                    ):
+                        torch.testing.assert_close(actual, original, atol=0, rtol=0)
+
+    def test_direct_sdpa_calibrates_canonical_output_grid(self):
+        qcfg = _qcfg("sdpa")
+        qcfg.set_override(
+            "attn_out_h",
+            affine(DType.int(16), qscheme=QScheme.PER_CHANNEL_SYMM, channel_axis=1),
+        )
+        prepared = prepare(copy.deepcopy(self.fp_attn), qcfg)
+        hidden, rope = self._inputs()
+        with torch.no_grad():
+            prepared(hidden, rope)
+        quantized = convert(prepared)
+        self.assertEqual(
+            quantized.wrapped.obs_attn_out_h.compute_qparams()[0].numel(),
+            self.cfg.num_attention_heads,
+        )
+        restored = prepare(copy.deepcopy(self.fp_attn), qcfg)
+        restored.load_state_dict(quantized.state_dict())
+        self.assertFalse(restored.wrapped._attn_out_h_token_major)
+        with torch.no_grad():
+            torch.testing.assert_close(
+                restored(hidden, rope)[0], quantized(hidden, rope)[0], atol=0, rtol=0
+            )
+
+    def test_legacy_sdpa_output_grid_requires_explicit_layout_provenance(self):
+        """The selected core cannot identify a legacy per-channel grid."""
+        qcfg = _qcfg("sdpa")
+        qcfg.set_override(
+            "attn_out_h",
+            affine(DType.int(16), qscheme=QScheme.PER_CHANNEL_SYMM, channel_axis=1),
+        )
+        prepared = prepare(copy.deepcopy(self.fp_attn), qcfg)
+        # Reproduce the old observer placement while collecting a real grid.
+        prepared.wrapped._attn_out_h_token_major = True
+        hidden, rope = self._inputs()
+        with torch.no_grad():
+            prepared(hidden, rope)
+        quantized = convert(prepared)
+        legacy = copy.deepcopy(quantized.wrapped)
+        del legacy._attn_out_h_token_major
+        with self.assertRaisesRegex(
+            RuntimeError, "Explicitly migrate attn_out_h_token_major"
+        ):
+            pickle.loads(pickle.dumps(legacy))
+        # A migration must supply the known calibration layout explicitly.
+        legacy._attn_out_h_token_major = True
+        restored = pickle.loads(pickle.dumps(legacy))
+        self.assertTrue(restored._attn_out_h_token_major)
+        state = quantized.state_dict()
+        del state["wrapped._extra_state"]["attn_out_h_token_major"]
+        restored_dict = prepare(copy.deepcopy(self.fp_attn), qcfg)
+        with self.assertRaisesRegex(
+            RuntimeError, "Explicitly migrate attn_out_h_token_major"
+        ):
+            restored_dict.load_state_dict(state)
+        state["wrapped._extra_state"]["attn_out_h_token_major"] = True
+        restored_dict.load_state_dict(state)
+        self.assertTrue(restored_dict.wrapped._attn_out_h_token_major)
+
+        raw = torch.randn(1, SEQ_LEN, self.cfg.num_attention_heads, self.cfg.head_dim)
+        for attention in (restored, restored_dict.wrapped):
+            observer = attention.obs_attn_out_h
+            scale, zp = (t.clone() for t in observer.compute_qparams())
+            expected = torch.fake_quantize_per_channel_affine(
+                raw, scale, zp, 1, -32768, 32767
+            )
+            attention.select_layout("unrolled")
+            actual = attention._fq_attention_output(
+                raw.transpose(1, 2), token_major=False
+            )
+            torch.testing.assert_close(actual.transpose(1, 2), expected, atol=0, rtol=0)
+            round_trip = pickle.loads(pickle.dumps(attention))
+            self.assertTrue(round_trip._attn_out_h_token_major)
+            self.assertEqual(round_trip.attn_options.layout, "unrolled")
+            for original, loaded in zip(
+                (scale, zp), round_trip.obs_attn_out_h.compute_qparams()
+            ):
+                torch.testing.assert_close(loaded, original, atol=0, rtol=0)
+
+    def test_legacy_unrolled_output_grid_keeps_canonical_layout(self):
+        qcfg = _qcfg("unrolled")
+        qcfg.set_override(
+            "attn_out_h",
+            affine(DType.int(16), qscheme=QScheme.PER_CHANNEL_SYMM, channel_axis=1),
+        )
+        prepared = prepare(copy.deepcopy(self.fp_attn), qcfg)
+        hidden, rope = self._inputs()
+        with torch.no_grad():
+            prepared(hidden, rope)
+        quantized = convert(prepared)
+        state = quantized.state_dict()
+        del state["wrapped._extra_state"]["attn_out_h_token_major"]
+        restored = prepare(copy.deepcopy(self.fp_attn), qcfg)
+        restored.load_state_dict(state)
+        self.assertFalse(restored.wrapped._attn_out_h_token_major)
+        with torch.no_grad():
+            torch.testing.assert_close(
+                restored(hidden, rope)[0], quantized(hidden, rope)[0], atol=0, rtol=0
+            )
+
     def test_unknown_layout_is_rejected(self):
         with self.assertRaisesRegex(ValueError, "layout"):
             self._wrapper("batched")

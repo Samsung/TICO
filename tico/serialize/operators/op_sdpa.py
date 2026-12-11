@@ -17,10 +17,12 @@ from typing import Dict, List, TYPE_CHECKING
 if TYPE_CHECKING:
     import torch._ops
     import torch.fx
+import numpy as np
 import torch
 from circle_schema import circle
 from flatbuffers import flexbuffers
 
+from tico.circle._schema import enum_name
 from tico.serialize.circle_graph import CircleSubgraph
 from tico.serialize.circle_mapping import extract_shape
 from tico.serialize.operators.hashable_opcode import OpCode
@@ -30,6 +32,55 @@ from tico.utils.errors import InvalidArgumentError
 from tico.utils.validate_args_kwargs import CircleSDPAArgs
 
 SDPA_CUSTOM_CODE = "SDPA"
+
+
+def _validate_boundary_tensor(name: str, tensor: circle.Tensor.TensorT) -> int:
+    """Validate effective serialized storage, independent of the FX value dtype."""
+    dtype = tensor.type
+    quantization = tensor.quantization
+    scales = np.asarray(
+        [] if quantization is None or quantization.scale is None else quantization.scale
+    )
+    zero_points = np.asarray(
+        []
+        if quantization is None or quantization.zeroPoint is None
+        else quantization.zeroPoint
+    )
+    details = quantization is not None and (
+        quantization.detailsType != 0 or quantization.details is not None
+    )
+    has_qparams = scales.size > 0 or zero_points.size > 0 or details
+    actual = f"{enum_name('TensorType', dtype)} with {scales.size} scales and {zero_points.size} zero points"
+    if name == "key_valid":
+        if dtype != circle.TensorType.TensorType.UINT8 or has_qparams:
+            raise InvalidArgumentError(
+                f"SDPA key_valid requires unquantized UINT8 (no qparams), found {actual}."
+            )
+        return dtype
+    if dtype == circle.TensorType.TensorType.FLOAT32 and not has_qparams:
+        return dtype
+    if dtype == circle.TensorType.TensorType.INT16 and quantization is not None:
+        valid = bool(
+            not details
+            and scales.ndim == zero_points.ndim == 1
+            and scales.size > 0
+            and scales.size == zero_points.size
+            and np.all(np.isfinite(scales))
+            and np.all(scales > 0)
+            and np.all(zero_points >= -32768)
+            and np.all(zero_points <= 32767)
+        )
+        if valid:
+            axis = int(quantization.quantizedDimension)
+            valid = 0 <= axis < len(tensor.shape) and (
+                scales.size == 1 or tensor.shape[axis] == scales.size
+            )
+        if valid:
+            return dtype
+    raise InvalidArgumentError(
+        f"SDPA {name} requires unquantized FLOAT32 or affine INT16 with valid "
+        f"scales, zero points and channel axis, found {actual}."
+    )
 
 
 def encode_sdpa_options(
@@ -75,6 +126,30 @@ class SDPAVisitor(NodeVisitor):
         node: torch.fx.Node,
     ) -> circle.Operator.OperatorT:
         args = CircleSDPAArgs(*node.args, **node.kwargs)  # type: ignore[arg-type]
+
+        # Tensor export precedes operator visitors. QPARAM_KEY can assign INT16
+        # or UINT8 storage even when node.meta['val'] is still FLOAT32.
+        boundaries = (
+            ("query", args.query),
+            ("key", args.key),
+            ("value", args.value),
+            ("output", node),
+        )
+        families = [
+            (name, _validate_boundary_tensor(name, self.graph.get_tensor(operand)))
+            for name, operand in boundaries
+        ]
+        for name, family in families[1:]:
+            if family != families[0][1]:
+                raise InvalidArgumentError(
+                    f"SDPA {name} must use the same tensor family as query: "
+                    f"expected {enum_name('TensorType', families[0][1])}, "
+                    f"found {enum_name('TensorType', family)}."
+                )
+        if args.key_valid is not None:
+            _validate_boundary_tensor(
+                "key_valid", self.graph.get_tensor(args.key_valid)
+            )
 
         query_shape = list(extract_shape(args.query))
         key_shape = list(extract_shape(args.key))

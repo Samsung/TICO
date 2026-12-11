@@ -1012,6 +1012,10 @@ class Gemma4TextLogitsPrefillExportAdapter(nn.Module):
     This composes the production decoder adapters, final norm, LM head and the
     top-level model's logit softcapping, without calling an HF positional ABI.
     Shared-KV models require the per-layer staged orchestration instead.
+
+    ``attention_masks`` retains additive tensors for explicit attention. For
+    SDPA prefill supply ``None`` or a ``(B, S)`` bool/UINT8 keep vector; arbitrary
+    additive restrictions and biases cannot be represented by the fused graph.
     """
 
     def __init__(self, wrapped_lm: nn.Module, wrapped_text_model: nn.Module):
@@ -1057,7 +1061,7 @@ class Gemma4TextLogitsPrefillExportAdapter(nn.Module):
         self,
         inputs_embeds: torch.Tensor,
         per_layer_inputs: Optional[torch.Tensor],
-        attention_masks: dict[str, torch.Tensor],
+        attention_masks: dict[str, Optional[torch.Tensor]],
         position_embeddings: dict[str, tuple[torch.Tensor, torch.Tensor]],
     ) -> torch.Tensor:
         """Return all token logits, including the frozen softcapping path."""
@@ -1070,6 +1074,13 @@ class Gemma4TextLogitsPrefillExportAdapter(nn.Module):
             per_layer_inputs = self._fq(per_layer_inputs, self.ple_observer)
         for index, layer in enumerate(self.layers):
             layer_type = self.layer_types[index]
+            mask = attention_masks[layer_type]
+            # SDPA's keep vector is an unquantized UINT8 control input. It
+            # must never pass through the additive-mask activation observer.
+            if mask is not None and not layer.mask_optional:
+                mask = self._fq(
+                    mask, cast(ObserverBase, self.mask_observers[layer_type])
+                )
             cos, sin = position_embeddings[layer_type]
             rope = (
                 self._fq(cos, cast(ObserverBase, self.cos_observers[layer_type])),
@@ -1082,10 +1093,7 @@ class Gemma4TextLogitsPrefillExportAdapter(nn.Module):
                     if per_layer_inputs is not None
                     else None
                 ),
-                attention_mask=self._fq(
-                    attention_masks[layer_type],
-                    cast(ObserverBase, self.mask_observers[layer_type]),
-                ),
+                attention_mask=mask,
                 position_embeddings=rope,
             )
         return self._apply_softcap(self.lm_head(self.norm(hidden)))

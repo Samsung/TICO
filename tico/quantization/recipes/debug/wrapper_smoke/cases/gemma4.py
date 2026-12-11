@@ -51,6 +51,9 @@ if TYPE_CHECKING:
     from tico.quantization.wrapq.wrappers.gemma4.quant_text_attention import (
         QuantGemma4TextAttention,
     )
+    from tico.quantization.wrapq.wrappers.gemma4.quant_text_decoder_layer import (
+        QuantGemma4TextDecoderLayer,
+    )
     from tico.quantization.wrapq.wrappers.gemma4.quant_text_model import (
         QuantGemma4TextModel,
     )
@@ -2754,6 +2757,19 @@ class Gemma4TextLogitsCase(Gemma4BaseCase):
                 masks[layer_type] = _causal_mask(
                     embeds.shape[1], text.qcfg.attention_mask_fill_value
                 )
+            # These synthetic samples have no padding or extra restrictions.
+            # A keep vector preserves SDPA's UINT8 control-input contract.
+            layer_types = text.config.layer_types
+            assert layer_types is not None
+            for layer, layer_type in zip(text.layers, layer_types):
+                decoder = cast(
+                    "QuantGemma4TextDecoderLayer", cast("PTQWrapper", layer).wrapped
+                )
+                attention = cast("QuantGemma4TextAttention", decoder.self_attn.wrapped)
+                if attention.attn_options.export_layout("prefill") == "sdpa":
+                    masks[layer_type] = torch.ones(
+                        embeds.shape[:2], device=embeds.device, dtype=torch.uint8
+                    )
         return ExportInvocation(
             Gemma4TextLogitsPrefillExportAdapter(owner, text).eval(),
             ForwardInput((embeds, ple, masks, rope)),

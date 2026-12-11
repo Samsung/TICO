@@ -31,6 +31,7 @@ from flatbuffers import flexbuffers
 from tico.circle.runtime import (
     CircleReferenceRuntime,
     CircleRuntimeValidationError,
+    ExecutionMode,
     UnsupportedCircleOperatorError,
 )
 
@@ -668,6 +669,139 @@ class SDPATest(unittest.TestCase):
     @staticmethod
     def _f32(values, shape) -> np.ndarray:
         return np.asarray(values, dtype=np.float32).reshape(shape)
+
+    @staticmethod
+    def _affine_qparams(scales=(0.25,), zero_points=(3,), axis=0):
+        quantization = circle.QuantizationParameters.QuantizationParametersT()
+        quantization.scale = list(scales)
+        quantization.zeroPoint = list(zero_points)
+        quantization.quantizedDimension = axis
+        return quantization
+
+    def _contract_model(self, *, dtype="FLOAT32", quantized=False, key_valid=False):
+        builder = self._model([1, 1, 2, 1], [1, 2, 1, 1], key_valid=key_valid)
+        operator = builder.subgraph.operators[0]
+        for index in list(operator.inputs[:3]) + list(operator.outputs):
+            tensor = builder.subgraph.tensors[index]
+            tensor.type = getattr(circle.TensorType.TensorType, dtype)
+            if quantized:
+                tensor.quantization = self._affine_qparams()
+        return builder
+
+    def _run_contract_model(self, builder):
+        runtime = CircleReferenceRuntime(builder.build())
+        inputs = [
+            np.zeros(
+                tensor.shape,
+                dtype=runtime.effective_dtype(tensor, ExecutionMode.FAKE_QUANTIZE),
+            )
+            for tensor in runtime.input_tensors
+        ]
+        return runtime.run(inputs, mode=ExecutionMode.FAKE_QUANTIZE)
+
+    def test_serialized_contract_rejects_uint8_in_fake_quantize_mode(self):
+        # NumPy operands are FLOAT32 after dequantization; serialized UINT8 is
+        # still outside the SDPA ABI.
+        builder = self._contract_model(dtype="UINT8", quantized=True)
+        with self.assertRaisesRegex(
+            CircleRuntimeValidationError, "SDPA query.*FLOAT32 or affine INT16.*UINT8"
+        ):
+            self._run_contract_model(builder)
+
+    def test_serialized_contract_rejects_mixed_boundary_families(self):
+        for name, position in (("key", 1), ("value", 2), ("output", 3)):
+            with self.subTest(operand=name):
+                builder = self._contract_model()
+                tensor = builder.subgraph.tensors[position]
+                tensor.type = circle.TensorType.TensorType.INT16
+                tensor.quantization = self._affine_qparams()
+                with self.assertRaisesRegex(
+                    CircleRuntimeValidationError,
+                    f"SDPA {name}.*same boundary family.*INT16",
+                ):
+                    self._run_contract_model(builder)
+
+    def test_serialized_contract_rejects_int16_without_qparams(self):
+        for name, position in (("query", 0), ("key", 1), ("value", 2), ("output", 3)):
+            with self.subTest(operand=name):
+                builder = self._contract_model(dtype="INT16", quantized=True)
+                builder.subgraph.tensors[position].quantization = None
+                with self.assertRaisesRegex(
+                    CircleRuntimeValidationError,
+                    f"SDPA {name}.*INT16.*without affine qparams",
+                ):
+                    self._run_contract_model(builder)
+
+    def test_serialized_contract_rejects_malformed_output_qparams(self):
+        # The output has not been quantized before the kernel, so these cases
+        # exercise the SDPA metadata checks rather than generic input rounding.
+        cases = (
+            ((0.0,), (0,), 0),
+            ((float("nan"),), (0,), 0),
+            ((0.25,), (32768,), 0),
+            ((0.25,), (0,), 4),
+            ((0.25, 0.5), (0, 0), 1),
+        )
+        for scales, zero_points, axis in cases:
+            with self.subTest(scales=scales, zero_points=zero_points, axis=axis):
+                builder = self._contract_model(dtype="INT16", quantized=True)
+                builder.subgraph.tensors[3].quantization = self._affine_qparams(
+                    scales, zero_points, axis
+                )
+                with self.assertRaisesRegex(
+                    CircleRuntimeValidationError, "SDPA output.*finite positive scales"
+                ):
+                    self._run_contract_model(builder)
+
+    def test_serialized_contract_rejects_quantized_float32(self):
+        builder = self._contract_model()
+        builder.subgraph.tensors[0].quantization = self._affine_qparams()
+        with self.assertRaisesRegex(
+            CircleRuntimeValidationError,
+            "SDPA query.*unquantized FLOAT32.*quantization",
+        ):
+            self._run_contract_model(builder)
+
+    def test_serialized_contract_rejects_incorrect_or_quantized_key_valid(self):
+        for dtype, quantized in (("BOOL", False), ("FLOAT32", False), ("UINT8", True)):
+            with self.subTest(dtype=dtype, quantized=quantized):
+                builder = self._contract_model(key_valid=True)
+                tensor = builder.subgraph.tensors[3]
+                tensor.type = getattr(circle.TensorType.TensorType, dtype)
+                if quantized:
+                    tensor.quantization = self._affine_qparams(zero_points=(0,))
+                with self.assertRaisesRegex(
+                    CircleRuntimeValidationError, "SDPA key_valid.*unquantized UINT8"
+                ):
+                    self._run_contract_model(builder)
+
+    def test_serialized_contract_accepts_distinct_per_channel_affine_int16(self):
+        builder = self._contract_model(dtype="INT16", quantized=True, key_valid=True)
+        tensors = builder.subgraph.tensors
+        for index, scales, zero_points, axis in (
+            (0, (0.25, 0.5), (3, -5), 2),
+            (1, (0.5, 1.0), (1, 2), 1),
+            (2, (1.0, 2.0), (-1, 4), 1),
+            (4, (0.25, 0.5), (5, -3), 2),
+        ):
+            tensors[index].quantization = self._affine_qparams(
+                scales, zero_points, axis
+            )
+        runtime = CircleReferenceRuntime(builder.build())
+        inputs = (
+            np.zeros((1, 1, 2, 1), dtype=np.float32),
+            np.array([0.0, 1.0], dtype=np.float32).reshape((1, 2, 1, 1)),
+            np.array([10.0, 20.0], dtype=np.float32).reshape((1, 2, 1, 1)),
+            np.ones((1, 2), dtype=np.uint8),
+        )
+        result = runtime.run(inputs, mode=ExecutionMode.FAKE_QUANTIZE)
+        np.testing.assert_array_equal(result.outputs[0].reshape(-1), [15.0, 15.0])
+        for index in (0, 1, 2, 4):
+            tensor = runtime.program.tensor(index)
+            self.assertEqual(tensor.tensor_type, circle.TensorType.TensorType.INT16)
+            assert tensor.quantization is not None
+            self.assertEqual(len(tensor.quantization.scale), 2)
+        self.assertFalse(runtime.program.tensor(3).is_quantized)
 
     def test_unmasked_softmax_weights_values(self):
         builder = self._model([1, 2, 1, 1], [1, 2, 1, 1])

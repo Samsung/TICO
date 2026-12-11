@@ -18,11 +18,13 @@ import copy
 import tempfile
 import unittest
 from pathlib import Path
+from typing import cast, TYPE_CHECKING
 
 import numpy as np
 
 import tico
 import torch
+from circle_schema import circle
 from tico.circle import CircleDocument
 from tico.circle.runtime import CircleReferenceRuntime, ExecutionMode
 from tico.quantization.recipes.debug.wrapper_smoke.cases.gemma4 import (
@@ -30,6 +32,22 @@ from tico.quantization.recipes.debug.wrapper_smoke.cases.gemma4 import (
     Gemma4ForConditionalGenerationCase,
 )
 from torch.utils._pytree import tree_flatten
+
+from test.quantization.wrapq.wrappers.gemma4.test_quant_text_model import (
+    _make_text_config as _tiny_text_config,
+)
+
+if TYPE_CHECKING:
+    from tico.quantization.wrapq.wrappers.gemma4.quant_for_causal_lm import (
+        QuantGemma4ForCausalLM,
+    )
+    from tico.quantization.wrapq.wrappers.gemma4.quant_text_attention import (
+        QuantGemma4TextAttention,
+    )
+    from tico.quantization.wrapq.wrappers.gemma4.quant_text_decoder_layer import (
+        QuantGemma4TextDecoderLayer,
+    )
+    from tico.quantization.wrapq.wrappers.ptq_wrapper import PTQWrapper
 
 
 def _assert_state_equal(test, before, after):
@@ -52,6 +70,13 @@ class _PLECausalCase(Gemma4ForCausalLMCase):
     def _make_text_config(self, cfg, **kwargs):
         kwargs["hidden_size_per_layer_input"] = 4
         return super()._make_text_config(cfg, **kwargs)
+
+
+class _SDPACausalCase(Gemma4ForCausalLMCase):
+    seq_len = 4
+
+    def _make_text_config(self, cfg, **kwargs):
+        return _tiny_text_config(**kwargs)
 
 
 @unittest.skipUnless(
@@ -162,6 +187,82 @@ class TestGemma4TopLevelSmokeExport(unittest.TestCase):
     def test_conditional_text_logits_real_export(self):
         """Text-only export uses its adapter without admitting a vision branch."""
         self._check_export(Gemma4ForConditionalGenerationCase())
+
+    def test_sdpa_logits_prefill_preserves_uint8_keep_vector(self):
+        case = _SDPACausalCase()
+        model, _ = case.build({})
+        prepared = case.prepare_model(model, {}).eval()
+        with torch.no_grad():
+            for sample in case.calibration_inputs(prepared, {}):
+                case.forward(prepared, sample)
+            quantized = case.convert_model(prepared, {}).eval()
+            text = case._text_owner(quantized)
+            for layer in text.layers:
+                decoder = cast(
+                    "QuantGemma4TextDecoderLayer", cast("PTQWrapper", layer).wrapped
+                )
+                attention = cast("QuantGemma4TextAttention", decoder.self_attn.wrapped)
+                attention.select_prefill_export_layout("sdpa")
+            invocation = case.export_invocation(
+                quantized, case.eval_input(quantized, {}), {}
+            )
+            embeds, ple, masks, rope = invocation.inputs.args
+            self.assertTrue(all(mask.dtype == torch.uint8 for mask in masks.values()))
+            before = copy.deepcopy(quantized.state_dict())
+            expected = invocation.module(embeds, ple, masks, rope)
+            masked = {name: mask.clone() for name, mask in masks.items()}
+            for mask in masked.values():
+                mask[:, 1:3] = 0
+            restricted = invocation.module(embeds, ple, masked, rope)
+            owner = cast(
+                "QuantGemma4ForCausalLM", cast("PTQWrapper", quantized).wrapped
+            )
+            logits_grid = owner.obs_logits.require_frozen()
+            assert logits_grid.scale is not None
+            div_grid = owner.obs_logit_softcapping_div.require_frozen()
+            tanh_grid = owner.obs_logit_softcapping_tanh.require_frozen()
+            assert div_grid.scale is not None and tanh_grid.scale is not None
+            # Float32 reduction order can cross frozen-grid thresholds. Budget
+            # one quantum at each of the three softcapping boundaries: tanh
+            # is 1-Lipschitz and multiplication by softcap scales the first
+            # two grids. Keep-mask sensitivity must greatly exceed this bound.
+            softcap = float(case.text_cfg.final_logit_softcapping)
+            tolerance = float(logits_grid.scale.max()) + softcap * (
+                float(div_grid.scale.max()) + float(tanh_grid.scale.max())
+            )
+            self.assertGreater(
+                torch.max(torch.abs(expected - restricted)).item(), 100 * tolerance
+            )
+            converted = tico.convert(invocation.module, (embeds, ple, masked, rope))
+            document = CircleDocument.from_bytes(converted.circle_binary)
+            graph = document.model.subgraphs[0]
+            sdpa_count = 0
+            for operator in graph.operators:
+                code = document.model.operatorCodes[operator.opcodeIndex].customCode
+                if code not in ("SDPA", b"SDPA"):
+                    continue
+                sdpa_count += 1
+                keep = graph.tensors[operator.inputs[3]]
+                self.assertEqual(keep.type, circle.TensorType.TensorType.UINT8)
+                self.assertTrue(
+                    keep.quantization is None or len(keep.quantization.scale) == 0
+                )
+            self.assertEqual(sdpa_count, len(text.layers))
+            leaves, _ = tree_flatten((embeds, ple, masked, rope))
+            result = CircleReferenceRuntime(document).run(
+                [value for value in leaves if isinstance(value, torch.Tensor)],
+                mode=ExecutionMode.FAKE_QUANTIZE,
+            )
+            self.assertTrue(np.isfinite(result.outputs[0]).all())
+            np.testing.assert_allclose(
+                result.outputs[0], restricted.numpy(), atol=tolerance, rtol=0
+            )
+            additive = {
+                name: mask.float()[:, None, None, :] for name, mask in masks.items()
+            }
+            with self.assertRaisesRegex(RuntimeError, "cannot export an additive"):
+                invocation.module(embeds, ple, additive, rope)
+            _assert_state_equal(self, before, quantized.state_dict())
 
 
 if __name__ == "__main__":

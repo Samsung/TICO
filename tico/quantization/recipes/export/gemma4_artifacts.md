@@ -566,11 +566,31 @@ policies. No grid is recalibrated or inferred from the reduced shape. Circle
 reference execution validates fake-quant semantics, not bit-exact integer NPU
 behavior.
 
-New exports use `text_pipeline.json` schema 2 with
+Additive-only exports use `text_pipeline.json` schema 2 with
 `decode_kv_policy: compact_sliding_v1`, per-layer `decode_capacity`, and
 `finalize_contract: shared_consumer_decode_alias_v2`. Eligible finalize stages
 alias existing decode files; no duplicate suffix weights are written. Schema 1
 bundles retain the full-capacity ABI and `shared_consumer_decode_alias_v1`.
+SDPA prefill exports use schema 3 and declare `prefill_attention_mask` on every
+layer: `causal` means the prefill graph has no mask input and carries causal/window
+attributes; `additive` retains the existing additive-mask input. Mixed layer
+layouts are represented independently. Schema 3 keeps the schema-2 decode ABI,
+per-layer capacities and `shared_consumer_decode_alias_v2` finalize aliases.
+The loader requires these declarations and validates exact serialized inputs;
+schema-1/schema-2 artifacts without the field retain their original additive ABI.
+A contradictory legacy declaration or a missing schema-3 declaration is rejected.
+No text observer checkpoint format changes or recalibration are required.
+
+The static runtime can omit a standard additive mask for a `causal` prefill
+graph only for batch-size-one right padding, after exact validation against the
+standard host mask for its declared causal/sliding window. Padding query outputs
+are unused and padding cache slots never enter persistent state. Left padding,
+noncontiguous validity, biases, extra restrictions, and a keep vector supplied
+to this mask-free pipeline contract are rejected with a mask-contract diagnostic.
+Direct SDPA adapters additionally support an unquantized UINT8 `(B,K)` keep
+vector; it bypasses additive-mask observers and remains a serialized control
+input when present. The composite text-logits adapter follows the same rule.
+
 An explicit `export.decode_kv_policy: full_capacity_v1` retains full-capacity
 shapes for regression or sequence-dependent attention policies. The export
 preset defaults to compact; `max_seq_len` always remains `S`. Missing metadata

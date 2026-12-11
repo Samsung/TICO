@@ -479,7 +479,10 @@ class QuantGemma4Model(QuantModuleBase):
         Args:
             inputs_embeds: Pre-fused text+image embeddings, shape ``(1, S, H)``.
             per_layer_inputs: PLE tensor, shape ``(1, S, L, P)`` or None.
-            attention_masks: Dict mapping layer type to additive mask tensors.
+            attention_masks: Dict mapping layer type to additive mask tensors
+                for explicit attention, or None/bool/UINT8 keep vectors for
+                SDPA prefill. Arbitrary additive biases cannot be exported by
+                SDPA and are rejected by the decoder adapter.
             position_embeddings: Dict mapping layer type to ``(cos, sin)`` tuples.
 
         Returns:

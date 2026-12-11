@@ -278,6 +278,9 @@ def _runtime_decode_capacity(runtime: Any, layer_idx: int) -> int:
 
 
 def _runtime_sliding_window(runtime: Any, layer_idx: int) -> Optional[int]:
+    pipeline = getattr(runtime, "_text_pipeline", None)
+    if pipeline is not None:
+        return pipeline.layers[layer_idx]["sliding_window"]
     if runtime.text_config.layer_types[layer_idx] != "sliding_attention":
         return None
     text = getattr(runtime, "text_model", None)
@@ -289,6 +292,49 @@ def _runtime_sliding_window(runtime: Any, layer_idx: int) -> Optional[int]:
         if attention is not None:
             return int(attention.sliding_window)
     return int(getattr(runtime.text_config, "sliding_window", 1024))
+
+
+def _runtime_prefill_mask(
+    runtime: Any, layer_idx: int, mask: torch.Tensor, valid_len: int
+) -> Optional[torch.Tensor]:
+    """Omit only the host's established right-padded causal/window mask.
+
+    The mask-free graph agrees on valid query rows: causal attention cannot
+    reach right padding. Padding outputs are never consumed or cached. Any
+    other bias or restriction needs an additive graph (or a keep-vector ABI).
+    """
+    if not getattr(runtime.prefill_layers[layer_idx], "mask_optional", False):
+        return mask
+    size = runtime.layout.max_seq
+    if (
+        not isinstance(mask, torch.Tensor)
+        or not torch.is_floating_point(mask)
+        or tuple(mask.shape) != (1, 1, size, size)
+    ):
+        raise ValueError(
+            f"Gemma4 layer {layer_idx} mask-free SDPA runtime requires a "
+            f"floating additive host mask shaped (1, 1, {size}, {size}) for "
+            "right-padding validation. Keep vectors require a graph with an "
+            "explicit UINT8 key_valid input."
+        )
+    valid = torch.arange(size, device=mask.device).unsqueeze(0) < valid_len
+    window = _runtime_sliding_window(runtime, layer_idx)
+    fill = float(getattr(runtime, "attention_mask_fill_value", -120.0))
+    expected = (
+        _build_full_attention_mask(valid, mask.device, mask.dtype, fill)
+        if window is None
+        else _build_sliding_window_attention_mask(
+            valid, window, mask.device, mask.dtype, fill
+        )
+    )
+    if mask.shape != expected.shape or not torch.equal(mask, expected):
+        raise ValueError(
+            f"Gemma4 layer {layer_idx} mask-free SDPA prefill requires the "
+            "standard right-padded causal/sliding mask. Additive restrictions "
+            "or biases, left padding and noncontiguous validity cannot be "
+            "discarded; use an additive/unrolled prefill graph."
+        )
+    return None
 
 
 def _compact_finalize_kv(
@@ -1277,15 +1323,25 @@ class StaticGemma4Runtime:
                 for index, layer in enumerate(self.text_model.layers)
                 if _runtime_decode_capacity(self, index) < self.layout.max_seq
             )
+        # Validate every omitted mask before changing persistent cache state.
+        boundary = (
+            self.shared_kv_suffix_start if last_token_only else len(self.prefill_layers)
+        )
+        prefill_masks = [
+            _runtime_prefill_mask(
+                self,
+                index,
+                attention_masks[self.text_config.layer_types[index]],
+                valid_len,
+            )
+            for index in range(boundary)
+        ]
         self.layer_caches = self._allocate_empty_cache(
             hidden_states.shape[0], hidden_states.dtype
         )
         # Keep invocation-local full S-slot KV separate from the C_i-1 persistent
         # cache: finalize includes the last valid prompt token's own KV.
         shared_kv_states: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
-        boundary = (
-            self.shared_kv_suffix_start if last_token_only else len(self.prefill_layers)
-        )
         p = valid_len - 1  # physical slot equals logical position for right padding
 
         for layer_idx, prefill_layer in enumerate(self.prefill_layers):
@@ -1339,7 +1395,7 @@ class StaticGemma4Runtime:
                 )
             out = layer(
                 hidden_states=hidden_states,
-                attention_mask=mask,
+                attention_mask=mask if finalize else prefill_masks[layer_idx],
                 position_embeddings=(cos, sin),
                 per_layer_input=per_layer_input,
                 shared_key_value=shared_kv,

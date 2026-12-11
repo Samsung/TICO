@@ -23,12 +23,21 @@ import torch
 from circle_schema import circle
 from flatbuffers import flexbuffers
 from tico.circle.runtime import CircleReferenceRuntime, ExecutionMode
-from tico.serialize.operators.op_sdpa import encode_sdpa_options
+from tico.serialize.circle_graph import CircleModel, CircleSubgraph
+from tico.serialize.operators.op_sdpa import encode_sdpa_options, SDPAVisitor
 from tico.utils.errors import InvalidArgumentError
+
+from test.quantization.wrapq.wrappers.gemma4.test_quant_text_attention import (
+    _has_gemma4,
+    _make_text_config,
+    _rope_for_attention,
+    _SKIP_MSG,
+)
 
 CUSTOM = circle.BuiltinOperator.BuiltinOperator.CUSTOM
 INT16 = circle.TensorType.TensorType.INT16
 UINT8 = circle.TensorType.TensorType.UINT8
+FLOAT32 = circle.TensorType.TensorType.FLOAT32
 Q_SCALE = 4.0 / 32767.0
 
 
@@ -61,6 +70,31 @@ class _SDPA(torch.nn.Module):
         return self._fq(output)
 
 
+class _BoundarySDPA(torch.nn.Module):
+    """Direct custom-op graph with independent affine boundary policies."""
+
+    def __init__(self, families=("int16",) * 4):
+        super().__init__()
+        self.families = families
+
+    def _fq(self, tensor, position):
+        family = self.families[position]
+        if family == "float32":
+            return tensor
+        if family == "uint8":
+            return torch.fake_quantize_per_tensor_affine(tensor, 0.125, 100, 0, 255)
+        # Different scales and nonzero zero points are supported.
+        return torch.fake_quantize_per_tensor_affine(
+            tensor, 0.001 * (position + 1), position - 2, -32768, 32767
+        )
+
+    def forward(self, query, key, value):
+        output = torch.ops.circle_custom.sdpa(
+            self._fq(query, 0), self._fq(key, 1), self._fq(value, 2)
+        )
+        return self._fq(output, 3)
+
+
 def _inputs(*, q_len=3, kv_len=5, q_heads=4, kv_heads=2, dim=8):
     generator = torch.Generator().manual_seed(0)
     query = torch.randn(1, q_len, q_heads, dim, generator=generator)
@@ -76,6 +110,133 @@ def _load(circle_model) -> tuple:
 
 
 class SDPAExportTest(unittest.TestCase):
+    @unittest.skipUnless(_has_gemma4(), _SKIP_MSG)
+    def test_serialized_contract_rejects_default_uint8_ptq_sdpa(self):
+        from tico.quantization import calibrate, convert, prepare
+        from tico.quantization.config import PTQConfig
+        from transformers.models.gemma4.modeling_gemma4 import Gemma4TextAttention
+
+        torch.manual_seed(17)
+        config = _make_text_config()
+        prepared = prepare(
+            Gemma4TextAttention(config, layer_idx=0).eval(),
+            PTQConfig(model_args={"attention": {"layout": "sdpa"}}),
+        )
+        hidden = torch.randn(1, 3, config.hidden_size)
+        angles = torch.randn(1, 3, config.head_dim)
+        rope = _rope_for_attention(prepared.wrapped, (angles.cos(), angles.sin()))
+        calibrate(
+            prepared,
+            data_factory=lambda: [(hidden, rope)],
+            forward_fn=lambda model, sample: model(*sample),
+        )
+        quantized = convert(prepared)
+        adapter = quantized.wrapped.as_export_module("prefill", return_kv=False).eval()
+        with self.assertRaisesRegex(InvalidArgumentError, "SDPA query.*UINT8"):
+            tico.convert(adapter, (hidden, None, rope))
+
+    def test_serialized_contract_rejects_uint8_custom_op_graph(self):
+        inputs = _inputs()[:3]
+        # The FX tensors stay FLOAT32 even though fake quantization assigns
+        # UINT8 storage to every effective Circle boundary.
+        with self.assertRaisesRegex(InvalidArgumentError, "SDPA query.*UINT8"):
+            tico.convert(_BoundarySDPA(("uint8",) * 4).eval(), inputs)
+
+    def test_serialized_contract_rejects_mixed_boundary_families(self):
+        for position, operand in enumerate(("query", "key", "value", "output")):
+            with self.subTest(operand=operand):
+                families = ["float32"] * 4
+                families[position] = "int16"
+                with self.assertRaisesRegex(InvalidArgumentError, "SDPA.*same.*family"):
+                    tico.convert(_BoundarySDPA(families).eval(), _inputs()[:3])
+
+    def test_serialized_contract_accepts_distinct_asymmetric_int16_grids(self):
+        module = _BoundarySDPA().eval()
+        inputs = _inputs()[:3]
+        converted = tico.convert(module, inputs)
+        _, graph = _load(converted)
+        operator = graph.operators[0]
+        for position, index in enumerate(
+            list(operator.inputs[:3]) + [operator.outputs[0]]
+        ):
+            tensor = graph.tensors[index]
+            self.assertEqual(tensor.type, INT16)
+            np.testing.assert_allclose(
+                tensor.quantization.scale, [0.001 * (position + 1)], rtol=1e-6
+            )
+            self.assertEqual(list(tensor.quantization.zeroPoint), [position - 2])
+        actual = (
+            CircleReferenceRuntime(converted.circle_binary)
+            .run(inputs, mode=ExecutionMode.FAKE_QUANTIZE)
+            .outputs[0]
+        )
+        np.testing.assert_allclose(actual, module(*inputs).numpy(), rtol=0, atol=0.004)
+
+    @staticmethod
+    def _visitor_graph():
+        exported = torch.export.export(_SDPA(use_key_valid=True).eval(), _inputs())
+        graph = CircleSubgraph(CircleModel())
+        for node in exported.graph.nodes:
+            if node.op in ("placeholder", "call_function"):
+                graph.add_tensor_from_node(node)
+        node = next(
+            node
+            for node in exported.graph.nodes
+            if node.target == torch.ops.circle_custom.sdpa.default
+        )
+        return SDPAVisitor({}, graph), node
+
+    def test_serialized_contract_rejects_malformed_effective_metadata(self):
+        # The production tensor exporter has already materialized effective
+        # metadata before the operator visitor runs. Exercise malformed tensor
+        # contracts directly without changing their FLOAT32 FX values.
+        cases: tuple[
+            tuple[str, int, tuple[list[float], list[int], int] | None], ...
+        ] = (
+            ("query", INT16, None),
+            ("key", INT16, ([], [], 0)),
+            ("value", INT16, ([0.0], [0], 0)),
+            ("output", INT16, ([float("nan")], [0], 0)),
+            ("query", INT16, ([0.1], [], 0)),
+            ("key", INT16, ([0.1], [40000], 0)),
+            ("output", INT16, ([0.1], [0], 4)),
+            ("value", INT16, ([0.1, 0.2], [0, 0], 1)),
+            ("query", FLOAT32, ([0.1], [0], 0)),
+            ("key_valid", FLOAT32, None),
+            ("key_valid", UINT8, ([0.1], [0], 0)),
+        )
+        for operand, dtype, params in cases:
+            with self.subTest(operand=operand, dtype=dtype, params=params):
+                visitor, node = self._visitor_graph()
+                operands = dict(zip(("query", "key", "value", "key_valid"), node.args))
+                operands["output"] = node
+                tensor = visitor.graph.get_tensor(operands[operand])
+                tensor.type = dtype
+                if params is not None:
+                    tensor.quantization = (
+                        circle.QuantizationParameters.QuantizationParametersT()
+                    )
+                    tensor.quantization.scale = params[0]
+                    tensor.quantization.zeroPoint = params[1]
+                    tensor.quantization.quantizedDimension = params[2]
+                with self.assertRaisesRegex(InvalidArgumentError, "SDPA " + operand):
+                    visitor.define_node(node)
+
+    def test_serialized_contract_accepts_per_channel_int16_metadata(self):
+        visitor, node = self._visitor_graph()
+        for position, operand in enumerate(list(node.args[:3]) + [node]):
+            tensor = visitor.graph.get_tensor(operand)
+            tensor.type = INT16
+            tensor.quantization = (
+                circle.QuantizationParameters.QuantizationParametersT()
+            )
+            channels = int(tensor.shape[2])
+            tensor.quantization.scale = [0.01 * (i + 1) for i in range(channels)]
+            tensor.quantization.zeroPoint = [position + i for i in range(channels)]
+            tensor.quantization.quantizedDimension = 2
+        operator = visitor.define_node(node)
+        self.assertEqual(len(operator.inputs), 4)
+
     def test_exports_single_custom_operator_with_flexbuffer_options(self):
         module = _SDPA(
             use_key_valid=True,
@@ -97,6 +258,9 @@ class SDPAExportTest(unittest.TestCase):
         self.assertEqual(code.customCode, b"SDPA")
         self.assertEqual([int(index) for index in operator.inputs], [0, 1, 2, 3])
         self.assertEqual(graph.tensors[3].type, UINT8)
+        for index in list(operator.inputs[:3]) + list(operator.outputs):
+            self.assertEqual(graph.tensors[index].type, FLOAT32)
+            self.assertIsNone(graph.tensors[index].quantization)
         self.assertEqual(
             [int(dim) for dim in graph.tensors[operator.outputs[0]].shape],
             [1, 3, 4, 8],
