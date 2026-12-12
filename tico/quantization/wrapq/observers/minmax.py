@@ -15,7 +15,6 @@
 import torch
 
 from tico.quantization.wrapq.observers.affine_base import AffineObserverBase
-from tico.quantization.wrapq.utils.reduce_utils import channelwise_minmax
 
 
 class MinMaxObserver(AffineObserverBase):
@@ -29,10 +28,7 @@ class MinMaxObserver(AffineObserverBase):
         Per-tensor: use global min/max.
         Per-channel: reduce all axes except the channel axis.
         """
-        if self.channel_axis is None:
-            curr_min, curr_max = x.min(), x.max()
-        else:
-            curr_min, curr_max = channelwise_minmax(x, self.channel_axis)
+        curr_min, curr_max = self._reduce_minmax(x)
 
         # Broadcasting handles scalar-vs-vector cases
         self.min_val = torch.minimum(self.min_val, curr_min)
