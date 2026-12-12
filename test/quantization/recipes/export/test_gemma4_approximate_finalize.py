@@ -21,6 +21,7 @@ import unittest
 from pathlib import Path
 from typing import Any, cast
 
+import numpy as np
 import torch
 
 from tico.quantization import convert, prepare
@@ -62,6 +63,10 @@ from test.quantization.recipes.debug.test_static_gemma4_finalize import (
     cache_snapshot,
     make_batch,
     make_runtime,
+)
+
+from test.quantization.recipes.export.gemma4_numerical_reference import (
+    assert_stage_numerical_reference,
 )
 from test.quantization.wrapq.wrappers.gemma4.test_quant_for_conditional_generation import (
     _make_vision_config,
@@ -227,6 +232,8 @@ def _load_projection(root, name):
 
 @unittest.skipUnless(_has_gemma4(), "Transformers Gemma4 is required")
 class TestGemma4ApproximateFinalize(unittest.TestCase):
+    _previous_hidden: torch.Tensor | None
+
     def setUp(self):
         previous_threads = torch.get_num_threads()
         torch.set_num_threads(1)
@@ -274,78 +281,192 @@ class TestGemma4ApproximateFinalize(unittest.TestCase):
                 )
         return pipeline
 
-    def _assert_saved_head_reference(self, saved, reference, hidden, actual):
-        # As in the existing quantized SDPA pipeline tests, compare this local
-        # operation on its actual incoming boundary. Independent decoder stacks
-        # may cross different frozen thresholds before reaching the norm/head.
-        head = cast(Gemma4CircleTextStage, saved.lm_head)
-        projection = next(
-            op for op in head.runtime.program.operators if op.name == "FULLY_CONNECTED"
-        )
-        traced = head.runtime.run((hidden,), mode=head.execution_mode, trace=True)
-        assert traced.tensor_values is not None
-        grid = head.runtime.program.tensor(projection.inputs[0]).quantization
-        output_grid = head.runtime.output_tensors[0].quantization
-        assert grid is not None and output_grid is not None
-        input_quantum = max(grid.scale)
-        epsilon = torch.finfo(torch.float32).eps
-        linear = reference.lm_head.lm_head.wrapped
-        expected_input = linear.obs_act_in.fake_quant(reference.lm_head.norm(hidden))
-        observed = torch.from_numpy(traced.tensor_values[projection.inputs[0]])
-        torch.testing.assert_close(
-            observed,
-            expected_input.reshape(observed.shape),
-            atol=input_quantum + epsilon,
-            rtol=0,
-        )
-        weights = torch.from_numpy(traced.tensor_values[projection.inputs[1]])
-        row_l1 = weights.double().abs().sum(dim=-1).max().item()
-        tolerance = input_quantum * row_l1 + max(output_grid.scale) + epsilon
-        expected = reference._apply_final_logit_softcapping(
-            reference.lm_head(hidden)[:, -1, :]
-        )
-        torch.testing.assert_close(actual, expected, atol=tolerance, rtol=0)
-
-    def _compare_decoder_stages(self, saved, reference):
+    def _compare_decoder_stages(self, saved, reference, *, check_corruption=False):
+        # Replay every local source operation on the saved numerical boundaries.
+        # Independently accumulated wrapper/Circle logits need not be identical:
+        # affine ties-even vs ties-away alone can propagate across many layers.
         visited = set()
         handles = []
+        self._decoder_outputs: dict[tuple[str, int], Any] = {}
+        self._head_inputs: list[torch.Tensor] = []
+        self._head_outputs: list[torch.Tensor] = []
+        self._reference_corruption_checked = False
+
+        def hook(original, key):
+            program = None
+
+            def compare(stage, args, kwargs, actual):
+                nonlocal program
+                if program is None:
+                    program = torch.export.export(original, args, kwargs, strict=False)
+                assert_stage_numerical_reference(
+                    stage,
+                    original,
+                    args,
+                    kwargs,
+                    exported_program=program,
+                    actual_outputs=actual,
+                )
+                if (
+                    check_corruption
+                    and key == ("prefill", 0)
+                    and not self._reference_corruption_checked
+                ):
+                    self._assert_reference_rejects_corruption(
+                        stage, original, args, kwargs, program
+                    )
+                    self._reference_corruption_checked = True
+                visited.add(key)
+                if key[0] == "head":
+                    self.assertEqual(self._seen_calls, self._expected_calls)
+                    self._head_inputs.append(args[0].clone())
+                    self._head_outputs.append(actual.clone())
+                else:
+                    self._seen_calls.append(key)
+                    for value, expected in zip(
+                        kwargs["position_embeddings"], self._expected_rope[key[1]]
+                    ):
+                        torch.testing.assert_close(value, expected, atol=0, rtol=0)
+                    if self._previous_hidden is not None:
+                        incoming = kwargs["hidden_states"]
+                        expected = self._previous_hidden
+                        if expected.shape[1] != incoming.shape[1]:
+                            expected = expected[
+                                :,
+                                self._last_valid_position : self._last_valid_position
+                                + 1,
+                            ]
+                        torch.testing.assert_close(incoming, expected, atol=0, rtol=0)
+                    self._previous_hidden = (
+                        actual[0] if isinstance(actual, tuple) else actual
+                    )
+                    self._decoder_outputs[key] = actual
+
+            return compare
+
         for phase, modules, originals in (
             ("prefill", saved.prefill_layers, reference.prefill_layers),
             ("decode", saved.decode_layers, reference.decode_layers),
+            ("head", (saved.lm_head,), (reference.lm_head,)),
         ):
             for index, (stage, original) in enumerate(zip(modules, originals)):
-
-                def compare(
-                    stage, args, kwargs, actual, original=original, key=(phase, index)
-                ):
-                    visited.add(key)
-                    expected = original(*args, **kwargs)
-                    actual_values = actual if isinstance(actual, tuple) else (actual,)
-                    expected_values = (
-                        expected if isinstance(expected, tuple) else (expected,)
-                    )
-                    self.assertEqual(len(actual_values), len(expected_values))
-                    for value, source, tensor in zip(
-                        actual_values, expected_values, stage.runtime.output_tensors
-                    ):
-                        # Fake-quantized serialization may land on either side
-                        # of one frozen output threshold. Bound this local
-                        # difference by that actual boundary's quantum, rather
-                        # than allowing accumulated error through the stack.
-                        grid = tensor.quantization
-                        tolerance = (
-                            max(grid.scale) + torch.finfo(torch.float32).eps
-                            if grid is not None and grid.scale
-                            else 1e-5
-                        )
-                        torch.testing.assert_close(
-                            value, source, atol=tolerance, rtol=0
-                        )
-
-                handle = stage.register_forward_hook(compare, with_kwargs=True)
+                handle = stage.register_forward_hook(
+                    hook(original, (phase, index)), with_kwargs=True
+                )
                 self.addCleanup(handle.remove)
                 handles.append(handle)
         return visited, handles
+
+    def _expect_calls(self, saved, batch=None, *, last_only=False):
+        if batch is None:
+            _, rope = saved.build_decode_masks_and_rope(
+                batch_size=1, dtype=torch.float32
+            )
+            boundary = 0
+            self._last_valid_position = 0
+        else:
+            _, rope = saved.build_prefill_masks_and_rope(
+                batch["llm_input_ids"], batch["attention_mask"]
+            )
+            boundary = (
+                saved.shared_kv_suffix_start if last_only else len(saved.prefill_layers)
+            )
+            self._last_valid_position = int(batch["valid_length"].item()) - 1
+        self._expected_calls = [
+            ("prefill" if index < boundary else "decode", index)
+            for index in range(len(saved.prefill_layers))
+        ]
+        self._expected_rope = {
+            index: tuple(
+                (
+                    value[:, self._last_valid_position : self._last_valid_position + 1]
+                    if index >= boundary and batch is not None
+                    else value
+                )
+                for value in rope[layer_type]
+            )
+            for index, layer_type in enumerate(saved.text_config.layer_types)
+        }
+        self._seen_calls: list[tuple[str, int]] = []
+        self._previous_hidden = None
+
+    def _assert_reference_rejects_corruption(
+        self, stage, original, args, kwargs, program
+    ):
+        bound = stage.input_spec.bind(args, kwargs, check=False)
+        trace = stage.runtime.run(bound, mode=stage.execution_mode, trace=True)
+        assert trace.tensor_values is not None
+        first = stage.runtime.program.operators[0].outputs[0]
+        grid = stage.runtime.program.tensor(first).quantization
+        assert grid is not None and len(grid.scale) == 1
+        for off_grid in (False, True):
+            values = dict(trace.tensor_values)
+            corrupted = values[first].copy()
+            if off_grid:
+                # One ULP is numerically tiny, but is not a serialized grid value.
+                corrupted.flat[0] = np.nextafter(corrupted.flat[0], np.float32(np.inf))
+                message = "Off-grid saved boundary"
+            else:
+                # Stay on the INT16 grid, changing the arithmetic result instead.
+                code = 0 if abs(float(corrupted.flat[0])) > grid.scale[0] else 16384
+                corrupted.flat[0] = np.float32(code * grid.scale[0])
+                message = "Operation-local numerical reference failed"
+            values[first] = corrupted
+            with (
+                self.subTest(off_grid=off_grid),
+                self.assertRaisesRegex(AssertionError, message),
+            ):
+                assert_stage_numerical_reference(
+                    stage,
+                    original,
+                    args,
+                    kwargs,
+                    exported_program=program,
+                    trace_values=values,
+                )
+
+    def _assert_last_token_logits(self, saved, actual, *, phase, valid_len):
+        last_index = len(saved.prefill_layers) - 1
+        output = self._decoder_outputs[(phase, last_index)]
+        hidden = output[0] if isinstance(output, tuple) else output
+        selected = (
+            hidden if hidden.shape[1] == 1 else hidden[:, valid_len - 1 : valid_len]
+        )
+        torch.testing.assert_close(self._head_inputs[-1], selected, atol=0, rtol=0)
+        expected = self._head_outputs[-1][:, -1, :]
+        cap = saved.text_config.final_logit_softcapping
+        if cap is not None:
+            expected = torch.tanh(expected / cap) * cap
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+    def _assert_decode_cache(self, saved, previous, previous_lengths, *, position):
+        # Storage is owned by actual serialized producer deltas. Check host
+        # copies/rolling exactly, independently of source arithmetic rounding.
+        for index, (cache, old_pair, filled) in enumerate(
+            zip(saved.layer_caches, previous, previous_lengths)
+        ):
+            spec = saved._text_pipeline.layers[index]
+            if spec["is_shared"]:
+                self.assertEqual(cache.past_k.numel(), 0)
+                self.assertEqual(cache.past_v.numel(), 0)
+                self.assertEqual(cache.retained_len, 0)
+                continue
+            delta = self._decoder_outputs[("decode", index)][1:]
+            for actual, old, current in zip(
+                (cache.past_k, cache.past_v), old_pair, delta
+            ):
+                expected = torch.zeros_like(old)
+                if spec["sliding_window"] is not None:
+                    retained = min(filled, old.shape[2] - 1)
+                    expected[:, :, :retained] = old[:, :, filled - retained : filled]
+                    expected[:, :, retained : retained + 1] = current
+                else:
+                    expected.copy_(old)
+                    expected[:, :, position : position + 1] = current
+                torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+            self.assertEqual(
+                cache.retained_len, min(position + 1, cache.past_k.shape[2])
+            )
 
     def test_quantized_production_export_full_finalize_and_decode(self):
         model, args = _make_quantized_model()
@@ -358,8 +479,10 @@ class TestGemma4ApproximateFinalize(unittest.TestCase):
             pipeline = self._assert_artifacts(root, manifest)
             saved = _make_wrapper_runtime(model, args)
             saved.use_text_pipeline(str(root))
+            visited, handles = self._compare_decoder_stages(
+                saved, reference, check_corruption=True
+            )
             produced = {}
-            handles = []
             for index, module in enumerate(saved.prefill_layers):
                 if index in saved.shared_kv_producers:
                     continue
@@ -369,10 +492,15 @@ class TestGemma4ApproximateFinalize(unittest.TestCase):
 
                 handles.append(module.register_forward_hook(capture))
             for last_only in (False, True):
-                expected = reference.prefill(batch, last_token_only=last_only)
+                self._expect_calls(saved, batch, last_only=last_only)
                 actual = saved.prefill(batch, last_token_only=last_only)
                 self.assertTrue(torch.isfinite(actual).all())
-                torch.testing.assert_close(actual, expected, atol=1e-5, rtol=1e-5)
+                self._assert_last_token_logits(
+                    saved,
+                    actual,
+                    phase="decode" if last_only else "prefill",
+                    valid_len=4,
+                )
                 self.assertEqual(saved.past_len, 4)
                 for index, cache in enumerate(saved.layer_caches):
                     if index in saved.shared_kv_producers:
@@ -393,16 +521,19 @@ class TestGemma4ApproximateFinalize(unittest.TestCase):
                         torch.testing.assert_close(
                             value, expected_cache, atol=0, rtol=0
                         )
-                # Compare decode with its corresponding wrapper implementation
-                # on the actual saved-prefix cache, rather than different grids.
-                reference.layer_caches = copy.deepcopy(saved.layer_caches)
-                reference.past_len = saved.past_len
-                reference.decode_kv_policy = saved.decode_kv_policy
-                token = torch.tensor([[17]])
-                expected = reference.decode_one(token)
-                actual = saved.decode_one(token)
-                torch.testing.assert_close(actual, expected, atol=1e-5, rtol=1e-5)
+                previous = cache_snapshot(saved)
+                previous_lengths = [cache.retained_len for cache in saved.layer_caches]
+                self._expect_calls(saved)
+                actual = saved.decode_one(torch.tensor([[17]]))
+                self._assert_last_token_logits(
+                    saved, actual, phase="decode", valid_len=1
+                )
+                self._assert_decode_cache(saved, previous, previous_lengths, position=4)
                 self.assertEqual(saved.past_len, 5)
+            self.assertTrue({("prefill", i) for i in range(4)} <= visited)
+            self.assertTrue({("decode", i) for i in range(4)} <= visited)
+            self.assertIn(("head", 0), visited)
+            self.assertTrue(self._reference_corruption_checked)
             for handle in handles:
                 handle.remove()
             self.assertEqual(_state_contract(reference.text_model), frozen)
@@ -485,6 +616,7 @@ class TestGemma4ApproximateFinalize(unittest.TestCase):
     def test_quantized_split_ple_saved_pipeline_preserves_finalize_contract(self):
         model, args = _make_quantized_model(ple=True)
         reference = _make_wrapper_runtime(model, args, ple=True)
+        frozen = _state_contract(reference.text_model)
         batch = make_batch(4)
         with torch.no_grad(), tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -499,7 +631,7 @@ class TestGemma4ApproximateFinalize(unittest.TestCase):
             self.assertFalse((root / "ple_projection_prefill.q.circle").exists())
             saved = _make_wrapper_runtime(model, args, ple=True)
             saved.use_text_pipeline(str(root))
-            visited, reference_handles = self._compare_decoder_stages(saved, reference)
+            visited, _ = self._compare_decoder_stages(saved, reference)
             # The decoder loader intentionally keeps frontend ownership with
             # its caller. Install the actual exported split projection stages.
             host = Gemma4PLEEmbeddingHostTable.from_artifact(
@@ -512,17 +644,33 @@ class TestGemma4ApproximateFinalize(unittest.TestCase):
                 _LookupRange(host, 2, 4),
                 _load_projection(root, "ple_projection_prefill_suffix.q.circle"),
             )
-            head_inputs = []
-            handle = saved.lm_head.register_forward_pre_hook(
-                lambda module, inputs: head_inputs.append(inputs[0].clone())
-            )
-            self.addCleanup(handle.remove)
+            for stage, start, end in (
+                (saved._split_ple_stages[1], 0, 2),
+                (saved._split_ple_stages[3], 2, 4),
+            ):
+                original = Gemma4PLEProjectionExportAdapter(
+                    reference.text_model, layer_start=start, layer_end=end
+                )
+
+                def projection_reference(
+                    stage, args, kwargs, actual, original=original
+                ):
+                    assert_stage_numerical_reference(
+                        stage, original, args, kwargs, actual_outputs=actual
+                    )
+
+                handle = stage.register_forward_hook(
+                    projection_reference, with_kwargs=True
+                )
+                self.addCleanup(handle.remove)
+            self._expect_calls(saved, batch, last_only=True)
             actual_unsplit = saved.prefill(batch, last_token_only=True)
             caches = cache_snapshot(saved)
+            self._expect_calls(saved, batch, last_only=True)
             actual = saved.prefill(batch, last_token_only=True, ple_prefill_split=True)
             self.assertTrue(torch.isfinite(actual).all())
             torch.testing.assert_close(actual, actual_unsplit, atol=1e-5, rtol=1e-5)
-            self._assert_saved_head_reference(saved, reference, head_inputs[-1], actual)
+            self._assert_last_token_logits(saved, actual, phase="decode", valid_len=4)
             self.assert_cache_equal(saved, caches)
             self.assertEqual(saved.past_len, 4)
             for cache in saved.layer_caches[2:]:
@@ -530,21 +678,17 @@ class TestGemma4ApproximateFinalize(unittest.TestCase):
                 self.assertEqual(cache.retained_len, 0)
             self.assertTrue({("prefill", 0), ("prefill", 1)} <= visited)
             self.assertTrue({("decode", 2), ("decode", 3)} <= visited)
-            for reference_handle in reference_handles:
-                reference_handle.remove()
-            # Continuation preserves the saved cache/position and local head
-            # contracts. The no-PLE test separately compares ordinary decode
-            # against the complete wrapper implementation on identical caches.
+            previous_lengths = [cache.retained_len for cache in saved.layer_caches]
+            self._expect_calls(saved)
             actual_decode = saved.decode_one(torch.tensor([[17]]))
-            self._assert_saved_head_reference(
-                saved, reference, head_inputs[-1], actual_decode
+            self._assert_last_token_logits(
+                saved, actual_decode, phase="decode", valid_len=1
             )
+            self._assert_decode_cache(saved, caches, previous_lengths, position=4)
             self.assertEqual(saved.past_len, 5)
-            for cache in saved.layer_caches[:2]:
-                self.assertEqual(cache.retained_len, min(5, cache.past_k.shape[2]))
-            for cache in saved.layer_caches[2:]:
-                self.assertEqual(cache.past_k.numel(), 0)
-                self.assertEqual(cache.retained_len, 0)
+            self.assertTrue({("decode", i) for i in range(4)} <= visited)
+            self.assertIn(("head", 0), visited)
+            self.assertEqual(_state_contract(reference.text_model), frozen)
 
 
 if __name__ == "__main__":
