@@ -1053,12 +1053,31 @@ for decode. The prefill adapter then takes no `attention_mask` (pass `None`):
 causality and the sliding window are attributes and every key is valid, so
 `key_valid` is omitted.
 
-Last-token-only prefill may reuse decode graphs only when prefill and decode
-layouts match throughout the actual trailing shared-KV consumer suffix. SDPA
-in the producing prefix alone remains eligible, and a model without that suffix
-needs no matching-layout restriction. For an incompatible suffix, select full
-prefill with `last_token_only_prefill: false` and `ple_prefill_split: false`; see
-the [Gemma4 artifact contract](../recipes/export/gemma4_artifacts.md#last-token-only-generation-prefill).
+Last-token-only prefill reuses decode graphs under the explicit finalize
+compatibility policy. `export.finalize_compatibility: strict` is the default and
+requires matching prefill/decode layouts throughout the actual trailing shared-KV
+consumer suffix. `approximate` additionally permits exactly SDPA prefill to
+unrolled Q=1 finalize for those consumers. SDPA in the producing prefix alone
+remains eligible, and a model without that suffix performs no substitution.
+Matching layouts remain non-approximate even under the approximate policy.
+
+This opt-in grants permission for a numerical approximation. SDPA exposes only
+Q/K/V/output quantization boundaries and `logits_absmax`, and its internal
+precision is backend-defined; unrolled attention retains intermediate
+fake-quantization boundaries. Numerical equivalence is not guaranteed. Independently
+evaluate deployment accuracy for the intended hardware and checkpoint. The public
+SDPA reference is not evidence of hardware equivalence. All existing topology,
+cache, tensor, observer, quantization-domain, SDPA-operand and PLE checks remain
+active; frozen observers and qparams are unchanged.
+
+The policy does not select layouts or enable `last_token_only_prefill` or
+`ple_prefill_split`. The wrapper-backed runtime uses
+`debug.static_gemma4_runtime.finalize_compatibility` (omitted means strict).
+Saved pipelines use their manifest policy and reject an explicitly conflicting
+runtime policy. Approximate exports use manifest schema 4; schemas 1/2/3 retain
+strict interpretation. See the
+[Gemma4 artifact contract](../recipes/export/gemma4_artifacts.md#finalize-compatibility-policy)
+for YAML examples, selective PLE, manifest validation and decode artifact reuse.
 
 The composite `Gemma4TextLogitsPrefillExportAdapter` keeps its
 `dict[layer_type, Optional[Tensor]]` mask ABI. All layers of one type must

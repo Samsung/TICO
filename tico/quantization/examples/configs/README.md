@@ -1225,6 +1225,7 @@ fields under `debug.static_gemma4_runtime`:
 |---|---|---|
 | `last_token_only_prefill` | `false` | Finish a supported terminal shared-KV decoder suffix with one query at the final valid prompt position. All normal decode layers still execute. Must be a boolean. |
 | `ple_prefill_split` | `false` | Also compute PLE only for full-sequence prefix layers and the suffix final valid token. Requires `last_token_only_prefill: true`; uses range-aware model-backed lookup. Export uses the same `export.ple_prefill_split` flag with `prefill_decode: true` and `.pt` lookup. |
+| `finalize_compatibility` | `null` | Omitted wrapper-backed policy resolves to `strict`. `approximate` permits only SDPA prefill to unrolled finalize in the trailing shared-KV consumer suffix. Saved stages inherit the manifest policy when omitted and reject an explicit conflicting policy. Does not enable either prefill option. |
 | `decode_kv_policy` | `null` | Model-backed default is `compact_sliding_v1`; saved stages select their recorded policy. An explicit `compact_sliding_v1` or `full_capacity_v1` must match a loaded bundle. Export uses `export.decode_kv_policy`, default `compact_sliding_v1`. |
 | `text_artifacts` | `null` | Optional directory containing `text_pipeline.json` and matching decoder/LM-head Circle stages; selects CPU reference execution. Requires re-export for legacy directories lacking the manifest. |
 
@@ -1243,6 +1244,58 @@ quantized text stages require matching calibrated frontend inputs; the inspector
 default frontend is floating point. See the
 [artifact contract and commands](../../recipes/export/gemma4_artifacts.md#last-token-only-generation-prefill)
 for alias reuse, supported observer policies, comparison, and export instructions.
+
+`export.ple_prefill_split` defaults to `false`. Enable it with
+`export.ple_embedding_format: pt` (or an `auto` table exceeding the existing
+Circle size threshold) to replace full prefill PLE projection with prefix/suffix
+artifacts. Circle lookup retains its all-layer ABI and is rejected for split PLE.
+`export.prefill_decode: false` cannot be combined with this option. Models without
+PLE or an eligible suffix keep their existing export.
+
+`export.finalize_compatibility` accepts only `strict` (default) or `approximate`;
+unknown strings, booleans, numbers, and `null` reject with a diagnostic.
+It is separate from the boolean `export.strict` tracing option. The approximate
+policy permits SDPA prefill to reuse existing unrolled decode artifacts for the
+trailing shared-KV finalize suffix; all structural, cache, tensor, observer,
+quantization and PLE restrictions remain active. Other layout mismatches reject.
+Enable the deployment configuration explicitly:
+
+```yaml
+model_args:
+  attention:
+    layout: unrolled
+    prefill_layout: sdpa
+export:
+  prefill_decode: true
+  finalize_compatibility: approximate
+  ple_prefill_split: true
+  ple_embedding_format: pt
+```
+
+To execute that finalize path, independently enable runtime options:
+
+```yaml
+debug:
+  static_gemma4_runtime:
+    last_token_only_prefill: true
+    ple_prefill_split: true
+    finalize_compatibility: approximate
+```
+
+For wrapper-backed evaluation, supply a wrapper with the intended attention
+layouts; the compatibility option does not change those layouts. For saved
+pipelines, the manifest is authoritative: leave the runtime policy omitted
+(or `null`) to inherit it, or explicitly select the same policy. A runtime
+`approximate` setting cannot override a strict saved pipeline.
+
+The policy is recorded in the export configuration. Approximate-policy exports
+use text manifest schema 4; strict exports keep schema 2/3 as appropriate and
+legacy schema 1/2/3 always means strict. `finalize_is_approximate` records an actual
+permitted substitution, so matching layouts or no shared suffix still report
+false. Approximation is not a numerical equivalence or accuracy-validation claim.
+Independently evaluate deployment accuracy on the intended hardware and
+checkpoint. See the
+[compatibility policy reference](../../recipes/export/gemma4_artifacts.md#finalize-compatibility-policy).
 
 ## Adding a new config preset
 
@@ -1270,10 +1323,3 @@ Before committing a config:
 - Expensive evaluation/export is disabled unless the config is explicitly a
   benchmark/export preset.
 - A minimal smoke command has been tested.
-
-`export.ple_prefill_split` defaults to `false`. Enable it with
-`export.ple_embedding_format: pt` (or an `auto` table exceeding the existing
-Circle size threshold) to replace full prefill PLE projection with prefix/suffix
-artifacts. Circle lookup retains its all-layer ABI and is rejected for split PLE.
-`export.prefill_decode: false` cannot be combined with this option. Models without
-PLE or an eligible suffix keep their existing export.

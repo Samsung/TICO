@@ -566,26 +566,73 @@ tokens as persistent past for normal decode at absolute position `L`.
 `last_token_only_prefill` and `ple_prefill_split` retain their existing support
 conditions and frozen observer domains.
 
-A finalize alias also requires each trailing shared-consumer layer's resolved
-prefill and decode attention layouts to match. For example,
-`attention.prefill_layout: sdpa` with the default unrolled decode remains valid
-for full prefill and ordinary decode, but cannot use the decode graph to replace
-an SDPA shared-consumer prefill suffix. Select `last_token_only_prefill: false`
-and `ple_prefill_split: false` for that configuration. A prefix using SDPA with
-an unrolled shared-consumer suffix remains eligible; layers outside the trailing
-suffix do not restrict this alias, and a model without shared consumers needs no
-alias. Existing observer-policy requirements still apply independently.
+### Finalize compatibility policy
 
-`text_pipeline.json` records this restriction through the existing
-`finalize_supported: false` and an actionable `finalize_unsupported_reason`.
-No schema, checkpoint, decode artifact, or frozen grid changes are needed. The
-schema-3 loader independently checks the causal-SDPA suffix metadata against
-its additive decode ABI. It disables the effective finalize capability and
-preserves the decode-alias structure even if an older manifest incorrectly
-advertises support; the effective capability and reason identify the incompatible
-layer, while full-prefill and decode stages still load. Public static prefill routes
-reject an unsupported last-token/split-PLE request before cache, position, or
-split-PLE preparation state changes.
+`export.finalize_compatibility` accepts `strict` (the default) and `approximate`.
+`strict` requires each trailing shared-KV consumer's resolved prefill and decode
+attention layouts to match. SDPA in the KV-owning prefix alone does not restrict
+finalize. A model without a trailing shared-consumer suffix needs no substitution.
+
+`approximate` additionally permits exactly `sdpa` prefill to `unrolled` decode
+for consumers that execute through the finalize alias. It does not permit other
+mismatched layout pairs. Matching layouts remain supported and are not reported
+as approximate. The option grants permission for this attention-core substitution;
+it does not enable last-token-only prefill or PLE split, select attention layouts,
+or establish that deployment accuracy is acceptable.
+
+For SDPA prefill, unrolled decode/finalize and selective PLE, use the production
+configuration nesting:
+
+```yaml
+model_args:
+  attention:
+    layout: unrolled
+    prefill_layout: sdpa
+export:
+  prefill_decode: true
+  finalize_compatibility: approximate
+  ple_prefill_split: true
+  ple_embedding_format: pt
+```
+
+All prefill layers still export their selected SDPA layout. Finalize aliases reuse
+the existing unrolled decode files; no Q=1 SDPA finalize artifact is introduced.
+Without this opt-in, an SDPA shared-consumer suffix remains valid for full prefill
+and ordinary decode, but cannot use last-token-only prefill or PLE split.
+
+SDPA exposes Q/K/V/output quantization boundaries and `logits_absmax`, while
+unrolled attention retains intermediate fake-quantization boundaries. SDPA also
+leaves internal arithmetic precision to the backend. Approximate finalize
+therefore has no numerical equivalence guarantee. Deployment accuracy must be
+independently evaluated on the intended hardware and checkpoint. The public
+floating-point SDPA reference does not establish hardware equivalence, and this
+option does not mark any approximation as accuracy-validated.
+
+Topology, cache contracts, tensor shapes, frozen quantization domains, supported
+SDPA operands, and PLE-specific checks remain mandatory under both policies.
+The option never recalibrates observers or changes frozen qparams. Public static
+prefill routes reject an unsupported last-token/split-PLE request before cache,
+position, or split-PLE preparation state changes.
+
+Saved pipelines own their exported policy. For wrapper-backed execution,
+`debug.static_gemma4_runtime.finalize_compatibility` defaults to strict when
+omitted; set it to `approximate` to permit the substitution in an already selected
+SDPA-prefill/unrolled-decode wrapper. For saved Circle execution, an omitted
+runtime policy inherits the manifest and an explicitly conflicting policy is
+rejected. A runtime setting cannot opt a strict saved pipeline into approximation.
+For example:
+
+```yaml
+debug:
+  static_gemma4_runtime:
+    last_token_only_prefill: true
+    ple_prefill_split: true
+    finalize_compatibility: approximate
+```
+
+The runtime warns once when an approximate finalize path is actually selected.
+Policy selection alone does not produce an approximation warning for matching
+layouts or a model without an eligible suffix.
 
 Quantized finalize supports identity/per-tensor affine activation observers,
 including the PLE boundary. Per-channel and MX activation policies are rejected
@@ -608,7 +655,27 @@ per-layer capacities and `shared_consumer_decode_alias_v2` finalize aliases.
 The loader requires these declarations and validates exact serialized inputs;
 schema-1/schema-2 artifacts without the field retain their original additive ABI.
 A contradictory legacy declaration or a missing schema-3 declaration is rejected.
-No text observer checkpoint format changes or recalibration are required.
+
+Approximate-policy exports use schema 4, including when the selected layouts
+match. They record `finalize_compatibility`, `finalize_supported`,
+`finalize_is_approximate`, and `finalize_unsupported_reason`, together with explicit
+per-layer prefill/decode layout metadata. `finalize_supported` grants execution
+only when the requested policy and all remaining contracts permit it;
+`finalize_is_approximate` is true only when a permitted attention-core substitution
+actually occurs. It is false for matching layouts and for no eligible suffix.
+Neither field claims accuracy validation. An explicitly unsupported pipeline stays
+unsupported even with the approximate policy.
+
+Strict exports retain schema 2 or 3 as appropriate. Schemas 1, 2, and 3 always
+retain strict semantics and cannot implicitly opt into approximation. Their loader
+independently disables finalize for an SDPA shared-consumer suffix even if an old
+manifest advertised support; ordinary full prefill and decode remain available
+when their artifacts and contracts permit them. Schema 4 validates policy and
+layout metadata and rejects unknown, malformed, or contradictory declarations.
+An older loader rejects schema 4 instead of interpreting approximate finalize as
+strictly compatible. Schema 4 retains the schema-2 Circle ABI, decode capacities,
+cache contracts, and finalize aliases. No text observer checkpoint format changes
+or recalibration are required.
 
 The static runtime can omit a standard additive mask for a `causal` prefill
 graph only for batch-size-one right padding, after exact validation against the
@@ -811,7 +878,10 @@ Each stem receives the existing `.q.circle` or `.f32.circle` suffix. The full
 `ple_projection_prefill` is not emitted in split mode. Use a separate directory
 for full-reference exports; reusing an existing directory can retain obsolete
 unreferenced artifacts. Decoder artifacts and `text_pipeline.json` retain their
-existing ABI and finalize aliases.
+existing ABI and finalize aliases. The SDPA-prefill/unrolled-finalize combination
+requires `export.finalize_compatibility: approximate`; this permission makes the
+same split PLE path available without a separate compatibility override. Strict
+matching-layout exports keep their existing behavior.
 
 The host selects prefix token rows and columns `[0:K*P]` directly from the one
 shared lookup table. It selects suffix columns `[K*P:L*P]` only for original

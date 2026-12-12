@@ -79,7 +79,10 @@ from tico.quantization.wrapq.wrappers.gemma4.static_vision_profile import (
     build_gemma4_static_vision_profile,
     canonicalize_gemma4_static_vision_model_args,
 )
-from tico.quantization.wrapq.wrappers.gemma4.utils import assert_gemma4_dense_no_moe
+from tico.quantization.wrapq.wrappers.gemma4.utils import (
+    assert_gemma4_dense_no_moe,
+    resolve_gemma4_finalize_compatibility,
+)
 
 _TEXT_LINEAR_MODULES = COMMON_LINEAR_MODULES + (
     "per_layer_input_gate",
@@ -911,6 +914,13 @@ class Gemma4Adapter(ModelAdapter):
         if not export_cfg.get("enabled", False):
             return
 
+        finalize_compatibility = resolve_gemma4_finalize_compatibility(
+            export_cfg.get("finalize_compatibility", "strict"),
+            field_name="export.finalize_compatibility",
+        )
+        # The standalone export command saves this resolved configuration after
+        # artifact generation, including defaults omitted from older recipes.
+        export_cfg["finalize_compatibility"] = finalize_compatibility.value
         output_dir = Path(export_cfg.get("output_dir", "./out/gemma4"))
         artifacts = set(export_cfg.get("artifacts", []))
         if "ptq_checkpoint" in artifacts or "checkpoint" in artifacts:
@@ -946,5 +956,6 @@ class Gemma4Adapter(ModelAdapter):
                     export_cfg.get("ple_embedding_format", "auto")
                 ),
                 ple_prefill_split=export_cfg.get("ple_prefill_split", False),
+                finalize_compatibility=finalize_compatibility,
                 compile_config=resolve_compile_config(export_cfg),
             )

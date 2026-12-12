@@ -14,6 +14,7 @@
 
 """Saved decoder manifests execute real static Circle graphs without a checkpoint."""
 
+import copy
 import json
 import shutil
 import tempfile
@@ -383,6 +384,112 @@ class TestGemma4TextPipeline(unittest.TestCase):
                 document.save(path)
                 with self.assertRaisesRegex(ValueError, "input contracts"):
                     load_gemma4_text_pipeline(root)
+
+    def _load_manifest_variant(self, manifest):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for artifact in self.root.glob("*.circle"):
+                shutil.copyfile(artifact, root / artifact.name)
+            (root / "text_pipeline.json").write_text(json.dumps(manifest))
+            return load_gemma4_text_pipeline(root)
+
+    def _matching_schema4(self):
+        manifest = copy.deepcopy(self.manifest)
+        manifest.update(
+            schema_version=4,
+            finalize_compatibility="approximate",
+            finalize_is_approximate=False,
+        )
+        for layer in manifest["layers"]:
+            layer.update(
+                prefill_attention_mask="additive",
+                prefill_attention_layout="unrolled",
+                decode_attention_layout="unrolled",
+            )
+        return manifest
+
+    def test_matching_layout_approximate_policy_is_not_a_substitution(self):
+        pipeline = self._load_manifest_variant(self._matching_schema4())
+        self.assertEqual(pipeline.finalize_compatibility, "approximate")
+        self.assertTrue(pipeline.finalize_supported)
+        self.assertFalse(pipeline.finalize_is_approximate)
+        self.assertIs(pipeline.finalize_layers[0], pipeline.decode_layers[1])
+
+    def test_approximate_policy_cannot_rescue_unsupported_manifest(self):
+        manifest = self._matching_schema4()
+        manifest.update(
+            finalize_supported=False, finalize_unsupported_reason="Unsupported observer"
+        )
+        pipeline = self._load_manifest_variant(manifest)
+        self.assertFalse(pipeline.finalize_supported)
+        self.assertFalse(pipeline.finalize_is_approximate)
+        self.assertEqual(pipeline.finalize_unsupported_reason, "Unsupported observer")
+
+    def test_malformed_finalize_policy_metadata_rejects(self):
+        for key, value, message, exception in (
+            ("finalize_compatibility", "future", "strict.*approximate", ValueError),
+            ("finalize_compatibility", True, "must be a string", TypeError),
+            ("finalize_compatibility", None, "must be a string", TypeError),
+            ("finalize_compatibility", 1, "must be a string", TypeError),
+            ("finalize_is_approximate", "false", "explicit boolean", ValueError),
+            ("finalize_is_approximate", True, "Contradictory", ValueError),
+        ):
+            with self.subTest(key=key, value=value):
+                manifest = self._matching_schema4()
+                manifest[key] = value
+                with self.assertRaisesRegex(exception, message):
+                    self._load_manifest_variant(manifest)
+        for key in ("finalize_compatibility", "finalize_is_approximate"):
+            manifest = self._matching_schema4()
+            del manifest[key]
+            with self.subTest(missing=key), self.assertRaises((TypeError, ValueError)):
+                self._load_manifest_variant(manifest)
+        manifest = self._matching_schema4()
+        manifest.update(finalize_supported=False, finalize_is_approximate=True)
+        with self.assertRaisesRegex(ValueError, "Contradictory"):
+            self._load_manifest_variant(manifest)
+
+    def test_schema4_layout_metadata_is_validated_against_artifacts(self):
+        for prefill, decode, mask, message in (
+            ("future", "unrolled", "additive", "layout metadata"),
+            ("sdpa", "unrolled", "additive", "layout and mask"),
+            ("unrolled", "sdpa", "additive", "artifact and attention layout"),
+        ):
+            with self.subTest(prefill=prefill, decode=decode):
+                manifest = self._matching_schema4()
+                manifest["layers"][-1].update(
+                    prefill_attention_layout=prefill,
+                    decode_attention_layout=decode,
+                    prefill_attention_mask=mask,
+                )
+                with self.assertRaisesRegex(ValueError, message):
+                    self._load_manifest_variant(manifest)
+
+    def test_legacy_schemas_cannot_opt_in_to_approximate(self):
+        for version in (1, 2, 3):
+            for metadata in (
+                {"finalize_compatibility": "approximate"},
+                {"finalize_compatibility": "strict", "finalize_is_approximate": True},
+            ):
+                with self.subTest(version=version, metadata=metadata):
+                    manifest = copy.deepcopy(self.manifest)
+                    manifest.update(schema_version=version, **metadata)
+                    if version == 1:
+                        manifest.update(
+                            decode_kv_policy="full_capacity_v1",
+                            finalize_contract="shared_consumer_decode_alias_v1",
+                        )
+                    with self.assertRaisesRegex(ValueError, "Legacy.*strict"):
+                        self._load_manifest_variant(manifest)
+        for version in (2, 3):
+            manifest = copy.deepcopy(self.manifest)
+            manifest["schema_version"] = version
+            for key in ("finalize_compatibility", "finalize_is_approximate"):
+                manifest.pop(key, None)
+            pipeline = self._load_manifest_variant(manifest)
+            self.assertEqual(pipeline.finalize_compatibility, "strict")
+            self.assertTrue(pipeline.finalize_supported)
+            self.assertFalse(pipeline.finalize_is_approximate)
 
     def test_missing_or_incompatible_manifests_reject(self):
         with tempfile.TemporaryDirectory() as tmp:
