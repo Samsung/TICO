@@ -37,9 +37,6 @@ from tico.circle.runtime import (
 )
 from tico.circle.runtime.kernels import quantize as quantize_kernels
 from tico.circle.runtime.quantization import dequantize_array, quantize_array
-from tico.quantization.recipes.debug.wrapper_smoke.cases.qwen3_vl import (
-    _text_static_decoder_sample,
-)
 from tico.quantization.wrapq.utils.version import has_transformers_for
 from tico.quantization.wrapq.wrappers.qwen_vl.export_adapters import (
     Qwen3VLMultimodalEmbeddingExportAdapter,
@@ -319,6 +316,7 @@ class QwenMultimodalEmbeddingIntegrationTest(unittest.TestCase):
 
     @torch.no_grad()
     def test_native_multimodal_output_to_actual_prefill_input_grid(self):
+        rng_state = torch.get_rng_state()
         ids = torch.tensor([[15, 0, 14, 14, 14, 14, 2, 0]])
         # Binary-exact visual samples avoid CPU-dependent linspace rounding at
         # this rounding-sensitive decoder handoff. Halfway values are covered
@@ -334,9 +332,20 @@ class QwenMultimodalEmbeddingIntegrationTest(unittest.TestCase):
                     if rotation
                     else native
                 )
-                sample = _text_static_decoder_sample(
-                    fixture.decoder, batch_size=1, query_len=8, key_len=8, mask_rank=4
+                # Position zero supplies an exact identity rotary context. This
+                # handoff fixture must not inherit random rotations from the
+                # caller's RNG and cross unrelated decoder quantization thresholds.
+                attention = fixture.decoder.self_attn.wrapped
+                rope_shape = (ids.shape[0], ids.shape[1], attention.head_dim)
+                position_embeddings = (
+                    torch.ones(rope_shape, dtype=torch.float32),
+                    torch.zeros(rope_shape, dtype=torch.float32),
                 )
+                attention_mask = torch.full(
+                    (ids.shape[0], 1, ids.shape[1], ids.shape[1]),
+                    float(attention.qcfg.attention_mask_fill_value),
+                    dtype=torch.float32,
+                ).triu_(1)
                 prefill = fixture.decoder.as_export_module(
                     "prefill", return_kv=False
                 ).eval()
@@ -345,8 +354,8 @@ class QwenMultimodalEmbeddingIntegrationTest(unittest.TestCase):
                     prefill,
                     (
                         torch.from_numpy(decoded),
-                        sample.kwargs["attention_mask"],
-                        sample.kwargs["position_embeddings"],
+                        attention_mask,
+                        position_embeddings,
                     ),
                     path,
                     config=tico.CompileConfigV1(preserve_embedding_quantization=True),
@@ -374,10 +383,8 @@ class QwenMultimodalEmbeddingIntegrationTest(unittest.TestCase):
                 )
                 consumer_float = dequantize_array(codes, hidden)
                 self.assertTrue(np.any(consumer_float[0, 2:6] != decoded[0, 2:6]))
-                inputs = [consumer_float, sample.kwargs["attention_mask"].numpy()]
-                inputs.extend(
-                    value.numpy() for value in sample.kwargs["position_embeddings"]
-                )
+                inputs = [consumer_float, attention_mask.numpy()]
+                inputs.extend(value.numpy() for value in position_embeddings)
                 # The decoder remains a quantized arithmetic graph. Its fake
                 # mode verifies the separate consumer path, not native NPU math.
                 result = consumer.run(inputs, mode=ExecutionMode.FAKE_QUANTIZE).outputs[
@@ -387,8 +394,8 @@ class QwenMultimodalEmbeddingIntegrationTest(unittest.TestCase):
                 self.assertTrue(np.all(np.isfinite(result)))
                 eager_consumer = prefill(
                     torch.from_numpy(consumer_float),
-                    sample.kwargs["attention_mask"],
-                    sample.kwargs["position_embeddings"],
+                    attention_mask,
+                    position_embeddings,
                 ).numpy()
                 np.testing.assert_array_equal(result, eager_consumer)
                 with self.assertRaises(UnsupportedCircleOperatorError):
@@ -408,6 +415,7 @@ class QwenMultimodalEmbeddingIntegrationTest(unittest.TestCase):
                         ),
                         mode=ExecutionMode.NATIVE,
                     )
+        torch.testing.assert_close(torch.get_rng_state(), rng_state, rtol=0, atol=0)
 
 
 if __name__ == "__main__":
