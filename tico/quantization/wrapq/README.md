@@ -60,6 +60,20 @@ calibrate the model again.
 per-channel inputs and parameters. Mutating an input after collection does not
 change saved statistics; resetting the observer does not modify the observed tensor.
 
+MinMax, EMA and batch MSE range collection retains the allocated range-buffer
+dtype for scalar and per-channel statistics; dataset MSE applies the same rule.
+With PyTorch's default FP32 dtype, fresh observers use FP32 ranges even when
+source parameters or activations are FP16, BF16 or FP64. Reductions run on the
+observation device, then their extrema are converted to the range storage dtype
+before merging or EMA arithmetic.
+Calibrated grids therefore use FP32 with fresh observers, preserving the scale
+floor and supporting per-channel fake quantization on CPU. Explicit observer
+dtype moves still select storage precision; imported and already frozen grids
+retain their supplied precision and existing execution constraints. This does
+not add support for changing a prepared model's floating-point dtype.
+Non-finite ranges, including overflow when narrowing to the storage dtype, are not
+repaired by later batches: active affine quantization rejects them when freezing.
+
 Resetting an affine observer clears both its ranges and its recorded channel
 extent. A new calibration cycle may therefore use a different per-channel size;
 rank and channel extent must still agree within each cycle. Reset preserves buffer

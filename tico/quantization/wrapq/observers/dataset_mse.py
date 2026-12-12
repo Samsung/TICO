@@ -22,7 +22,6 @@ from tico.quantization.wrapq.dtypes import DType, UINT8
 from tico.quantization.wrapq.observers.affine_base import AffineObserverBase
 from tico.quantization.wrapq.observers.base import CollectionStep, ObserverNotReadyError
 from tico.quantization.wrapq.qscheme import QScheme
-from tico.quantization.wrapq.utils.reduce_utils import channelwise_minmax
 
 
 class DatasetMSEObserver(AffineObserverBase):
@@ -147,12 +146,9 @@ class DatasetMSEObserver(AffineObserverBase):
         assert self.active_collection_step is not None
         self._align_collection_device(x.device)
         if self.active_collection_step.name == "range":
-            if self.channel_axis is None:
-                minimum, maximum = x.amin(), x.amax()
-            else:
-                minimum, maximum = channelwise_minmax(x, self.channel_axis)
-            self.min_val = torch.minimum(self.min_val, minimum.to(self.min_val))
-            self.max_val = torch.maximum(self.max_val, maximum.to(self.max_val))
+            minimum, maximum = self._reduce_minmax(x)
+            self.min_val = torch.minimum(self.min_val, minimum)
+            self.max_val = torch.maximum(self.max_val, maximum)
         else:
             self._check_candidate_policy()
             self._accumulate_error(x)
