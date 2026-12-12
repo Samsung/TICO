@@ -961,6 +961,14 @@ extension follows those observers before Conv2d. Both use the original module's
 boundary policy, retaining the existing quantization sites and frozen grids.
 Nonzero boundary copies lower through slices and concatenation so Circle export
 preserves those activation domains through the padding operations.
+It accepts both unbatched `[C, D, H, W]` and batched `[N, C, D, H, W]`
+inputs in every mode, including the full-patch optimization. Input and output
+observers see the caller-visible rank; the decomposition alone inserts and
+removes a singleton batch dimension. Per-channel boundary overrides therefore
+use channel axis 0 for unbatched inputs or 1 for batched inputs, while
+intermediate observers retain the decomposition's batched shapes and axes.
+The wrapper does not remap a configured observer axis when input rank changes.
+The existing Circle per-channel activation export limitation still applies.
 
 For unregistered module types, `strict_wrap` controls whether unsupported wrapping
 boundaries raise an error or allow the existing recursive traversal to continue.

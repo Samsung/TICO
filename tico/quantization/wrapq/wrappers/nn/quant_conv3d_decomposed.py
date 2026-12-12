@@ -34,9 +34,9 @@ class QuantConv3dDecomposed(QuantModuleBase):
     """
     Quantization wrapper for nn.Conv3d with decomposition to Conv2d.
 
-    This class decomposes Conv3d into multiple Conv2d operations to ensure
-    all computations remain quantized. The decomposition follows the slice + Conv2d + Add
-    approach, avoiding graph passes that introduce floating-point operations.
+    This class decomposes Conv3d into temporal slices, Conv2d operations and
+    accumulation, with explicit fake-quantization sites for their intermediate
+    results. Circle export uses the shared quantization and legalization passes.
 
     Quantization:
     - Per-channel weight quantization (asymmetric)
@@ -382,17 +382,36 @@ class QuantConv3dDecomposed(QuantModuleBase):
         return conv_out_q
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Preserve native rank at observers and batch only the decomposition."""
+        if x.ndim not in (4, 5):
+            raise RuntimeError(
+                "Expected 4D (unbatched) or 5D (batched) input to conv3d, "
+                f"but got input of size: {list(x.shape)}"
+            )
+        unbatched = x.ndim == 4
+        C_in = x.shape[-4]
+        C_in_weight = self.module.weight.shape[1]
+        groups = self.module.groups
+        if C_in != C_in_weight * groups:
+            raise RuntimeError(
+                f"Channels mismatch: input C={C_in}, weight C/groups={C_in_weight}, groups={groups}"
+            )
+        x_q = self._fq(x, self.obs_act_in)
+        result = self._forward_batched(x_q.unsqueeze(0) if unbatched else x_q)
+        if unbatched:
+            result = result.squeeze(0)
+        return self._fq(result, self.obs_act_out)
+
+    def _forward_batched(self, x_q: torch.Tensor) -> torch.Tensor:
         """
-        Forward pass with quantized Conv3d decomposition.
+        Compute Conv3d on a normalized 5D input between boundary observers.
 
         The decomposed path performs:
-        1. Input activation fake quantization.
-        2. Explicit temporal padding if needed.
-        3. Input slicing for each temporal kernel position.
-        4. Conv2d over each temporal slice.
-        5. Quantized accumulation of Conv2d outputs.
-        6. Bias addition if present.
-        7. Output activation fake quantization.
+        1. Explicit temporal padding if needed.
+        2. Input slicing for each temporal kernel position.
+        3. Conv2d over each temporal slice.
+        4. Quantized accumulation of Conv2d outputs.
+        5. Bias addition if present.
 
         Special case optimization:
         When kernel_size = input_size, stride = kernel_size,
@@ -400,18 +419,14 @@ class QuantConv3dDecomposed(QuantModuleBase):
         the Conv3d operation reduces to matrix multiplication and is handled
         with a more efficient direct approach.
 
-        All intermediate tensors are quantized to ensure integer-only computation.
+        Input slices, Conv2d outputs and temporal accumulations retain their
+        dedicated fake-quantization sites.
         """
-        N, C_in, T_in, H_in, W_in = x.shape
-        C_out, C_in_weight, kT, kH, kW = self.module.weight.shape
+        N, _, T_in, H_in, W_in = x_q.shape
+        C_out, _, kT, kH, kW = self.module.weight.shape
         sT, sH, sW = self.module.stride
         dT, dH, dW = self.module.dilation
         groups = self.module.groups
-
-        if C_in != C_in_weight * groups:
-            raise RuntimeError(
-                f"Channels mismatch: input C={C_in}, weight C/groups={C_in_weight}, groups={groups}"
-            )
 
         # Parse padding into explicit per-side values.
         (
@@ -431,9 +446,6 @@ class QuantConv3dDecomposed(QuantModuleBase):
             and pad_w_left == 0
             and pad_w_right == 0
         )
-
-        # Quantize input activation.
-        x_q = self._fq(x, self.obs_act_in)
 
         # Get quantized weight.
         w = self.module.weight
@@ -471,9 +483,7 @@ class QuantConv3dDecomposed(QuantModuleBase):
             # Reshape output: (1, C_out, N*C_in, 1) -> (N, C_out, 1, 1, 1)
             result = conv2d_result.reshape(N, C_out, 1, 1, 1)
 
-            # Quantize output activation
-            result_q = self._fq(result, self.obs_act_out)
-            return result_q
+            return result
 
         # Normal case: Conv3d is decomposed into Conv2d and Add operations.
         T_padded = T_in + pad_t_front + pad_t_back
@@ -558,9 +568,7 @@ class QuantConv3dDecomposed(QuantModuleBase):
         unsqueezed = [t.unsqueeze(2) for t in temporal_outputs]
         stacked = torch.cat(unsqueezed, dim=2)  # (N, C_out, T_out, H_out, W_out)
 
-        # Quantize output activation.
-        stacked_q = self._fq(stacked, self.obs_act_out)
-        return stacked_q
+        return stacked
 
     def _all_observers(self):
         """Return all observers for this module."""
