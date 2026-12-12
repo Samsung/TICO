@@ -81,29 +81,51 @@ def _conv2d_with_string_padding(
     )
 
 
-# Note that an operator assumes input tensor has NHWC format.
+def _resize_nearest_neighbor_output_shape(
+    input_: torch.Tensor, size: List[int]
+) -> tuple[int, int, int, int]:
+    """Apply the same NHWC and spatial-size contract in eager and fake execution."""
+    if input_.dim() != 4:
+        raise RuntimeError(
+            "ResizeNearestNeighbor expects a rank-4 NHWC input, "
+            f"but received rank {input_.dim()}."
+        )
+    if len(size) != 2:
+        raise RuntimeError(
+            "ResizeNearestNeighbor output size must contain exactly two values, "
+            f"but received {size}."
+        )
+    if size[0] <= 0 or size[1] <= 0:
+        raise RuntimeError(
+            "ResizeNearestNeighbor output dimensions must be positive, "
+            f"but received {size}."
+        )
+    if any(extent <= 0 for extent in input_.shape[1:]):
+        raise RuntimeError(
+            "ResizeNearestNeighbor input spatial and channel dimensions must be "
+            f"positive, but received {tuple(input_.shape)}."
+        )
+    return input_.shape[0], size[0], size[1], input_.shape[3]
+
+
 def CircleResizeNearestNeighbor():
+    """Register NHWC nearest resize with a spatial-only [height, width] size."""
+
     @custom_op("circle_custom::resize_nearest_neighbor", mutates_args=())
     def resize_nearest_neighbor(input_: torch.Tensor, size: List[int]) -> torch.Tensor:
-        input_size = input_.size()
-        H = input_size[1]
-        W = input_size[2]
-        H_scale_factor = size[1] / H
-        W_scale_factor = size[2] / W
-        if H_scale_factor != W_scale_factor:
-            raise RuntimeError("Scale factor of H and W should be same.")
+        output_shape = _resize_nearest_neighbor_output_shape(input_, size)
         permuted = torch.permute(input_, [0, 3, 1, 2])
+        # Explicit sizes match the serializer's asymmetric coordinate convention
+        # (alignCorners=False, halfPixelCenters=False), including unequal ratios.
         resized = torch.nn.functional.interpolate(
-            permuted, scale_factor=H_scale_factor, mode="nearest"
+            permuted, size=output_shape[1:3], mode="nearest"
         )
-        return torch.permute(resized, [0, 2, 3, 1])
+        # Match fake metadata even when lowering supplies a permuted input view.
+        return torch.permute(resized, [0, 2, 3, 1]).contiguous()
 
     @register_fake("circle_custom::resize_nearest_neighbor")
-    def _(input_: torch.Tensor, size: List[int]):
-        shape = list(input_.size())
-        new_shape = [shape[0]] + list(size) + [shape[3]]
-        result = torch.empty(new_shape, dtype=input_.dtype)
-        return result
+    def _(input_: torch.Tensor, size: List[int]) -> torch.Tensor:
+        return input_.new_empty(_resize_nearest_neighbor_output_shape(input_, size))
 
 
 def _normalize_resize_bilinear_size(size: List[int]) -> tuple[int, int]:

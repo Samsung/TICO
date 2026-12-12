@@ -61,30 +61,98 @@ class TestRegisterCustomOp(unittest.TestCase):
             self.assertEqual(output.shape, inputs[0].shape)
             self.assertEqual(output.dtype, inputs[0].dtype)
 
-    def test_circle_resize_nearest_neighbor_basic(self):
-        """Test CircleResizeNearestNeighbor basic functionality"""
-        input_tensor = torch.randn(1, 32, 32, 3)
-        size = [1, 64, 64, 3]
+    def test_circle_resize_nearest_neighbor_values(self):
+        """Use spatial sizes and resize each NHWC axis independently."""
+        for dtype in (torch.float32, torch.float64, torch.float16, torch.uint8):
+            input_tensor = torch.arange(24).reshape(2, 2, 3, 2).to(dtype)
+            original = input_tensor.clone()
+            for height, width in ((4, 6), (4, 9), (1, 2), (3, 5), (1, 1)):
+                with self.subTest(dtype=dtype, size=(height, width)):
+                    # With both Circle coordinate flags false, output index i
+                    # samples floor(i * input_extent / output_extent).
+                    rows = torch.arange(height) * 2 // height
+                    columns = torch.arange(width) * 3 // width
+                    expected = input_tensor[:, rows][:, :, columns]
+                    result = torch.ops.circle_custom.resize_nearest_neighbor(
+                        input_tensor, [height, width]
+                    )
+                    self.assertEqual(result.shape, (2, height, width, 2))
+                    self.assertEqual(result.dtype, input_tensor.dtype)
+                    self.assertEqual(result.device, input_tensor.device)
+                    torch.testing.assert_close(result, expected, rtol=0, atol=0)
+                    torch.testing.assert_close(input_tensor, original, rtol=0, atol=0)
 
-        result = torch.ops.circle_custom.resize_nearest_neighbor(input_tensor, size)
+    def test_circle_resize_nearest_neighbor_strided_input_metadata(self):
+        """Lowered NCHW-to-NHWC views have the same eager and fake metadata."""
+        source = torch.arange(24, dtype=torch.float32).reshape(1, 4, 2, 3)
+        source = source.permute(0, 2, 3, 1)
+        result = torch.ops.circle_custom.resize_nearest_neighbor(source, [4, 9])
+        self.assertTrue(result.is_contiguous())
+        expected = source.repeat_interleave(2, dim=1).repeat_interleave(3, dim=2)
+        torch.testing.assert_close(result, expected, rtol=0, atol=0)
+        torch.library.opcheck(
+            torch.ops.circle_custom.resize_nearest_neighbor.default,
+            (source, [4, 9]),
+            test_utils=("test_faketensor",),
+        )
 
-        # Check output shape
-        self.assertEqual(result.shape, torch.Size(size))
+    def test_circle_resize_nearest_neighbor_empty_batch(self):
+        """An empty batch remains valid when spatial and channel extents are positive."""
+        from torch._subclasses.fake_tensor import FakeTensorMode
 
-        # Check that scale factors are equal
-        H_scale_factor = size[1] / input_tensor.size(1)
-        W_scale_factor = size[2] / input_tensor.size(2)
-        self.assertEqual(H_scale_factor, W_scale_factor)
+        source = torch.empty(0, 2, 3, 4)
+        result = torch.ops.circle_custom.resize_nearest_neighbor(source, [4, 9])
+        self.assertEqual(result.shape, (0, 4, 9, 4))
+        self.assertEqual(result.dtype, source.dtype)
+        with FakeTensorMode():
+            fake = torch.ops.circle_custom.resize_nearest_neighbor(
+                torch.empty(source.shape, dtype=source.dtype), [4, 9]
+            )
+            self.assertEqual(fake.shape, result.shape)
+            self.assertEqual(fake.dtype, result.dtype)
 
-    def test_circle_resize_nearest_neighbor_unequal_scale_factors(self):
-        """Test CircleResizeNearestNeighbor with unequal scale factors"""
-        input_tensor = torch.randn(1, 32, 32, 3)
-        size = [1, 64, 48, 3]  # Unequal scale factors
+    def test_circle_resize_nearest_neighbor_fake_metadata(self):
+        """Fake execution preserves batch, channels, dtype and device."""
+        from torch._subclasses.fake_tensor import FakeTensorMode
 
-        with self.assertRaises(RuntimeError) as context:
-            torch.ops.circle_custom.resize_nearest_neighbor(input_tensor, size)
+        with FakeTensorMode():
+            for device in ("cpu", "meta"):
+                with self.subTest(device=device):
+                    source = torch.empty(2, 2, 3, 4, dtype=torch.float64, device=device)
+                    result = torch.ops.circle_custom.resize_nearest_neighbor(
+                        source, [4, 9]
+                    )
+                    self.assertEqual(result.shape, (2, 4, 9, 4))
+                    self.assertEqual(result.dtype, source.dtype)
+                    self.assertEqual(result.device, source.device)
+                    self.assertIsNot(result, source)
 
-        self.assertIn("Scale factor of H and W should be same", str(context.exception))
+    def test_circle_resize_nearest_neighbor_rejects_invalid_contracts(self):
+        """Eager and fake execution reject invalid rank and spatial sizes alike."""
+        from torch._subclasses.fake_tensor import FakeTensorMode
+
+        cases = [
+            ((2, 3, 1), [4, 6], "rank-4 NHWC"),
+            ((1, 2, 3, 1), [], "exactly two"),
+            ((1, 2, 3, 1), [4], "exactly two"),
+            ((1, 2, 3, 1), [1, 4, 6, 1], "exactly two"),
+            ((1, 2, 3, 1), [0, 6], "positive"),
+            ((1, 2, 3, 1), [4, -1], "positive"),
+            ((1, 0, 3, 2), [4, 6], "input spatial and channel dimensions"),
+            ((1, 2, 0, 2), [4, 6], "input spatial and channel dimensions"),
+            ((1, 2, 3, 0), [4, 6], "input spatial and channel dimensions"),
+        ]
+        for shape, size, message in cases:
+            with self.subTest(shape=shape, size=size):
+                with self.assertRaisesRegex(RuntimeError, message):
+                    torch.ops.circle_custom.resize_nearest_neighbor(
+                        torch.empty(shape), size
+                    )
+                with FakeTensorMode():
+                    with self.assertRaisesRegex(RuntimeError, message):
+                        torch.ops.circle_custom.resize_nearest_neighbor(
+                            torch.empty(shape), size
+                        )
 
     def test_circle_conv2d_with_defaults(self):
         """Test CircleConv2d with default parameters"""
