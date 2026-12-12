@@ -68,8 +68,8 @@ observation device, then their extrema are converted to the range storage dtype
 before merging or EMA arithmetic.
 Calibrated grids therefore use FP32 with fresh observers, preserving the scale
 floor and supporting per-channel fake quantization on CPU. Explicit observer
-dtype moves still select storage precision; imported and already frozen grids
-retain their supplied precision and existing execution constraints. This does
+dtype moves retain each observer's existing storage policy; imported and already
+frozen grids retain their supplied precision and existing execution constraints. This does
 not add support for changing a prepared model's floating-point dtype.
 Non-finite ranges, including overflow when narrowing to the storage dtype, are not
 repaired by later batches: active affine quantization rejects them when freezing.
