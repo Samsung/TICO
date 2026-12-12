@@ -948,9 +948,14 @@ dynamic during export. The same `normalized_shape` determines the reduction axes
 
 `QuantEmbedding` and Gemma4's scaled word embedding share effective-weight
 handling. Without `max_norm`, the table remains a static observation source.
-With `max_norm`, each calibration call first observes a full normalized copy,
-including unvisited vocabulary and padding rows, then runs the native lookup on
-the original parameter. Native access-only mutation and tied-weight behavior are
+With `max_norm`, calibration first observes a full normalized copy when the
+current weight collection needs numerical values, including unvisited vocabulary
+and padding rows, then runs the native lookup on the original parameter. Shape-only
+delivery uses the original table without normalizing or copying it; stateless,
+disabled, authoritative and settled observers retain lifecycle and shape checks.
+Collection remains independent of fake quantization: manually enabled affine
+collection still observes normalized values when fake quantization is disabled.
+Native access-only mutation and tied-weight behavior are
 preserved in floating and calibration modes; preparation never normalizes the
 original table. Weight collection is runtime work because even finite-precision
 nonzero-norm normalization can drift on repeated access. Weight-only policies

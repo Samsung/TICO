@@ -155,7 +155,14 @@ class QuantEmbeddingBase(QuantModuleBase):
         elif self._mode is Mode.CALIB and max_norm is not None:
             # Observe before native lookup mutates accessed rows. A full table
             # gives unvisited vocabulary rows the same effective-weight domain.
-            self._fq(self._effective_embedding_weight(), observer, site="weight")
+            # Shape-only delivery can borrow the original table without copying
+            # or normalizing it, while retaining all observer lifecycle gates.
+            observed_weight = (
+                self._effective_embedding_weight()
+                if observer._needs_observation_values
+                else weight
+            )
+            self._fq(observed_weight, observer, site="weight")
         return F.embedding(
             input_ids,
             weight,
