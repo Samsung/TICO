@@ -22,6 +22,7 @@ own quantized tensor compute, including PLE projection/combine stages. Initial
 prefill can produce separate prefix and last-valid-token suffix layer ranges.
 """
 
+import warnings
 from dataclasses import dataclass
 from typing import Any, cast, Optional, TYPE_CHECKING, TypedDict
 
@@ -76,8 +77,11 @@ from tico.quantization.wrapq.wrappers.gemma4.static_vision_profile import (
 from tico.quantization.wrapq.wrappers.gemma4.utils import (
     assert_gemma4_dense_no_moe,
     build_decode_attention_mask,
+    FinalizeCompatibility,
     gemma4_decode_capacity,
+    gemma4_finalize_is_approximate,
     gemma4_layer_type_head_dim,
+    resolve_gemma4_finalize_compatibility,
     resolve_gemma4_shared_kv_suffix,
     StaticGemma4Layout,
     validate_gemma4_compact_decode_quantization,
@@ -408,10 +412,16 @@ class StaticGemma4RuntimeConfig:
     rope: RopeConvention = "pre_negated_sin"
     last_token_only_prefill: bool = False
     ple_prefill_split: bool = False
+    finalize_compatibility: Optional[FinalizeCompatibility | str] = None
     text_artifacts: Optional[str] = None
     decode_kv_policy: Optional[str] = None
 
     def __post_init__(self) -> None:
+        if self.finalize_compatibility is not None:
+            self.finalize_compatibility = resolve_gemma4_finalize_compatibility(
+                self.finalize_compatibility,
+                field_name="debug.static_gemma4_runtime.finalize_compatibility",
+            )
         if self.decode_kv_policy not in (
             None,
             "compact_sliding_v1",
@@ -442,6 +452,7 @@ class StaticGemma4Runtime:
         rope: RopeConvention = "pre_negated_sin",
         last_token_only_prefill: bool = False,
         ple_prefill_split: bool = False,
+        finalize_compatibility: Optional[FinalizeCompatibility | str] = None,
         text_artifacts: Optional[str] = None,
         decode_kv_policy: Optional[str] = None,
         quantized_model: Optional[nn.Module] = None,
@@ -454,6 +465,17 @@ class StaticGemma4Runtime:
         a wrapper whose RoPE convention differs from ``rope``.
         """
         layout.validate()
+        self._requested_finalize_compatibility = (
+            None
+            if finalize_compatibility is None
+            else resolve_gemma4_finalize_compatibility(
+                finalize_compatibility, field_name="finalize_compatibility"
+            )
+        )
+        self.finalize_compatibility = (
+            self._requested_finalize_compatibility or FinalizeCompatibility.STRICT
+        )
+        self._approximate_finalize_warned = False
         if type(last_token_only_prefill) is not bool:
             raise ValueError("last_token_only_prefill must be a boolean.")
         if type(ple_prefill_split) is not bool:
@@ -652,6 +674,15 @@ class StaticGemma4Runtime:
                 self, "_requested_decode_kv_policy", None
             ),
         )
+        requested_policy = getattr(self, "_requested_finalize_compatibility", None)
+        if (
+            requested_policy is not None
+            and requested_policy != pipeline.finalize_compatibility
+        ):
+            raise ValueError(
+                "Runtime finalize_compatibility conflicts with the saved Gemma4 "
+                "text pipeline policy; the exported manifest is authoritative."
+            )
         if (
             pipeline.suffix_start != self.shared_kv_suffix_start
             or pipeline.producer_indices != self.shared_kv_producers
@@ -682,6 +713,7 @@ class StaticGemma4Runtime:
                 or spec["sliding_window"] != attention.sliding_window
             ):
                 raise ValueError("Gemma4 text pipeline attention geometry mismatch.")
+        self.finalize_compatibility = pipeline.finalize_compatibility
         self.decode_kv_policy = pipeline.decode_kv_policy
         self.prefill_layers = nn.ModuleList(pipeline.prefill_layers)
         self.decode_layers = nn.ModuleList(pipeline.decode_layers)
@@ -809,10 +841,39 @@ class StaticGemma4Runtime:
             return
         validate_gemma4_single_token_quantization(
             self.prefill_layers[self.shared_kv_suffix_start :],
+            finalize_compatibility=getattr(
+                self, "finalize_compatibility", FinalizeCompatibility.STRICT
+            ),
             per_layer_input_observer=getattr(
                 self.text_model, "obs_per_layer_inputs", None
             ),
         )
+
+    def _warn_approximate_finalize(self) -> None:
+        """Report an actual attention substitution once per runtime instance."""
+        if getattr(self, "_approximate_finalize_warned", False):
+            return
+        pipeline = getattr(self, "_text_pipeline", None)
+        approximate = (
+            pipeline.finalize_is_approximate
+            if pipeline is not None
+            else gemma4_finalize_is_approximate(
+                self.prefill_layers[self.shared_kv_suffix_start :],
+                finalize_compatibility=getattr(
+                    self, "finalize_compatibility", FinalizeCompatibility.STRICT
+                ),
+            )
+        )
+        if approximate:
+            warnings.warn(
+                "Gemma4 approximate finalize substitutes unrolled Q=1 attention "
+                "for SDPA prefill in the shared-KV suffix. Numerical equivalence "
+                "is not guaranteed; deployment accuracy must be independently "
+                "evaluated.",
+                RuntimeWarning,
+                stacklevel=3,
+            )
+            self._approximate_finalize_warned = True
 
     def _get_split_ple_stages(
         self,
@@ -1349,6 +1410,8 @@ class StaticGemma4Runtime:
             )
             for index in range(boundary)
         ]
+        if boundary < len(self.prefill_layers):
+            self._warn_approximate_finalize()
         self.layer_caches = self._allocate_empty_cache(
             hidden_states.shape[0], hidden_states.dtype
         )
@@ -2654,6 +2717,7 @@ def run_static_gemma4_runtime(cfg: StaticGemma4RuntimeConfig) -> None:
         rope=cfg.rope,
         last_token_only_prefill=cfg.last_token_only_prefill,
         ple_prefill_split=cfg.ple_prefill_split,
+        finalize_compatibility=cfg.finalize_compatibility,
         text_artifacts=cfg.text_artifacts,
         decode_kv_policy=cfg.decode_kv_policy,
         vision_profile=vision_profile,

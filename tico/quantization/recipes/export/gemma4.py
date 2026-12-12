@@ -70,9 +70,12 @@ from tico.quantization.wrapq.wrappers.gemma4.static_vision_profile import (
 )
 from tico.quantization.wrapq.wrappers.gemma4.utils import (
     assert_gemma4_dense_no_moe,
+    FinalizeCompatibility,
     gemma4_decode_capacity,
+    gemma4_finalize_is_approximate,
     gemma4_finalize_layout_issue,
     gemma4_single_token_quantization_supported,
+    resolve_gemma4_finalize_compatibility,
     resolve_gemma4_shared_kv_suffix,
     validate_gemma4_compact_decode_quantization,
 )
@@ -1199,6 +1202,7 @@ def _gemma4_text_pipeline_manifest(
     max_seq_len: int,
     artifact_tag: str,
     decode_kv_policy: str = "compact_sliding_v1",
+    finalize_compatibility: str = FinalizeCompatibility.STRICT,
 ) -> dict[str, Any]:
     """Describe the existing Q=1 consumer graph as a prefill-finalize alias.
 
@@ -1214,12 +1218,18 @@ def _gemma4_text_pipeline_manifest(
         "full_capacity_v1",
     }:
         raise ValueError("Unsupported Gemma4 export.decode_kv_policy.")
+    policy = resolve_gemma4_finalize_compatibility(
+        finalize_compatibility, field_name="export.finalize_compatibility"
+    )
     compact = decode_kv_policy == "compact_sliding_v1"
     boundary, producers = resolve_gemma4_shared_kv_suffix(qtext.layers)
-    finalize_layout_issue = gemma4_finalize_layout_issue(qtext.layers[boundary:])
+    finalize_layout_issue = gemma4_finalize_layout_issue(
+        qtext.layers[boundary:], finalize_compatibility=policy
+    )
     finalize_supported = gemma4_single_token_quantization_supported(
         qtext.layers[boundary:],
         per_layer_input_observer=getattr(qtext, "obs_per_layer_inputs", None),
+        finalize_compatibility=policy,
     )
     layers = []
     for index, layer in enumerate(qtext.layers):
@@ -1259,16 +1269,31 @@ def _gemma4_text_pipeline_manifest(
                 ),
             }
         )
+        if policy is FinalizeCompatibility.APPROXIMATE:
+            options = cast(QuantGemma4TextAttention, attention).attn_options
+            layers[-1].update(
+                prefill_attention_layout=options.export_layout("prefill"),
+                decode_attention_layout=options.export_layout("decode"),
+            )
     return {
         "schema_version": (
-            3
-            if any(layer["prefill_attention_mask"] == "causal" for layer in layers)
-            else 2
+            4
+            if policy is FinalizeCompatibility.APPROXIMATE
+            else (
+                3
+                if any(layer["prefill_attention_mask"] == "causal" for layer in layers)
+                else 2
+            )
         ),
         "model_family": "gemma4",
         "decode_kv_policy": decode_kv_policy,
         "finalize_contract": "shared_consumer_decode_alias_v2",
+        "finalize_compatibility": policy.value,
         "finalize_supported": finalize_supported,
+        "finalize_is_approximate": finalize_supported
+        and gemma4_finalize_is_approximate(
+            qtext.layers[boundary:], finalize_compatibility=policy
+        ),
         "finalize_unsupported_reason": (
             None
             if finalize_supported
@@ -1299,6 +1324,7 @@ def export_gemma4_per_layer(
     spatial_pooling: bool = True,
     ple_embedding_format: str = "auto",
     ple_prefill_split: bool = False,
+    finalize_compatibility: str = FinalizeCompatibility.STRICT,
     decode_kv_policy: str = "compact_sliding_v1",
     compile_config: CompileConfigBase | None = None,
 ) -> None:
@@ -1338,10 +1364,17 @@ def export_gemma4_per_layer(
     ``StaticGemma4Runtime``. ``decode_kv_policy="compact_sliding_v1"`` uses
     C=min(S,W) keys for causal sliding decode; ``"full_capacity_v1"`` retains
     the full key capacity for comparison and shape-dependent observer policies.
+    ``finalize_compatibility="approximate"`` explicitly permits SDPA prefill
+    consumers to reuse unrolled decode artifacts for finalize, subject to all
+    existing tensor and quantization contracts. It neither enables finalize
+    execution nor establishes deployment accuracy.
     """
     if max_seq_len < 1:
         raise ValueError(f"max_seq_len must be positive, got {max_seq_len}.")
 
+    finalize_compatibility = resolve_gemma4_finalize_compatibility(
+        finalize_compatibility, field_name="export.finalize_compatibility"
+    )
     if not isinstance(decode_kv_policy, str) or decode_kv_policy not in {
         "compact_sliding_v1",
         "full_capacity_v1",
@@ -1378,6 +1411,7 @@ def export_gemma4_per_layer(
             max_seq_len=max_seq_len,
             artifact_tag=artifact_tag,
             decode_kv_policy=decode_kv_policy,
+            finalize_compatibility=finalize_compatibility,
         )
         if prefill_decode
         else None

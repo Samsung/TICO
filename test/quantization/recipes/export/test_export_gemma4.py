@@ -1167,6 +1167,7 @@ class TestGemma4PerLayerExport(unittest.TestCase):
             spatial_pooling=True,
             ple_embedding_format="auto",
             ple_prefill_split=True,
+            finalize_compatibility="strict",
             compile_config=CompileConfigV1(),
         )
 

@@ -517,6 +517,8 @@ class TestStaticGemma4SplitPLE(unittest.TestCase):
                 decode_layers=replacement.decode_layers,
                 lm_head=replacement.lm_head,
                 finalize_supported=True,
+                finalize_compatibility="strict",
+                finalize_is_approximate=False,
                 decode_kv_policy="compact_sliding_v1",
                 decode_capacities=(3, 10, 3, 10),
             )

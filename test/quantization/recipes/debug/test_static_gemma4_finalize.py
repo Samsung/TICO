@@ -15,6 +15,7 @@
 """Small real Gemma4 regressions; no checkpoint, processor, accelerator or network."""
 
 import unittest
+import warnings
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest import mock
@@ -24,7 +25,10 @@ import torch
 from tico.quantization.config.ptq import PTQConfig
 from tico.quantization.config.specs import affine
 from tico.quantization.recipes.debug.export_regression import _state_contract
-from tico.quantization.recipes.debug.static_gemma4_runtime import StaticGemma4Runtime
+from tico.quantization.recipes.debug.static_gemma4_runtime import (
+    StaticGemma4Runtime,
+    StaticGemma4RuntimeConfig,
+)
 from tico.quantization.wrapq.dtypes import DType
 from tico.quantization.wrapq.wrappers.gemma4.export_adapters import (
     Gemma4MMFusionExportAdapter,
@@ -386,6 +390,122 @@ class TestStaticGemma4Finalize(unittest.TestCase):
                     repeated = runtime.prefill(batch, last_token_only=False)
                 torch.testing.assert_close(repeated, full, atol=0, rtol=0)
 
+    def test_approximate_sdpa_finalize_and_split_match_selected_attention_reference(
+        self,
+    ):
+        # This reference selects the same prefix and Q=1 suffix implementations.
+        # Full SDPA prefill has different arithmetic and is not a parity oracle.
+        for quantized in (False, True):
+            with self.subTest(quantized=quantized):
+                reference = make_runtime(
+                    quantized=quantized,
+                    prefill_layout="sdpa",
+                    suffix_prefill_layout="unrolled",
+                )
+                runtime = make_runtime(quantized=quantized, prefill_layout="sdpa")
+                runtime.finalize_compatibility = "approximate"
+                before = _state_contract(runtime.text_model) if quantized else None
+                batch = make_batch(4)
+                outputs = []
+                calls = []
+                handles = [
+                    layer.register_forward_hook(
+                        lambda module, args, output: outputs.append(output)
+                    )
+                    for layer in runtime.decode_layers[2:]
+                ]
+                handles.extend(
+                    layer.register_forward_pre_hook(
+                        lambda module, args, kwargs, i=i: calls.append(
+                            (i, kwargs["hidden_states"].shape[1])
+                        ),
+                        with_kwargs=True,
+                    )
+                    for i, layer in enumerate(runtime.prefill_layers)
+                )
+                try:
+                    with torch.no_grad():
+                        full = runtime.prefill(batch, last_token_only=False)
+                        self.assertTrue(torch.isfinite(full).all())
+                        full_cache = cache_snapshot(runtime)
+                        expected = reference.prefill(batch, last_token_only=True)
+                        expected_cache = cache_snapshot(reference)
+                        expected_decode = reference.decode_one(torch.tensor([[17]]))
+                        expected_decode_cache = cache_snapshot(reference)
+                        calls.clear()
+                        with warnings.catch_warnings(record=True) as reported:
+                            warnings.simplefilter("always")
+                            for split in (False, True):
+                                actual = runtime.prefill(
+                                    batch,
+                                    last_token_only=True,
+                                    ple_prefill_split=split,
+                                )
+                                self.assertTrue(torch.isfinite(actual).all())
+                                torch.testing.assert_close(
+                                    actual, expected, atol=1e-5, rtol=1e-5
+                                )
+                                self.assertEqual(runtime.past_len, 4)
+                                self.assert_caches_equal(runtime, expected_cache)
+                                self.assert_caches_equal(runtime, full_cache)
+                                torch.testing.assert_close(
+                                    runtime.decode_one(torch.tensor([[17]])),
+                                    expected_decode,
+                                    atol=1e-5,
+                                    rtol=1e-5,
+                                )
+                                self.assert_caches_equal(runtime, expected_decode_cache)
+                                self.assertEqual(runtime.past_len, 5)
+                            runtime.last_token_only_prefill = True
+                            runtime.ple_prefill_split = True
+                            text = runtime.prefill_text(
+                                batch["llm_input_ids"], batch["attention_mask"]
+                            )
+                            torch.testing.assert_close(
+                                text, expected, atol=1e-5, rtol=1e-5
+                            )
+                        approximation_warnings = [
+                            warning
+                            for warning in reported
+                            if "Numerical equivalence" in str(warning.message)
+                        ]
+                        self.assertEqual(len(approximation_warnings), 1)
+                        self.assertIn(
+                            "deployment accuracy must be independently evaluated",
+                            str(approximation_warnings[0].message),
+                        )
+                        # Finalize reuses consumer decode adapters without KV outputs.
+                        self.assertTrue(
+                            all(isinstance(out, torch.Tensor) for out in outputs)
+                        )
+                        self.assertTrue(
+                            all(index < 2 and length == 10 for index, length in calls)
+                        )
+                        for cache in runtime.layer_caches[2:]:
+                            self.assertEqual(cache.retained_len, 0)
+                finally:
+                    for handle in handles:
+                        handle.remove()
+                if quantized:
+                    self.assertEqual(_state_contract(runtime.text_model), before)
+
+    def test_approximate_policy_does_not_enable_modes_or_warn_without_substitution(
+        self,
+    ):
+        for shared, layout in ((True, "unrolled"), (False, "sdpa")):
+            with self.subTest(shared=shared, layout=layout):
+                runtime = make_runtime(shared=shared, prefill_layout=layout)
+                runtime.finalize_compatibility = "approximate"
+                self.assertFalse(runtime.last_token_only_prefill)
+                with warnings.catch_warnings(record=True) as reported:
+                    warnings.simplefilter("always")
+                    full = runtime.prefill(make_batch(4))
+                    final = runtime.prefill(make_batch(4), last_token_only=True)
+                torch.testing.assert_close(full, final, atol=1e-5, rtol=1e-5)
+                self.assertFalse(
+                    any("approximate finalize" in str(w.message) for w in reported)
+                )
+
     def test_all_sdpa_without_shared_suffix_keeps_full_prefill(self):
         runtime = make_runtime(prefill_layout="sdpa", shared=False)
         batch = make_batch(4)
@@ -511,6 +631,32 @@ class TestStaticGemma4Finalize(unittest.TestCase):
         )
         for handle in handles:
             handle.remove()
+
+
+class TestStaticGemma4FinalizePolicyConfig(unittest.TestCase):
+    def test_omitted_policy_inherits_saved_contract_and_options_remain_independent(
+        self,
+    ):
+        self.assertIsNone(StaticGemma4RuntimeConfig().finalize_compatibility)
+        config = StaticGemma4RuntimeConfig(finalize_compatibility="approximate")
+        self.assertEqual(config.finalize_compatibility, "approximate")
+        self.assertFalse(config.last_token_only_prefill)
+        self.assertFalse(config.ple_prefill_split)
+        self.assertEqual(
+            StaticGemma4RuntimeConfig(
+                finalize_compatibility="strict"
+            ).finalize_compatibility,
+            "strict",
+        )
+
+    def test_invalid_policy_values_and_types(self):
+        invalid_values: tuple[Any, ...] = ("fast", "APPROXIMATE", "", True, 1, [], {})
+        for value in invalid_values:
+            with self.subTest(value=value):
+                with self.assertRaisesRegex(
+                    (TypeError, ValueError), "finalize_compatibility"
+                ):
+                    StaticGemma4RuntimeConfig(finalize_compatibility=value)
 
 
 if __name__ == "__main__":
