@@ -173,6 +173,33 @@ class ObserverBase(nn.Module, ABC):
         return True
 
     @property
+    def _collects_observation_values(self) -> bool:
+        """Whether this policy's collection hook consumes numerical values."""
+        return self.collection_required
+
+    @property
+    def _needs_observation_values(self) -> bool:
+        """Whether a current delivery can consume numerical values.
+
+        This is a lazy-payload hint, not permission to skip observation: callers
+        must still deliver a tensor with the same geometry for lifecycle and
+        shape validation. Unlike collection_required, it preserves manual
+        statistics collection when affine fake quantization is disabled.
+        """
+        return (
+            self._collects_observation_values
+            and self.enabled
+            and not self.authoritative_collection
+            and not self._requires_recalibration
+            and self._collection_settlement is None
+            and not self.collection_complete
+            and (
+                not self.uses_explicit_collection
+                or self.active_collection_step is not None
+            )
+        )
+
+    @property
     def authoritative_collection(self) -> bool:
         """Whether frozen or locked imported state must survive fresh collection."""
         return self._frozen or (

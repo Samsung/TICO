@@ -21,12 +21,12 @@ from tico.quantization.config.ptq import PTQConfig
 
 from tico.quantization.wrapq.mode import Mode
 from tico.quantization.wrapq.qscheme import QScheme
-from tico.quantization.wrapq.wrappers.quant_module_base import QuantModuleBase
+from tico.quantization.wrapq.wrappers.nn.quant_embedding_base import QuantEmbeddingBase
 from tico.quantization.wrapq.wrappers.registry import try_register
 
 
 @try_register("torch.nn.Embedding")
-class QuantEmbedding(QuantModuleBase):
+class QuantEmbedding(QuantEmbeddingBase):
     """Per-channel weight fake-quant, eager-output activation fake-quant."""
 
     def __init__(
@@ -36,49 +36,29 @@ class QuantEmbedding(QuantModuleBase):
         qcfg: Optional[PTQConfig] = None,
         fp_name: Optional[str] = None,
     ):
-        super().__init__(qcfg, fp_name=fp_name)
+        super().__init__(fp, qcfg=qcfg, fp_name=fp_name)
         self.weight_obs = self._make_obs(
             "weight",
             qscheme=QScheme.PER_CHANNEL_ASYMM,  # tensorwise quantization breaks the model
             channel_axis=0,  # weight ~ (vocab_size, inner_dim) so that weight_scales ~ (1, vocab_size)
         )
         self.act_out_obs = self._make_obs("act_out")
-        self.module = fp
 
     def observation_sources(self):
-        static = (
-            self._static_observation_source(
-                "weight", self.weight_obs, lambda: self.module.weight
-            ),
-        )
-        static_observers = {self.weight_obs}
-        return static + self._runtime_observation_sources(
+        return (
+            self._embedding_weight_source(self.weight_obs),
+        ) + self._runtime_observation_sources(
             observer
             for observer in self._all_observers()
-            if observer not in static_observers
+            if observer is not self.weight_obs
         )
 
     def _prepare_calibration(self) -> None:
-        # immediately capture the fixed weight range
-        self._collect_static(self.weight_obs, self.module.weight)
+        self._prepare_embedding_calibration(self.weight_obs)
 
     def forward(self, x: torch.Tensor):
-
-        # x is supposed to be in int64 form so no quantization of activations is needed
-        w = self.module.weight
-        if self._mode is Mode.QUANT:
-            w = self.weight_obs.fake_quant(w)
-
-        y = torch.nn.functional.embedding(
-            x,
-            w,
-            self.module.padding_idx,
-            self.module.max_norm,
-            self.module.norm_type,
-            self.module.scale_grad_by_freq,
-            self.module.sparse,
-        )
-
+        # Token IDs are integer indices; only the table and output are quantized.
+        y = self._embedding_lookup(x, self.weight_obs)
         return self._fq(y, self.act_out_obs)
 
     def _all_observers(self):
