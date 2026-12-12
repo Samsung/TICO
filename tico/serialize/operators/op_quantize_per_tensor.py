@@ -85,7 +85,9 @@ class QuantizePerTensorDefaultVisitor(NodeVisitor):
         output_tensor: circle.Tensor.TensorT = self.graph.get_tensor(node)
         _require_matching_qparam(node, output_tensor, scale, zero_p)
 
-        if output_tensor.type == circle.TensorType.TensorType.UINT8:
+        if output_tensor.type == circle.TensorType.TensorType.UINT4:
+            assert quant_min == 0 and quant_max == 15
+        elif output_tensor.type == circle.TensorType.TensorType.UINT8:
             assert quant_min == 0 and quant_max == 255
         elif output_tensor.type == circle.TensorType.TensorType.INT16:
             # Some frameworks use -32767 as quant_min of int16

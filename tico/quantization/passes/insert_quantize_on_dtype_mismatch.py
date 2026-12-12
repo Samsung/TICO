@@ -319,7 +319,7 @@ def _cat_handler(node, logger):
         return
 
     if any(
-        qparam.dtype not in ("uint8", "int16")
+        qparam.dtype not in ("uint8", "int16", "uint4")
         or qparam.quantized_dimension is not None
         or len(qparam.scale) != 1
         or len(qparam.zero_point) != 1
@@ -329,7 +329,7 @@ def _cat_handler(node, logger):
             f"Unsupported distinct-domain concat {node.name}: "
             f"inputs={[qparam_dtype(x) for x in tensors]}, "
             f"output={destination.dtype}. "
-            "Only per-tensor affine uint8/int16 qparams are supported."
+            "Only per-tensor affine uint8/int16/uint4 qparams are supported."
         )
 
     first = sources[0]
