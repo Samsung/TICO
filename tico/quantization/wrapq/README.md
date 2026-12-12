@@ -946,6 +946,38 @@ normalization in every mode. Broadcastable shape mismatches and an empty
 normalized shape reject as in native LayerNorm. Leading dimensions may remain
 dynamic during export. The same `normalized_shape` determines the reduction axes.
 
+`QuantEmbedding` and Gemma4's scaled word embedding share effective-weight
+handling. Without `max_norm`, the table remains a static observation source.
+With `max_norm`, each calibration call first observes a full normalized copy,
+including unvisited vocabulary and padding rows, then runs the native lookup on
+the original parameter. Native access-only mutation and tied-weight behavior are
+preserved in floating and calibration modes; preparation never normalizes the
+original table. Weight collection is runtime work because even finite-precision
+nonzero-norm normalization can drift on repeated access. Weight-only policies
+requiring numerical collection still need a calibration forward, and multistep
+observers use the runner's normal runtime replay. Compatible locked imported
+grids retain their no-recalibration readiness. Preparation records the known
+table geometry for imported-grid validation without collecting raw statistics.
+
+Frozen execution with active weight fake quantization normalizes a temporary
+table before fake quantization, then gathers without a second normalization. It
+leaves the source parameter unchanged and keeps lookup values on the frozen
+weight grid. An identity or bypassed weight policy retains native access-only mutation, including when fake
+quantization is disabled on an imported affine or MX policy. The shared policy
+accepts finite nonnegative `max_norm` and nonzero, non-NaN `norm_type` (including
+positive and negative infinity). Zero norms, negative bounds and nonfinite bounds
+reject at preparation: the zero-norm contraction and negative-bound sign flips
+cannot define this fixed quantized lookup.
+`max_norm`/`norm_type` are checkpoint semantics and cannot change after
+preparation. Ordinary legacy embeddings without `max_norm` remain compatible;
+legacy max-norm grids require reprepare/recalibration because they may have
+observed the unnormalized parameter. Circle export folds normalization of the
+constant table before integer weight storage; it does not export a runtime
+renormalization step. The direct Circle regression uses a per-tensor weight grid.
+Independently quantized per-channel embedding rows still have an existing Circle
+Gather qparam-domain limitation that can produce incorrect output values; this
+change does not legalize that separate export path.
+
 `QuantConvTranspose2d` preserves the native optional `output_size` argument in
 floating, calibration, and quantized modes. The wrapped ConvTranspose2d resolves
 spatial or full output sizes, including unbatched inputs, and rejects unreachable

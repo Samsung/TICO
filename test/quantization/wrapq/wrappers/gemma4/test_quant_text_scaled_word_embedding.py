@@ -20,6 +20,9 @@ from unittest import mock
 import torch
 import torch.nn as nn
 
+from tico.quantization import calibrate, convert, prepare
+from tico.quantization.config import affine, no_quant, PTQConfig
+
 from tico.quantization.wrapq.dtypes import DType
 from tico.quantization.wrapq.mode import Mode
 from tico.quantization.wrapq.observers.affine_base import AffineObserverBase
@@ -80,6 +83,46 @@ class TestQuantGemma4TextScaledWordEmbedding(unittest.TestCase):
         batch_size = batch_size or self.batch_size
         seq_len = seq_len or self.seq_len
         return _sample_input_ids(batch_size, seq_len, self.vocab_size)
+
+    def test_max_norm_observes_normalized_unvisited_rows(self):
+        """Shared embedding policy applies before Gemma's independent scale."""
+        import copy
+
+        module = _make_embedding(vocab_size=3, embedding_dim=2, embed_scale=0.5)
+        module.max_norm = 1.0
+        module.norm_type = 1.0
+        with torch.no_grad():
+            module.weight.copy_(
+                torch.tensor([[10000.0, 20000.0], [30000.0, 40000.0], [3.0, -4.0]])
+            )
+        expected = copy.deepcopy(module)(torch.arange(3))
+        original = module.weight.detach().clone()
+        prepared = prepare(
+            module,
+            PTQConfig(activation=no_quant(), weight=affine(DType.uint(8))),
+            inplace=False,
+        )
+        wrapped = next(
+            child
+            for child in prepared.modules()
+            if isinstance(child, QuantGemma4TextScaledWordEmbedding)
+        )
+        torch.testing.assert_close(wrapped.module.weight, original, rtol=0, atol=0)
+        report = calibrate(
+            prepared,
+            data_factory=lambda: [torch.tensor([0])],
+            forward_fn=lambda model, ids: model(ids),
+        )
+        self.assertEqual(report.runtime_passes, 1)
+        torch.testing.assert_close(
+            wrapped.module.weight[1:], original[1:], rtol=0, atol=0
+        )
+        quantized = convert(prepared)
+        actual = quantized(torch.arange(3))
+        torch.testing.assert_close(actual, expected, rtol=0, atol=1 / 255)
+        torch.testing.assert_close(
+            wrapped.obs_weight.max_val, (expected * 2).amax(dim=1), rtol=0, atol=0
+        )
 
     # ------------------------------------------------------------------
     # NO_QUANT mode
