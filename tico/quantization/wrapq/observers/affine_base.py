@@ -25,6 +25,7 @@ from tico.quantization.wrapq.observers.base import (
     ObserverNotReadyError,
 )
 from tico.quantization.wrapq.qscheme import QScheme
+from tico.quantization.wrapq.utils.reduce_utils import channelwise_minmax
 
 
 class AffineObserverBase(ObserverBase):
@@ -191,6 +192,21 @@ class AffineObserverBase(ObserverBase):
 
     def _statistics_bounds(self) -> tuple[torch.Tensor, torch.Tensor]:
         return self.min_val, self.max_val
+
+    def _reduce_minmax(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Reduce on the observation device using the owned range storage dtype.
+
+        Scalar-to-vector promotion and first-batch replacement must not let an
+        input tensor change calibration precision. In particular, half-precision
+        ranges would underflow the scale floor or yield unsupported channel grids.
+        """
+        if self.channel_axis is None:
+            minimum, maximum = x.amin(), x.amax()
+        else:
+            minimum, maximum = channelwise_minmax(x, self.channel_axis)
+        return minimum.to(dtype=self.min_val.dtype), maximum.to(
+            dtype=self.max_val.dtype
+        )
 
     def _validate_grid(
         self, state: FrozenObserverState, *, require_extent: bool = True
