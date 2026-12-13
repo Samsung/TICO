@@ -1227,9 +1227,10 @@ within a type.
 `model_args.vision.attention.layout: sdpa` selects the operator for the vision
 encoder. Vision attention is bidirectional, so padding is the only mask: the
 encoder hands its layers a `(B, S)` keep vector instead of the additive
-`(B, 1, S, S)` mask, and `obs_attention_mask` is unused. Static export bakes
-the profile's padding as a constant `key_valid` operand, omitted when the
-profile has no padding. Padding keys are excluded for every query; padding
+`(B, 1, S, S)` mask, and `obs_attention_mask` is unused. The compact fixed-geometry
+static path has no padding and omits `key_valid`. Generic padded static adapters
+can still bake a constant keep vector. Padding keys are excluded for every
+query in the padded eager path; padding
 query rows still attend the valid keys, which only changes outputs that no
 consumer reads.
 

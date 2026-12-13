@@ -310,18 +310,21 @@ Text decode hidden            : (1, 1, hidden_size)
 Text decode K/V capacity      : 2048 tokens
 Sliding window                : 512 tokens
 Per-layer input (PLE)         : (1, S, 256)
-Vision patch slots            : 2520
+Processor vision patch slots  : 2520
 Vision valid patches          : 2376 = 36 x 66
-Vision padding patches        : 144
-Pooler output slots           : 280
+Static vision graph patches   : 2376
+Static vision padding patches : 0
+Static pooler output slots    : 264
 Valid visual tokens           : 264 = 12 x 22
 Vision hidden size            : 768
 ```
 
-The vision layout matches Gemma4 processor semantics for the default
-`max_soft_tokens=280` and `pooling_kernel_size=3`: valid position IDs are
-followed by `(-1, -1)` padding slots, and the pooler removes 16 padded output
-slots after producing 280 fixed slots.
+The HF processor keeps `max_soft_tokens=280` and `pooling_kernel_size=3`:
+2376 valid position IDs are followed by 144 `(-1, -1)` padding slots. Static
+runtime cases validate that processor geometry and use compact patch tensors;
+pooling emits only the 264 valid tokens. Generic tiny/dimensions smoke cases
+continue to exercise the HF-compatible padded contract. See the
+[compact vision artifact contract](../../export/gemma4_artifacts.md#compact-static-vision-inputs).
 
 Run one original-width module with smoke-sized inputs:
 

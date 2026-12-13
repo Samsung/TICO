@@ -68,6 +68,9 @@ from tico.quantization.wrapq.wrappers.gemma4.quant_text_decoder_layer import (
 from tico.quantization.wrapq.wrappers.gemma4.quant_text_model import (
     QuantGemma4TextModel,
 )
+from tico.quantization.wrapq.wrappers.gemma4.quant_vision_model import (
+    QuantGemma4VisionModel,
+)
 from tico.quantization.wrapq.wrappers.gemma4.rope import prepare_gemma4_rope_sin
 from tico.quantization.wrapq.wrappers.gemma4.static_vision_profile import (
     DEFAULT_GEMMA4_STATIC_VISION_PROFILE,
@@ -100,7 +103,7 @@ class _SplitPrefillPLE:
 
 
 class _RawGemma4Inputs(TypedDict):
-    """Unpadded processor tensors cached for numerical verification."""
+    """Original processor tensors, including vision padding, for verification."""
 
     input_ids: torch.Tensor
     pixel_values: torch.Tensor
@@ -108,7 +111,7 @@ class _RawGemma4Inputs(TypedDict):
 
 
 class Gemma4StaticBatch(TypedDict):
-    """Tensor inputs and optional reference inputs for a static Gemma4 prefill."""
+    """Compact vision inputs, padded text inputs, and optional processor references."""
 
     llm_input_ids: torch.Tensor
     pixel_values: torch.Tensor
@@ -731,22 +734,29 @@ class StaticGemma4Runtime:
         self,
         image_position_ids: Optional[torch.Tensor],
     ) -> nn.Module:
-        """Validate processor coordinates and return a pixel-values-only module."""
+        """Validate compact host coordinates and return a pixel-values-only module."""
         if image_position_ids is None:
             raise ValueError(
                 "Gemma4 static vision prefill requires image_position_ids from "
                 "the processor."
             )
-        self.vision_profile.validate_image_position_ids(image_position_ids)
+        self.vision_profile.validate_image_position_ids(
+            image_position_ids, compact=True
+        )
 
         if self.vision_prefill is None:
+            vision_tower = self._wrapped_model.vision_tower
+            vision_model = getattr(vision_tower, "wrapped", vision_tower)
+            if isinstance(vision_model, QuantGemma4VisionModel):
+                vision_model.require_static_compact_calibration(self.vision_profile)
             static_position_ids = self.vision_profile.build_image_position_ids(
-                device=self.device
+                device=self.device, compact=True
             )
             self.vision_prefill = (
                 build_gemma4_vision_prefill_export_module(
                     self._wrapped_model,
                     pixel_position_ids=static_position_ids,
+                    static_profile=self.vision_profile,
                 )
                 .to(self.device)
                 .eval()
@@ -1053,16 +1063,19 @@ class StaticGemma4Runtime:
         pixel_values = inputs.get("pixel_values", None)
         if pixel_values is None:
             raise ValueError("Processor did not return pixel_values")
-        pixel_values = pixel_values.to(self.device)
 
         image_position_ids = inputs.get("image_position_ids", None)
         if image_position_ids is None:
             raise ValueError("Processor did not return image_position_ids")
+        pixel_values, image_position_ids = self.vision_profile.compact_inputs(
+            pixel_values, image_position_ids
+        )
+        pixel_values = pixel_values.to(self.device)
         image_position_ids = image_position_ids.to(self.device)
 
         valid_length = torch.tensor([seq_len], dtype=torch.long, device=self.device)
 
-        # Cache raw (unpadded) processor output so that verification steps
+        # Cache the original processor output so that verification steps
         # (e.g. verify_step_prefill) can reuse it without re-running the
         # processor, which involves expensive image preprocessing.
         raw_inputs: _RawGemma4Inputs = {
@@ -1189,10 +1202,17 @@ class StaticGemma4Runtime:
         split = split and enabled and self._has_split_ple()
         llm_input_ids = batch["llm_input_ids"].to(self.device)
         valid_len = self._prefill_valid_length(llm_input_ids, batch)
-        pixel_values = batch["pixel_values"].to(self.device).to(self.model.dtype)
+        pixel_values = batch["pixel_values"]
         image_position_ids = batch.get("image_position_ids")
-        if image_position_ids is not None:
-            image_position_ids = image_position_ids.to(self.device)
+        if image_position_ids is None:
+            raise ValueError(
+                "Gemma4 static vision prefill requires image_position_ids."
+            )
+        pixel_values, image_position_ids = self.vision_profile.compact_inputs(
+            pixel_values, image_position_ids
+        )
+        pixel_values = pixel_values.to(device=self.device, dtype=self.model.dtype)
+        image_position_ids = image_position_ids.to(self.device)
 
         text_embeds = self.token_embedding(llm_input_ids)
         vision_prefill = self._get_or_create_vision_prefill(image_position_ids)
@@ -1958,10 +1978,15 @@ def verify_step_vision_prefill(
     # Cast pixel_values to the model's dtype (BFloat16) to match the
     # quantized vision tower weights.  The HF processor outputs float32.
     model_dtype = runtime.model.dtype
-    pixel_values = batch["pixel_values"].to(runtime.device).to(model_dtype)
+    pixel_values = batch["pixel_values"]
     image_position_ids = batch.get("image_position_ids")
-    if image_position_ids is not None:
-        image_position_ids = image_position_ids.to(runtime.device)
+    if image_position_ids is None:
+        raise ValueError("Gemma4 static vision prefill requires image_position_ids.")
+    pixel_values, image_position_ids = runtime.vision_profile.compact_inputs(
+        pixel_values, image_position_ids
+    )
+    pixel_values = pixel_values.to(device=runtime.device, dtype=model_dtype)
+    image_position_ids = image_position_ids.to(runtime.device)
 
     # --- Runtime side ---
     vision_prefill = runtime._get_or_create_vision_prefill(image_position_ids)
@@ -1971,9 +1996,22 @@ def verify_step_vision_prefill(
     # model.get_image_features() returns BaseModelOutputWithPooling whose
     # .pooler_output contains the embed_vision projection of the vision
     # tower's last_hidden_state.
+    raw_inputs = batch.get("_raw_inputs", batch)
+    if (
+        runtime.vision_profile.num_padding_patches
+        and raw_inputs["pixel_values"].shape[1] != runtime.vision_profile.num_patches
+    ):
+        raise ValueError(
+            "HF vision verification requires original padded processor output "
+            "in batch['_raw_inputs']."
+        )
+    reference_pixels = raw_inputs["pixel_values"].to(runtime.device).to(model_dtype)
+    reference_positions = raw_inputs.get("image_position_ids")
+    if reference_positions is not None:
+        reference_positions = reference_positions.to(runtime.device)
     hf_visual_embeds = runtime.model.get_image_features(
-        pixel_values=pixel_values,
-        image_position_ids=image_position_ids,
+        pixel_values=reference_pixels,
+        image_position_ids=reference_positions,
         return_dict=True,
     ).pooler_output
 

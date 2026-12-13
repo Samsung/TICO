@@ -420,8 +420,13 @@ model_args:
     validate_static_layout: false
 ```
 
-This profile selects a 1056x576 image, 2520 padded patches, and 264 visual
-tokens for either variant. The legacy `e2b_66x36_264` profile and existing
+This profile selects a 1056x576 image and 264 visual tokens for either variant.
+The HF processor retains its 2520-patch capacity; static calibration, export,
+and runtime validate the coordinates and use only the 2376 valid patches in the
+vision graph. No extra compaction setting is required. See the
+[compact vision contract](../../recipes/export/gemma4_artifacts.md#compact-static-vision-inputs)
+for pooling, metadata, and recalibration requirements.
+The legacy `e2b_66x36_264` profile and existing
 default remain accepted with identical geometry and position IDs. Explicit
 `image_height`, `image_width`, `num_visual_tokens`, and `visual_start_idx`
 settings remain available; existing E2B evaluation examples retain theirs.

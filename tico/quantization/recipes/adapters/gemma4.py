@@ -78,6 +78,8 @@ from tico.quantization.wrapq.wrappers.gemma4.embedding_scale_fusion import (
 from tico.quantization.wrapq.wrappers.gemma4.static_vision_profile import (
     build_gemma4_static_vision_profile,
     canonicalize_gemma4_static_vision_model_args,
+    Gemma4StaticVisionProfile,
+    get_gemma4_static_vision_profile,
 )
 from tico.quantization.wrapq.wrappers.gemma4.utils import (
     assert_gemma4_dense_no_moe,
@@ -260,6 +262,71 @@ class Gemma4Adapter(ModelAdapter):
         return parsed_height, parsed_width
 
     @staticmethod
+    def _calibration_vision_profile(
+        ctx: RecipeContext,
+    ) -> Gemma4StaticVisionProfile | None:
+        """Resolve the same fixed geometry used by static vision execution."""
+        profile = ctx.artifacts.get("gemma4_static_vision_profile")
+        if profile is not None:
+            return profile
+        model_args = ctx.cfg.get("model_args", {})
+        if not isinstance(model_args, Mapping):
+            return None
+        vision = model_args.get("vision", {})
+        if not isinstance(vision, Mapping):
+            return None
+        if vision.get("profile") is not None:
+            canonicalize_gemma4_static_vision_model_args(model_args)
+            return get_gemma4_static_vision_profile(str(vision["profile"]))
+        required = (
+            "visual_start_idx",
+            "num_visual_tokens",
+            "max_soft_tokens",
+            "patch_grid_height",
+            "patch_grid_width",
+        )
+        if not all(key in vision for key in required):
+            return None
+        return build_gemma4_static_vision_profile(
+            model_args,
+            vision_config=ctx.require_model().config.vision_config,
+            max_seq_len=resolve_export_max_seq_len(ctx),
+        )
+
+    @classmethod
+    def _compact_calibration_inputs(
+        cls, ctx: RecipeContext, batch: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        """Validate and slice image patches on the host before statistics collection.
+
+        Text tensors and image placeholders keep their processor values. Replays
+        may already contain compact tensors; the profile validates those too.
+        """
+        inputs = dict(batch)
+        if (
+            inputs.get("pixel_values") is None
+            and inputs.get("image_position_ids") is None
+        ):
+            return inputs
+        profile = cls._calibration_vision_profile(ctx)
+        if profile is None:
+            return inputs
+        pixel_values = inputs.get("pixel_values")
+        image_position_ids = inputs.get("image_position_ids")
+        if not isinstance(pixel_values, torch.Tensor) or not isinstance(
+            image_position_ids, torch.Tensor
+        ):
+            raise ValueError(
+                "Static Gemma4 calibration requires tensor pixel_values and "
+                "image_position_ids together."
+            )
+        pixel_values, image_position_ids = profile.compact_inputs(
+            pixel_values, image_position_ids
+        )
+        inputs.update(pixel_values=pixel_values, image_position_ids=image_position_ids)
+        return inputs
+
+    @staticmethod
     @contextmanager
     def _fixed_image_processor_size(
         processor: Any,
@@ -313,7 +380,12 @@ class Gemma4Adapter(ModelAdapter):
                     "Gemma4 calibration context capacity / calibration.seq_len "
                     "must be larger than decode calibration steps."
                 )
-        image_size = self._static_calibration_image_size(ctx.cfg)
+        profile = self._calibration_vision_profile(ctx)
+        image_size = (
+            (profile.image_height, profile.image_width)
+            if profile is not None
+            else self._static_calibration_image_size(ctx.cfg)
+        )
         with self._fixed_image_processor_size(ctx.processor, image_size):
             inputs = build_vlm_calibration_inputs(
                 processor=ctx.processor,
@@ -331,6 +403,7 @@ class Gemma4Adapter(ModelAdapter):
                 ),
                 text_format=calib.get("text_format"),
             )
+        inputs = [self._compact_calibration_inputs(ctx, batch) for batch in inputs]
         if decode_steps:
             for batch in inputs:
                 self._decode_calibration_inputs(ctx, batch, decode_steps)
@@ -582,7 +655,8 @@ class Gemma4Adapter(ModelAdapter):
         model.eval()
         with torch.no_grad():
             for batch in iterator:
-                model(**move_to_device(batch, ctx.device))
+                inputs = self._compact_calibration_inputs(ctx, batch)
+                model(**move_to_device(inputs, ctx.device))
 
     def calibrate_prepared_model(
         self,
@@ -607,7 +681,9 @@ class Gemma4Adapter(ModelAdapter):
             return iter(iterator)
 
         def forward_fn(prepared, batch):
-            batch = move_to_device(batch, ctx.device)
+            batch = move_to_device(
+                self._compact_calibration_inputs(ctx, batch), ctx.device
+            )
             if not decode_steps:
                 # Retain the prefill-only input/cache policy from the raw hook.
                 prepared(**batch)

@@ -574,25 +574,13 @@ def _static_pixel_position_ids(
     *,
     batch_size: int = 1,
 ) -> torch.Tensor:
-    """Create the padded 2-D patch layout used by the dense Gemma4 image processor.
-
-    The default contract contains a valid ``36 x 66`` patch grid (2,376
-    patches) followed by 144 ``(-1, -1)`` padding slots. Pooling by ``3 x 3``
-    produces 280 fixed output slots, of which 16 are padding and 264 are valid
-    visual tokens.
-    """
+    """Create the compact row-major patch layout used by static vision graphs."""
     coords = torch.arange(shape.num_valid_patches)
     valid = torch.stack(
         (coords % shape.patch_grid_width, coords // shape.patch_grid_width),
         dim=-1,
     )
-    padding = torch.full(
-        (shape.num_padding_patches, 2),
-        -1,
-        dtype=valid.dtype,
-    )
-    position_ids = torch.cat((valid, padding), dim=0)
-    return position_ids.unsqueeze(0).expand(batch_size, -1, -1).long()
+    return valid.unsqueeze(0).expand(batch_size, -1, -1).long()
 
 
 def _padding_positions_from_ids(pixel_position_ids: torch.Tensor) -> torch.Tensor:
@@ -684,9 +672,9 @@ class Gemma4BaseCase(WrapperSmokeCase):
         return shape.max_seq if shape is not None else int(default)
 
     def _vision_patch_seq_len(self, default: int) -> int:
-        """Return the padded vision patch-slot count for the active profile."""
+        """Return the compact vision sequence length for the active profile."""
         shape = self._static_runtime_shape()
-        return shape.num_patches if shape is not None else int(default)
+        return shape.num_valid_patches if shape is not None else int(default)
 
     def _visual_token_seq_len(self, default: int) -> int:
         """Return the number of valid post-pooling visual tokens."""
@@ -694,9 +682,9 @@ class Gemma4BaseCase(WrapperSmokeCase):
         return shape.num_visual_tokens if shape is not None else int(default)
 
     def _vision_pool_output_length(self, default: int) -> int:
-        """Return the fixed pooler output-slot count before padding removal."""
+        """Return the actual pooler output length for the static geometry."""
         shape = self._static_runtime_shape()
-        return shape.max_soft_tokens if shape is not None else int(default)
+        return shape.num_visual_tokens if shape is not None else int(default)
 
     def _calibration_sample_count(self, cfg: Mapping[str, Any], *, default: int) -> int:
         """Avoid retaining multiple large static-runtime samples in memory."""

@@ -95,6 +95,35 @@ class TestGemma4VisionEncoderWithPostExport(unittest.TestCase):
         # Include the prepared profile observers when checking execution/export.
         return model, bundle, pixels, encoder_test._observer_state(model)
 
+    def _build_compact(self, *, quantized, spatial_pooling):
+        """Collect deployment statistics on compact inputs before static export."""
+        torch.manual_seed(17)
+        model = encoder_test.TinyVisionOwner().eval()
+        profile = _profile()
+        model.vision_tower.config.default_output_length = profile.max_soft_tokens
+        model.vision_tower.static_vision_profile = profile
+        pixels = torch.rand(1, profile.graph_num_patches, profile.patch_vector_size)
+        positions = profile.build_image_position_ids(compact=True)
+        if quantized:
+            model.enable_calibration()
+            with torch.no_grad():
+                model(pixels, positions)
+            model.freeze_qparams()
+        bundle = build_gemma4_vision_split_export_bundle(
+            model,
+            pixel_position_ids=positions,
+            output_dtype=pixels.dtype,
+            spatial_pooling=spatial_pooling,
+            static_profile=profile,
+        )
+        for stage in (
+            bundle.monolithic,
+            bundle.patch_embedder,
+            bundle.encoder_with_post,
+        ):
+            stage.eval()
+        return model, bundle, pixels, encoder_test._observer_state(model)
+
     def _build_spatial(self, *, quantized):
         """Keep the supported geometry while shrinking only the real encoder."""
         from transformers.models.gemma4.configuration_gemma4 import Gemma4VisionConfig
@@ -440,7 +469,7 @@ class TestGemma4VisionEncoderWithPostExport(unittest.TestCase):
                     tempfile.TemporaryDirectory() as tmpdir,
                     torch.no_grad(),
                 ):
-                    model, bundle, pixels, before = self._build(
+                    model, bundle, pixels, before = self._build_compact(
                         quantized=quantized, spatial_pooling=spatial_pooling
                     )
                     output_dir = Path(tmpdir)
@@ -450,7 +479,9 @@ class TestGemma4VisionEncoderWithPostExport(unittest.TestCase):
                         qvision=model.vision_tower,
                         profile=_profile(),
                         pixel_values=pixels,
-                        pixel_position_ids=_profile().build_image_position_ids(),
+                        pixel_position_ids=_profile().build_image_position_ids(
+                            compact=True
+                        ),
                         text_hidden_size=4,
                         artifact_tag=tag,
                         output_dir=output_dir,

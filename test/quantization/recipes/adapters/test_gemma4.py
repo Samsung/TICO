@@ -26,8 +26,15 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import tico.quantization.recipes.adapters.gemma4 as gemma4_mod
+import torch
 from tico.quantization.recipes.adapters.gemma4 import Gemma4Adapter
 from tico.quantization.recipes.context import RecipeContext
+from tico.quantization.wrapq.wrappers.gemma4.static_vision_profile import (
+    Gemma4StaticVisionProfile,
+    get_gemma4_static_vision_profile,
+)
+
+from test.quantization.wrapq.test_calibration import prepared_fixture, RuntimeWrapper
 
 
 class _TestGemma4Adapter(Gemma4Adapter):
@@ -153,6 +160,150 @@ class TestGemma4AdapterStaticCalibration(unittest.TestCase):
 
         with self.assertRaisesRegex(ValueError, "image_height"):
             adapter.build_calibration_inputs(ctx)
+
+    def test_named_profile_compacts_processor_outputs_without_changing_text(self):
+        adapter = Gemma4Adapter()
+        profile = get_gemma4_static_vision_profile("e2b_66x36_264")
+        pixels = torch.zeros(1, profile.num_patches, profile.patch_vector_size)
+        # Valid black patches must survive; pixel values never identify padding.
+        pixels[:, profile.num_valid_patches :] = 1000
+        sample = {
+            "pixel_values": pixels,
+            "image_position_ids": profile.build_image_position_ids(),
+            "input_ids": torch.arange(300).unsqueeze(0),
+            "attention_mask": torch.ones(1, 300),
+            "num_soft_tokens_per_image": [profile.num_visual_tokens],
+        }
+        processor = SimpleNamespace(
+            image_processor=SimpleNamespace(
+                do_resize=False, size={"height": 1, "width": 1}
+            )
+        )
+        ctx = RecipeContext(
+            cfg={"model_args": {"vision": {"profile": profile.name}}},
+            adapter=adapter,
+            processor=processor,
+        )
+
+        def build(**kwargs):
+            self.assertEqual(
+                processor.image_processor.size,
+                {"height": profile.image_height, "width": profile.image_width},
+            )
+            return [sample]
+
+        with patch.object(gemma4_mod, "build_vlm_calibration_inputs", build):
+            result = adapter.build_calibration_inputs(ctx)[0]
+        self.assertEqual(result["pixel_values"].shape[1], profile.num_valid_patches)
+        self.assertEqual(
+            result["image_position_ids"].shape[1], profile.num_valid_patches
+        )
+        self.assertEqual(result["pixel_values"].count_nonzero().item(), 0)
+        for key in ("input_ids", "attention_mask", "num_soft_tokens_per_image"):
+            self.assertIs(result[key], sample[key])
+        self.assertEqual(pixels.shape[1], profile.num_patches)
+        self.assertFalse(processor.image_processor.do_resize)
+        self.assertEqual(processor.image_processor.size, {"height": 1, "width": 1})
+
+    def test_raw_and_ptq_calibration_observe_only_valid_patches(self):
+        class RecordingModel(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.statistics = RuntimeWrapper()
+                self.calls = []
+                prepared_fixture(self)
+
+            def forward(self, **inputs):
+                self.calls.append(inputs)
+                self.statistics(inputs["pixel_values"])
+
+        profile = Gemma4StaticVisionProfile(
+            name="tiny",
+            visual_start_idx=1,
+            num_visual_tokens=6,
+            max_soft_tokens=8,
+            patch_grid_height=4,
+            patch_grid_width=6,
+            patch_size=2,
+            pooling_kernel_size=2,
+        )
+        pixels = torch.full((1, profile.num_patches, profile.patch_vector_size), 0.5)
+        pixels[:, profile.num_valid_patches :] = 1000
+        sample = {
+            "pixel_values": pixels,
+            "image_position_ids": profile.build_image_position_ids(),
+            "input_ids": torch.tensor([[1, 2, 3]]),
+        }
+        for compact in (False, True):
+            for use_runner in (False, True):
+                with self.subTest(compact=compact, use_runner=use_runner):
+                    adapter = Gemma4Adapter()
+                    model = RecordingModel()
+                    batch = dict(sample)
+                    if compact:
+                        batch["pixel_values"], batch["image_position_ids"] = (
+                            profile.compact_inputs(pixels, batch["image_position_ids"])
+                        )
+                    ctx = RecipeContext(
+                        cfg={"runtime": {"show_progress": False}},
+                        adapter=adapter,
+                        model=model,
+                        calibration_inputs=[batch],
+                        artifacts={"gemma4_static_vision_profile": profile},
+                    )
+                    if use_runner:
+                        adapter.calibrate_prepared_model(ctx, model, {})
+                    else:
+                        adapter.forward_calibration(ctx, model, [batch], desc="test")
+                    self.assertEqual(model.statistics.obs.max_val.item(), 0.5)
+                    self.assertEqual(model.statistics.obs.min_val.item(), 0.5)
+                    self.assertTrue(model.calls)
+                    for call in model.calls:
+                        self.assertEqual(
+                            call["pixel_values"].shape[1], profile.num_valid_patches
+                        )
+                        self.assertIs(call["input_ids"], sample["input_ids"])
+
+    def test_generic_padded_and_text_only_inputs_are_preserved(self):
+        adapter = Gemma4Adapter()
+        ctx = RecipeContext(cfg={}, adapter=adapter)
+        sample = {
+            "pixel_values": torch.zeros(1, 8, 12),
+            "image_position_ids": torch.zeros(1, 8, 2),
+        }
+        result = adapter._compact_calibration_inputs(ctx, sample)
+        self.assertIs(result["pixel_values"], sample["pixel_values"])
+        ctx.artifacts["gemma4_static_vision_profile"] = (
+            get_gemma4_static_vision_profile("e2b_66x36_264")
+        )
+        text = {"input_ids": torch.tensor([[1, 2, 3]])}
+        self.assertIs(
+            adapter._compact_calibration_inputs(ctx, text)["input_ids"],
+            text["input_ids"],
+        )
+
+    def test_calibration_rejects_geometry_before_executing_model(self):
+        adapter = Gemma4Adapter()
+        profile = get_gemma4_static_vision_profile("e2b_57x42_266")
+        model = torch.nn.Linear(1, 1)
+        ctx = RecipeContext(
+            cfg={"runtime": {"show_progress": False}},
+            adapter=adapter,
+            model=model,
+            artifacts={"gemma4_static_vision_profile": profile},
+        )
+        positions = profile.build_image_position_ids()
+        positions[:, [0, 1]] = positions[:, [1, 0]]
+        batch = {
+            "pixel_values": torch.zeros(
+                1, profile.num_patches, profile.patch_vector_size
+            ),
+            "image_position_ids": positions,
+        }
+        with patch.object(model, "forward") as forward:
+            with self.assertRaisesRegex(ValueError, "does not match"):
+                adapter.forward_calibration(ctx, model, [batch], desc="invalid")
+        forward.assert_not_called()
 
 
 if __name__ == "__main__":

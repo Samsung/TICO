@@ -67,6 +67,9 @@ if TYPE_CHECKING:
     from tico.quantization.wrapq.wrappers.gemma4.quant_vision_pooler import (
         QuantGemma4VisionPooler,
     )
+    from tico.quantization.wrapq.wrappers.gemma4.static_vision_profile import (
+        Gemma4StaticVisionProfile,
+    )
     from tico.quantization.wrapq.wrappers.ptq_wrapper import PTQWrapper
 
 
@@ -602,6 +605,7 @@ def build_gemma4_vision_prefill_export_module(
     pixel_position_ids: torch.Tensor,
     mode: str = "prefill",
     spatial_pooling: bool = False,
+    static_profile: Optional["Gemma4StaticVisionProfile"] = None,
 ) -> Gemma4VisionPrefillExportAdapter:
     """Build a pixel-values-only Gemma4 vision-prefill export module.
 
@@ -634,10 +638,14 @@ def build_gemma4_vision_prefill_export_module(
     if vision_projection is None:
         raise ValueError("Gemma4 vision prefill requires embed_vision.")
 
+    profile_kwargs = (
+        {"static_profile": static_profile} if static_profile is not None else {}
+    )
     vision_model = as_export_module(
         mode=mode,
         pixel_position_ids=pixel_position_ids,
         spatial_pooling=spatial_pooling,
+        **profile_kwargs,
     )
     return Gemma4VisionPrefillExportAdapter(
         vision_model=vision_model,

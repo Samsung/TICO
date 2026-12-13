@@ -278,22 +278,31 @@ class QuantGemma4VisionPooler(QuantModuleBase):
     def _spatial_pool(
         self, hidden_states: torch.Tensor, profile: Gemma4StaticVisionProfile
     ) -> torch.Tensor:
-        # Pack each 3x3 window contiguously for a stride-one TRIV3 AveragePool.
+        # Pack each spatial window contiguously for a stride-one AveragePool.
         width = profile.patch_grid_width
+        kernel = profile.pooling_kernel_size
         rows, cols = profile.soft_grid_height, profile.soft_grid_width
         depth = hidden_states.shape[-1]
-        strips = hidden_states[:, : profile.num_valid_patches].reshape(
-            1, rows, 3 * width, depth
+        valid_hidden_states = (
+            hidden_states
+            if hidden_states.shape[1] == profile.graph_num_patches
+            else hidden_states[:, : profile.num_valid_patches]
         )
+        strips = valid_hidden_states.reshape(1, rows, kernel * width, depth)
         parts = [
-            strips[:, :, i * width : (i + 1) * width].reshape(1, rows, cols, 3 * depth)
-            for i in range(3)
+            strips[:, :, i * width : (i + 1) * width].reshape(
+                1, rows, cols, kernel * depth
+            )
+            for i in range(kernel)
         ]
-        windows = torch.cat(parts, dim=-1).reshape(1, rows * cols, 9, depth)
-        pooled = F.avg_pool2d(windows.float().permute(0, 3, 1, 2), (1, 9), stride=1)
+        windows = torch.cat(parts, dim=-1).reshape(1, rows * cols, kernel**2, depth)
+        pooled = F.avg_pool2d(
+            windows.float().permute(0, 3, 1, 2), (1, kernel**2), stride=1
+        )
         pooled = pooled.permute(0, 2, 3, 1).reshape(1, rows * cols, depth)
         pooled = self._fq(pooled, self.obs_pool_matmul_out)
-        return F.pad(pooled, (0, 0, 0, profile.max_soft_tokens - rows * cols))
+        padding_slots = self.pool_weights.shape[1] - rows * cols
+        return F.pad(pooled, (0, 0, 0, padding_slots)) if padding_slots else pooled
 
     def forward_export(
         self,
@@ -345,6 +354,7 @@ class QuantGemma4VisionPooler(QuantModuleBase):
         output_length: int,
         pixel_position_ids: torch.Tensor,
         spatial_pooling: bool = False,
+        static_profile: Gemma4StaticVisionProfile | None = None,
     ) -> "Gemma4VisionPoolerPrefillExportAdapter":
         self.require_entry_available()
         if mode != "prefill":
@@ -398,13 +408,19 @@ class QuantGemma4VisionPooler(QuantModuleBase):
         specialized.set_extra_state(self.get_extra_state())
 
         if spatial_pooling:
-            static_profile = get_gemma4_static_vision_profile(
+            static_profile = static_profile or get_gemma4_static_vision_profile(
                 DEFAULT_GEMMA4_STATIC_VISION_PROFILE
             )
-            if output_length == static_profile.max_soft_tokens and torch.equal(
+            compact = pixel_position_ids.shape[1] == static_profile.graph_num_patches
+            expected_output_length = (
+                static_profile.num_visual_tokens
+                if compact
+                else static_profile.max_soft_tokens
+            )
+            if output_length == expected_output_length and torch.equal(
                 pixel_position_ids,
                 static_profile.build_image_position_ids(
-                    device=pixel_position_ids.device
+                    device=pixel_position_ids.device, compact=compact
                 ),
             ):
                 # Preserve the matrix path for grids that change the coefficient,

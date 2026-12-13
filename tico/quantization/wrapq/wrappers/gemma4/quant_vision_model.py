@@ -12,7 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from typing import cast, Iterable, Optional, TYPE_CHECKING
+from copy import deepcopy
+from typing import Any, cast, Iterable, Optional, TYPE_CHECKING
 
 import torch
 import torch.nn as nn
@@ -32,6 +33,10 @@ from tico.quantization.wrapq.wrappers.registry import try_register
 
 if TYPE_CHECKING:
     from transformers.models.gemma4.modeling_gemma4 import Gemma4VisionModel
+
+    from tico.quantization.wrapq.wrappers.gemma4.static_vision_profile import (
+        Gemma4StaticVisionProfile,
+    )
 
 
 @try_register("transformers.models.gemma4.modeling_gemma4.Gemma4VisionModel")
@@ -65,6 +70,34 @@ class QuantGemma4VisionModel(QuantModuleBase):
         super().__init__(qcfg, fp_name=fp_name)
         self.module = fp_model
         self.config = fp_model.config
+        self.static_vision_profile: Optional["Gemma4StaticVisionProfile"] = None
+        vision_args = self.qcfg.model_args.get("vision", {})
+        if vision_args.get("profile") is not None or all(
+            key in vision_args
+            for key in (
+                "visual_start_idx",
+                "num_visual_tokens",
+                "max_soft_tokens",
+                "patch_grid_height",
+                "patch_grid_width",
+            )
+        ):
+            from tico.quantization.wrapq.wrappers.gemma4.static_vision_profile import (
+                build_gemma4_static_vision_profile,
+                canonicalize_gemma4_static_vision_model_args,
+            )
+
+            normalized = canonicalize_gemma4_static_vision_model_args(
+                self.qcfg.model_args
+            )
+            static_vision_args = normalized["vision"]
+            self.static_vision_profile = build_gemma4_static_vision_profile(
+                normalized,
+                vision_config=self.config,
+                max_seq_len=int(static_vision_args["visual_start_idx"])
+                + int(static_vision_args["num_visual_tokens"]),
+            )
+        self._static_vision_calibration_contract: Optional[dict[str, Any]] = None
 
         # Wrap submodules with PTQWrapper
         # Note: These will use specialized wrappers (QuantGemma4VisionPatchEmbedder,
@@ -117,6 +150,34 @@ class QuantGemma4VisionModel(QuantModuleBase):
             self._make_obs("std_scale") if self.config.standardize else None
         )
 
+    def get_extra_state(self):
+        state = super().get_extra_state()
+        state["static_vision_calibration_contract"] = deepcopy(
+            getattr(self, "_static_vision_calibration_contract", None)
+        )
+        return state
+
+    def set_extra_state(self, state):
+        super().set_extra_state(state)
+        self._static_vision_calibration_contract = deepcopy(
+            state.get("static_vision_calibration_contract")
+        )
+
+    def require_static_compact_calibration(
+        self, profile: "Gemma4StaticVisionProfile"
+    ) -> None:
+        """Reject frozen grids collected with a different vision graph contract."""
+        if (
+            self._mode is Mode.QUANT
+            and getattr(self, "_static_vision_calibration_contract", None)
+            != profile.to_manifest()
+        ):
+            raise RuntimeError(
+                "Gemma4 compact static vision export requires fresh compact "
+                "calibration for this profile; legacy padded checkpoint qparams "
+                "cannot be reused. Reprepare and recalibrate the float model."
+            )
+
     def observation_sources(self):
         static: tuple[StaticObservationSource, ...] = ()
         if self.config.standardize:
@@ -139,6 +200,7 @@ class QuantGemma4VisionModel(QuantModuleBase):
 
     def _prepare_calibration(self) -> None:
         """Capture standardization constants after the common observer reset."""
+        self._static_vision_calibration_contract = None
         # Collect std_bias and std_scale statistics if standardize is enabled
         if (
             self.config.standardize
@@ -160,6 +222,10 @@ class QuantGemma4VisionModel(QuantModuleBase):
         - Dynamic output_length computation from pixel_values shape
         - Conditional standardization based on config.standardize
 
+        A configured fixed-geometry profile validates and compacts processor
+        patches on the host before any vision operation. Without that profile,
+        the generic HF-compatible padded input path remains available.
+
         This method is NOT exportable via torch.export due to dynamic operations.
         Use forward_export() for export.
 
@@ -174,6 +240,15 @@ class QuantGemma4VisionModel(QuantModuleBase):
             BaseModelOutputWithPast with last_hidden_state containing visual soft tokens.
         """
         from transformers.models.gemma4.modeling_gemma4 import BaseModelOutputWithPast
+
+        calibration_profile = getattr(self, "static_vision_profile", None)
+        if calibration_profile is not None:
+            self.require_static_compact_calibration(calibration_profile)
+            # This eager host boundary is shared by public calibration and
+            # inference; forward_export already receives compact static inputs.
+            pixel_values, pixel_position_ids = calibration_profile.compact_inputs(
+                pixel_values, pixel_position_ids
+            )
 
         # Compute output_length dynamically
         pooling_kernel_size = self.config.pooling_kernel_size
@@ -235,6 +310,8 @@ class QuantGemma4VisionModel(QuantModuleBase):
         # Quantize output
         hidden_states = self._fq(hidden_states, self.obs_last_hidden_state)
 
+        if self._mode is Mode.CALIB and calibration_profile is not None:
+            self._static_vision_calibration_contract = calibration_profile.to_manifest()
         return BaseModelOutputWithPast(
             last_hidden_state=cast(torch.FloatTensor, hidden_states)
         )
@@ -243,7 +320,7 @@ class QuantGemma4VisionModel(QuantModuleBase):
         """Run the pixel-values-only static vision graph for torch.export.
 
         All position-dependent tensors are materialized by ``as_export_module``.
-        The exported ABI therefore contains only the processor's padded patch
+        The exported ABI therefore contains only the compact static patch
         values and cannot mix runtime coordinates with baked encoder or pooler
         templates.
         """
@@ -260,7 +337,8 @@ class QuantGemma4VisionModel(QuantModuleBase):
         # Static profiles place all valid pooled rows in one prefix.  Slice and
         # reshape reproduce eager ``hidden_states[pooler_mask]`` without a
         # Boolean tensor in the exported graph.
-        hidden_states = hidden_states[:, : self.num_valid_pool_outputs, :]
+        if self.num_valid_pool_outputs != self.output_length:
+            hidden_states = hidden_states[:, : self.num_valid_pool_outputs, :]
         hidden_states = hidden_states.reshape(-1, self.config.hidden_size)
         hidden_states = self._fq(hidden_states, self.obs_strip_padding)
 
@@ -285,6 +363,7 @@ class QuantGemma4VisionModel(QuantModuleBase):
         *,
         pixel_position_ids: torch.Tensor,
         spatial_pooling: bool = False,
+        static_profile: Optional["Gemma4StaticVisionProfile"] = None,
         **kwargs,
     ) -> nn.Module:
         """Prepare the model for torch.export by precomputing static tensors.
@@ -333,6 +412,13 @@ class QuantGemma4VisionModel(QuantModuleBase):
                 f"got {tuple(pixel_position_ids.shape)}."
             )
 
+        if static_profile is None:
+            static_profile = getattr(self, "static_vision_profile", None)
+        if static_profile is not None:
+            self.require_static_compact_calibration(static_profile)
+            static_profile.validate(vision_config=self.config)
+            static_profile.validate_image_position_ids(pixel_position_ids, compact=True)
+
         pooling_kernel_size = self.config.pooling_kernel_size
         max_patches = pixel_position_ids.shape[-2]
         self.output_length = max_patches // (pooling_kernel_size * pooling_kernel_size)
@@ -352,11 +438,15 @@ class QuantGemma4VisionModel(QuantModuleBase):
             mode=mode,
             pixel_position_ids=pixel_position_ids,
         )
+        profile_kwargs = (
+            {"static_profile": static_profile} if static_profile is not None else {}
+        )
         self.pooler_export = self.pooler.as_export_module(
             mode=mode,
             output_length=self.output_length,
             pixel_position_ids=pixel_position_ids,
             spatial_pooling=spatial_pooling,
+            **profile_kwargs,
         )
         self.num_valid_pool_outputs = int(self.pooler_export.num_valid_outputs)
         if not 0 < self.num_valid_pool_outputs <= self.output_length:

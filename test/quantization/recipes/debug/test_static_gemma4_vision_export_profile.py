@@ -26,6 +26,7 @@ except ModuleNotFoundError:
 install_optional_dependency_stubs()
 
 import unittest
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import cast
 
@@ -37,6 +38,9 @@ from tico.quantization.wrapq.mode import Mode
 from tico.quantization.wrapq.wrappers.gemma4.export_adapters import (
     build_gemma4_vision_prefill_export_module,
     Gemma4VisionPrefillExportAdapter,
+)
+from tico.quantization.wrapq.wrappers.gemma4.quant_vision_model import (
+    QuantGemma4VisionModel,
 )
 from tico.quantization.wrapq.wrappers.gemma4.static_vision_profile import (
     Gemma4StaticVisionProfile,
@@ -81,9 +85,10 @@ class _FakeVisionModel(nn.Module):
         *,
         pixel_position_ids: torch.Tensor,
         spatial_pooling: bool = False,
+        static_profile: Gemma4StaticVisionProfile | None = None,
     ) -> nn.Module:
         """Return one deterministic static model."""
-        del spatial_pooling
+        del spatial_pooling, static_profile
         if mode != "prefill":
             raise ValueError(mode)
         self.export_calls += 1
@@ -167,6 +172,54 @@ class TestGemma4StaticVisionExportProfile(unittest.TestCase):
 
         self.assertIs(first, second)
         self.assertEqual(wrapped_model.vision_model.export_calls, 1)
+
+    def test_runtime_bakes_compact_coordinates_for_a_padded_processor(self) -> None:
+        """The processor capacity never determines the static graph length."""
+        profile = replace(self.profile, max_soft_tokens=6)
+        wrapped_model = _FakeWrappedModel()
+        runtime = cast(
+            StaticGemma4Runtime,
+            SimpleNamespace(
+                _wrapped_model=wrapped_model,
+                device=torch.device("cpu"),
+                vision_prefill=None,
+                vision_profile=profile,
+            ),
+        )
+        padded_ids = profile.build_image_position_ids()
+        pixels = torch.zeros(1, profile.num_patches, profile.patch_vector_size)
+        compact_pixels, compact_ids = profile.compact_inputs(pixels, padded_ids)
+        module = StaticGemma4Runtime._get_or_create_vision_prefill(runtime, compact_ids)
+        self.assertIsNotNone(wrapped_model.vision_model.last_position_ids)
+        assert wrapped_model.vision_model.last_position_ids is not None
+        self.assertEqual(
+            tuple(wrapped_model.vision_model.last_position_ids.shape), (1, 4, 2)
+        )
+        self.assertEqual(tuple(module(compact_pixels).shape), (1, 4, 3))
+        with self.assertRaisesRegex(ValueError, "does not match"):
+            StaticGemma4Runtime._get_or_create_vision_prefill(runtime, padded_ids)
+
+    def test_runtime_rejects_legacy_quantized_vision_before_building(self) -> None:
+        """Loading legacy padded qparams cannot silently specialize a compact graph."""
+        vision_model = object.__new__(QuantGemma4VisionModel)
+        nn.Module.__init__(vision_model)
+        vision_model._mode = Mode.QUANT
+        wrapped_model = _FakeWrappedModel()
+        wrapped_model.vision_tower = _FakePTQWrapper(vision_model)
+        runtime = cast(
+            StaticGemma4Runtime,
+            SimpleNamespace(
+                _wrapped_model=wrapped_model,
+                device=torch.device("cpu"),
+                vision_prefill=None,
+                vision_profile=self.profile,
+            ),
+        )
+        with self.assertRaisesRegex(RuntimeError, "fresh compact calibration"):
+            StaticGemma4Runtime._get_or_create_vision_prefill(
+                runtime, self.position_ids
+            )
+        self.assertIsNone(runtime.vision_prefill)
 
     def test_runtime_rejects_a_different_position_profile(self) -> None:
         """A new patch layout must use a new static runtime instance."""

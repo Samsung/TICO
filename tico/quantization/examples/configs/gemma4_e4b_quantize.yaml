@@ -25,6 +25,8 @@ calibration:
 
 model_args:
   vision:
+    # Fixed-geometry calibration compacts processor patches on the host.
+    # Recalibrate padded checkpoints before exporting compact vision graphs.
     profile: gemma4_66x36_264
     validate_static_layout: false
 

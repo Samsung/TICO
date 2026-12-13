@@ -42,6 +42,9 @@ if TYPE_CHECKING:
     from tico.quantization.wrapq.wrappers.gemma4.quant_vision_pooler import (
         QuantGemma4VisionPooler,
     )
+    from tico.quantization.wrapq.wrappers.gemma4.static_vision_profile import (
+        Gemma4StaticVisionProfile,
+    )
 
 
 def _unwrap(module: nn.Module) -> nn.Module:
@@ -498,7 +501,8 @@ class Gemma4VisionPostProjectionExportAdapter(nn.Module):
             quantized=self.quantized,
         )
 
-        hidden_states = hidden_states[:, : self.num_valid_pool_outputs, :]
+        if hidden_states.shape[1] != self.num_valid_pool_outputs:
+            hidden_states = hidden_states[:, : self.num_valid_pool_outputs, :]
         hidden_states = hidden_states.reshape(-1, self.hidden_size)
         hidden_states = _apply_export_observer(
             hidden_states,
@@ -575,6 +579,7 @@ def build_gemma4_vision_split_export_bundle(
     output_dtype: torch.dtype = torch.float32,
     mode: str = "prefill",
     spatial_pooling: bool = False,
+    static_profile: Gemma4StaticVisionProfile | None = None,
 ) -> Gemma4VisionSplitExportBundle:
     """Build directly chainable Gemma4 vision modules for split export.
 
@@ -600,6 +605,7 @@ def build_gemma4_vision_split_export_bundle(
         pixel_position_ids=pixel_position_ids,
         mode=mode,
         spatial_pooling=spatial_pooling,
+        static_profile=static_profile,
     )
 
     vision_tower = getattr(wrapped_model, "vision_tower", None)
