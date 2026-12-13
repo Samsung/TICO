@@ -272,6 +272,14 @@ This list intentionally mixes legalization and optimization today; the implement
 contains a TODO to separate those concerns more explicitly. Adding a pass class does
 not automatically schedule it. It must be inserted into this explicit pipeline.
 
+`LowerToResizeNearestNeighbor` emits a channel-last resize with an output size
+of `[height, width]`, preserving batch and channel dimensions. The internal
+`circle_custom.resize_nearest_neighbor` operator owns this contract for both eager
+and fake execution, including independent height/width ratios and dtype/device
+preservation and a contiguous NHWC output. Eager sampling matches the serialized
+Circle options `alignCorners=False` and `halfPixelCenters=False`; a full NHWC
+shape is not a valid size argument.
+
 `LowerCopy` preserves `aten.copy`'s destination dtype by casting the source when
 needed before either reusing it for equal shapes or expanding it to the destination
 shape. The cast does not change other users of the source tensor.
