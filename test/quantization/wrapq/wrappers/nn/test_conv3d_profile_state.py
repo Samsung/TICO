@@ -367,6 +367,50 @@ class TestConv3dProfileState(unittest.TestCase):
                                 getattr(restored.wrapped, observer.name), observer
                             )
 
+    def test_legacy_full_module_flag_is_ignored_after_serialization_and_deepcopy(self):
+        for special in (False, True):
+            prepared = self._prepare(stride=2)
+            sample = torch.randn(
+                1, 1, 2 if special else 4, 2 if special else 3, 2 if special else 3
+            )
+            prepared.wrapped.initialize_observation_profile(sample.shape)
+            self._run(prepared, [sample])
+            source = convert(prepared)
+            expected_profile = source.wrapped._dynamic_profile
+            expected_names = tuple(name for name, _ in source.named_observers())
+            for legacy_flag in (False, True):
+                with self.subTest(special=special, legacy_flag=legacy_flag):
+                    # Historical whole-module checkpoints retain this obsolete
+                    # field. Its value must not override the owned profile/sites.
+                    source.wrapped._dynamic_obs_calibrated = legacy_flag
+                    stream = io.BytesIO()
+                    torch.save(source, stream)
+                    stream.seek(0)
+                    for restored in (
+                        torch.load(stream, weights_only=False),
+                        copy.deepcopy(source),
+                    ):
+                        self.assertEqual(
+                            restored.wrapped._dynamic_obs_calibrated, legacy_flag
+                        )
+                        self.assertEqual(
+                            restored.wrapped._dynamic_profile, expected_profile
+                        )
+                        self.assertEqual(
+                            tuple(name for name, _ in restored.named_observers()),
+                            expected_names,
+                        )
+                        self._assert_same_frozen(source, restored, sample)
+                        for observers in (
+                            restored.wrapped._input_slice_obs,
+                            restored.wrapped._conv2d_obs,
+                            restored.wrapped._acc_obs,
+                        ):
+                            for observer in observers.values():
+                                self.assertIs(
+                                    getattr(restored.wrapped, observer.name), observer
+                                )
+
     def test_boundary_per_channel_axes_and_native_shapes_survive_restore(self):
         for unbatched in (False, True):
             with self.subTest(unbatched=unbatched):

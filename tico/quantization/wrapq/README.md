@@ -1030,6 +1030,10 @@ observer state. Existing frozen and manual full-patch checkpoints with no explic
 marker restore as full-patch-only; the canonical checkpoint/import paths are unchanged.
 Restored full-patch identification persists before the runner resets statistics,
 so that reset cannot make its observer inventory input-dependent again.
+Profile initialization and replacement construct all observers before registering
+them. Construction or registration failure retains the previous inventory,
+ownership and profile, allowing a corrected initialization to be retried. This
+local guarantee does not make a whole-model `load_state_dict()` transactional.
 
 The decomposition uses temporal slices,
 Conv2d operations and accumulation while preserving `padding_mode` (`zeros`,

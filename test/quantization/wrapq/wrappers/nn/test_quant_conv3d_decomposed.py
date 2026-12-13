@@ -182,14 +182,18 @@ class TestQuantConv3dDecomposed(unittest.TestCase):
 
     def test_dynamic_observers_created(self):
         """Test that dynamic observers are created during first forward pass."""
-        self.assertFalse(self.q_conv._dynamic_obs_calibrated)
+        self.assertIsNone(self.q_conv._dynamic_profile)
+        self.assertEqual(self.q_conv._input_slice_obs, {})
+        self.assertEqual(self.q_conv._conv2d_obs, {})
+        self.assertEqual(self.q_conv._acc_obs, {})
+        self.assertEqual(
+            tuple(name for name, _ in self.q_conv.named_observers()),
+            ("weight", "act_in", "act_out"),
+        )
 
         # Enable calibration
         self.q_conv.enable_calibration()
         _ = self.q_conv(self.x)
-
-        # Observers should be created
-        self.assertTrue(self.q_conv._dynamic_obs_calibrated)
 
         # Check observer counts
         kT = self.fp32.kernel_size[0]  # 2
@@ -198,6 +202,25 @@ class TestQuantConv3dDecomposed(unittest.TestCase):
         self.assertEqual(len(self.q_conv._input_slice_obs), kT)
         self.assertEqual(len(self.q_conv._conv2d_obs), kT)
         self.assertEqual(len(self.q_conv._acc_obs), T_out)
+        self.assertEqual(self.q_conv._dynamic_profile, (kT, T_out))
+        expected_names = (
+            "weight",
+            "act_in",
+            "act_out",
+            *(f"input_slice_k{k}" for k in range(kT)),
+            *(f"conv2d_out_k{k}" for k in range(kT)),
+            *(f"accumulator_t{t}" for t in range(T_out)),
+        )
+        self.assertEqual(
+            tuple(name for name, _ in self.q_conv.named_observers()), expected_names
+        )
+        for observers in (
+            self.q_conv._input_slice_obs,
+            self.q_conv._conv2d_obs,
+            self.q_conv._acc_obs,
+        ):
+            for observer in observers.values():
+                self.assertIs(getattr(self.q_conv, observer.name), observer)
 
     def test_observers_reused_across_calls(self):
         """Test that observers are reused when input shape doesn't change."""
