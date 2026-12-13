@@ -26,8 +26,8 @@ from circle_schema import circle
 from tico.circle import CircleDocument
 from tico.quantization.config.ptq import PTQConfig
 from tico.quantization.config.specs import affine, mx
-from tico.quantization.passes.fold_quant_ops import FoldQuantOps
 from tico.quantization.passes.legalize_mx_affine_domains import run_target_reference
+from tico.quantization.passes.remove_weight_dequant_op import RemoveWeightDequantOp
 from tico.quantization.wrapq.dtypes import DType
 from tico.quantization.wrapq.qscheme import QScheme
 from tico.quantization.wrapq.utils.version import has_transformers_for
@@ -166,14 +166,15 @@ class TestMxTextExport(unittest.TestCase):
 
     def _convert(self, module, args, optimize):
         snapshots: list[torch.export.ExportedProgram] = []
-        original = FoldQuantOps.call
+        # Snapshot executable Q/DQ before weight dequantization is folded.
+        original = RemoveWeightDequantOp.call
 
         def capture(pass_instance, ep):
             if not snapshots:
                 snapshots.append(copy.deepcopy(ep))
             return original(pass_instance, ep)
 
-        with patch.object(FoldQuantOps, "call", capture):
+        with patch.object(RemoveWeightDequantOp, "call", capture):
             model = tico.convert(
                 module.eval(),
                 args,

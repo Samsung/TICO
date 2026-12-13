@@ -24,9 +24,9 @@ import tico
 import torch
 from tico.circle import CircleDocument
 from tico.circle.runtime import CircleReferenceRuntime, ExecutionMode
-from tico.quantization.passes.fold_quant_ops import _inherit_qparam_from_view_chain
+from tico.quantization.passes.resolve_transport_domains import ResolveTransportDomains
 from tico.serialize.quant_param import QPARAM_KEY, QuantParam
-from tico.utils.errors import InvalidArgumentError
+from tico.utils.errors import NotYetSupportedError
 
 
 class _Pad(torch.nn.Module):
@@ -174,14 +174,12 @@ class PadDomainExportTest(unittest.TestCase):
         )
 
     def test_nonzero_padding_remains_unsupported(self):
-        with self.assertRaisesRegex(
-            InvalidArgumentError, "Only support 0 value padding"
-        ):
+        with self.assertRaisesRegex(NotYetSupportedError, "zero padding"):
             tico.convert(
                 _Pad((0.125, 128), (0.5, 3), fill=1.0).eval(), (torch.ones(1, 3),)
             )
 
-    def test_affine_per_channel_source_is_not_inherited(self):
+    def test_zero_padding_preserves_an_unchanged_affine_channel_axis(self):
         class PadOnly(torch.nn.Module):
             def forward(self, value):
                 return torch.ops.aten.constant_pad_nd.default(value, [1, 1], 0.0)
@@ -199,8 +197,9 @@ class PadDomainExportTest(unittest.TestCase):
             dtype="uint8",
             quantized_dimension=0,
         )
-        self.assertFalse(_inherit_qparam_from_view_chain(pad))
-        self.assertNotIn(QPARAM_KEY, pad.meta)
+        ResolveTransportDomains().call(exported)
+        self.assertEqual(pad.meta[QPARAM_KEY], source.meta[QPARAM_KEY])
+        self.assertIsNot(pad.meta[QPARAM_KEY], source.meta[QPARAM_KEY])
 
 
 if __name__ == "__main__":

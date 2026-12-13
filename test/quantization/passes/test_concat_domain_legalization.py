@@ -40,11 +40,7 @@ from tico.circle.runtime import CircleReferenceRuntime, ExecutionMode
 from tico.ops import Concat
 from tico.quantization.config.ptq import PTQConfig
 from tico.quantization.config.specs import affine
-from tico.quantization.passes.insert_quantize_on_dtype_mismatch import (
-    InsertQuantizeOnDtypeMismatch,
-)
-from tico.quantization.passes.propagate_qparam_backward import PropagateQParamBackward
-from tico.quantization.passes.propagate_qparam_forward import PropagateQParamForward
+from tico.quantization.passes.resolve_transport_domains import ResolveTransportDomains
 from tico.quantization.wrapq.dtypes import DType
 from tico.quantization.wrapq.observers.affine_base import AffineObserverBase
 from tico.quantization.wrapq.qscheme import QScheme
@@ -155,7 +151,7 @@ class ConcatDomainLegalizationPassTest(unittest.TestCase):
             for node in nodes
             if QPARAM_KEY in node.meta
         }
-        InsertQuantizeOnDtypeMismatch().call(exported)
+        ResolveTransportDomains().call(exported)
         self.assertEqual(list(exported.graph.nodes), nodes)
         self.assertEqual(str(exported.graph), text)
         for node, qparam in qparams.items():
@@ -190,7 +186,7 @@ class ConcatDomainLegalizationPassTest(unittest.TestCase):
                     exported, cat, (lhs_node, rhs_node) = self._prepare(
                         module, (lhs, rhs), output
                     )
-                    InsertQuantizeOnDtypeMismatch().call(exported)
+                    ResolveTransportDomains().call(exported)
                     operands = tuple(cat.args[0])
                     # The matching connection is untouched, the other one is
                     # converted; producers keep their own domains.
@@ -209,7 +205,7 @@ class ConcatDomainLegalizationPassTest(unittest.TestCase):
         lhs, rhs = _qp("uint8", 0.125, 128), _qp("uint8", 0.0625, 96)
         output = _qp("uint8", 0.25, 64)
         exported, cat, nodes = self._prepare(WidthConcatModule(), (lhs, rhs), output)
-        InsertQuantizeOnDtypeMismatch().call(exported)
+        ResolveTransportDomains().call(exported)
         for operand, source in zip(cat.args[0], nodes):
             self._assert_quantize(operand, source, output)
         self.assertEqual(nodes[0].meta[QPARAM_KEY], lhs)
@@ -225,7 +221,7 @@ class ConcatDomainLegalizationPassTest(unittest.TestCase):
                 nodes[1].meta[QPARAM_KEY].min = [-3.0]
                 nodes[1].meta[QPARAM_KEY].max = [5.0]
                 before = str(exported.graph)
-                InsertQuantizeOnDtypeMismatch().call(exported)
+                ResolveTransportDomains().call(exported)
                 self.assertEqual(str(exported.graph), before)
                 self.assertEqual(tuple(cat.args[0]), tuple(nodes))
                 self.assertFalse(
@@ -244,7 +240,7 @@ class ConcatDomainLegalizationPassTest(unittest.TestCase):
                     WidthConcatModule(), (shared, shared), output
                 )
                 graph_output = exported.graph.output_node()
-                InsertQuantizeOnDtypeMismatch().call(exported)
+                ResolveTransportDomains().call(exported)
                 # Concat stays in the shared input grid; no derived grid is
                 # synthesized. One Quantize moves the whole result to B.
                 self.assertEqual(tuple(cat.args[0]), tuple(nodes))
@@ -271,7 +267,7 @@ class ConcatDomainLegalizationPassTest(unittest.TestCase):
             if node.target == torch.ops.aten.permute.default
         )
         graph_output = exported.graph.output_node()
-        InsertQuantizeOnDtypeMismatch().call(exported)
+        ResolveTransportDomains().call(exported)
         first, second, third = tuple(cat.args[0])
         self.assertIs(first, third)
         self._assert_quantize(first, lhs_node, rhs)
@@ -295,7 +291,7 @@ class ConcatDomainLegalizationPassTest(unittest.TestCase):
             _qp("uint8", 0.125, 128),
         )
         with self.assertRaisesRegex(NotYetSupportedError, "per-tensor affine"):
-            InsertQuantizeOnDtypeMismatch().call(exported)
+            ResolveTransportDomains().call(exported)
 
     def test_propagation_preserves_established_domains_for_every_direction(
         self,
@@ -308,13 +304,15 @@ class ConcatDomainLegalizationPassTest(unittest.TestCase):
         for module in (WidthConcatModule(), ChannelConcatModule()):
             with self.subTest(module=type(module).__name__, direction="forward"):
                 exported, cat, nodes = self._prepare(module, (lhs, lhs), output)
-                PropagateQParamForward().call(exported)
-                self.assertEqual(cat.meta[QPARAM_KEY], output)
+                ResolveTransportDomains().call(exported)
+                self.assertEqual(
+                    exported.graph.output_node().args[0][0].meta[QPARAM_KEY], output
+                )
                 for node in nodes:
                     self.assertEqual(node.meta[QPARAM_KEY], lhs)
             with self.subTest(module=type(module).__name__, direction="backward"):
                 exported, cat, nodes = self._prepare(module, (lhs, rhs), output)
-                PropagateQParamBackward().call(exported)
+                ResolveTransportDomains().call(exported)
                 self.assertEqual(nodes[0].meta[QPARAM_KEY], lhs)
                 self.assertEqual(nodes[1].meta[QPARAM_KEY], rhs)
                 self.assertEqual(cat.meta[QPARAM_KEY], output)
@@ -326,13 +324,13 @@ class ConcatDomainLegalizationPassTest(unittest.TestCase):
                 exported, cat, args = _export_cat(module)
                 for node in args.tensors:
                     node.meta[QPARAM_KEY] = copy.deepcopy(domain)
-                PropagateQParamForward().call(exported)
+                ResolveTransportDomains().call(exported)
                 self.assertEqual(cat.meta[QPARAM_KEY], domain)
                 self.assertIsNot(cat.meta[QPARAM_KEY], args.tensors[0].meta[QPARAM_KEY])
             with self.subTest(module=type(module).__name__, direction="backward"):
                 exported, cat, args = _export_cat(module)
                 cat.meta[QPARAM_KEY] = copy.deepcopy(domain)
-                PropagateQParamBackward().call(exported)
+                ResolveTransportDomains().call(exported)
                 for node in args.tensors:
                     self.assertEqual(node.meta[QPARAM_KEY], domain)
                     self.assertIsNot(node.meta[QPARAM_KEY], cat.meta[QPARAM_KEY])

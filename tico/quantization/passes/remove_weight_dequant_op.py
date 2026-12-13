@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from typing import Any, List, Optional, TYPE_CHECKING
+from typing import Any, Optional, TYPE_CHECKING
 
 if TYPE_CHECKING:
     import torch.fx
@@ -23,20 +23,20 @@ from torch._export.utils import (
     is_buffer,
     is_lifted_tensor_constant,
 )
-from torch._subclasses.fake_tensor import FakeTensor
 from torch.export import ExportedProgram
 
 from tico.quantization.passes.preserve_embedding_quantization import EXPLICIT_EMBEDDING
+from tico.quantization.passes.transport_domains import constant_tensors, same_domain
 
 from tico.serialize.quant_param import QPARAM_KEY, QuantParam, to_qparam_dtype
 from tico.utils import logging
+from tico.utils.errors import NotYetSupportedError
 from tico.utils.passes import PassBase, PassResult
 from tico.utils.trace_decorators import trace_graph_diff_on_pass
 from tico.utils.utils import get_quant_dtype
 from tico.utils.validate_args_kwargs import (
     DequantizePerChannelArgs,
     DequantizePerTensorArgs,
-    parse_node_args,
 )
 
 
@@ -114,46 +114,6 @@ def infer_dtype(quant_min: int, quant_max: int, dtype: torch.dtype) -> str:
     return logical_dtype
 
 
-def _same_optional_float_list(
-    lhs: Optional[List[float]],
-    rhs: Optional[List[float]],
-) -> bool:
-    """Return whether two optional float lists have identical values."""
-    if lhs is None or rhs is None:
-        return lhs is rhs
-
-    if len(lhs) != len(rhs):
-        return False
-
-    return all(l == r for l, r in zip(lhs, rhs))
-
-
-def _same_optional_int_list(
-    lhs: Optional[List[int]],
-    rhs: Optional[List[int]],
-) -> bool:
-    """Return whether two optional integer lists have identical values."""
-    if lhs is None or rhs is None:
-        return lhs is rhs
-
-    if len(lhs) != len(rhs):
-        return False
-
-    return all(l == r for l, r in zip(lhs, rhs))
-
-
-def _same_quant_param(lhs: QuantParam, rhs: QuantParam) -> bool:
-    """Return whether two quantization parameter objects are equivalent."""
-    return (
-        _same_optional_float_list(lhs.scale, rhs.scale)
-        and _same_optional_int_list(lhs.zero_point, rhs.zero_point)
-        and lhs.quantized_dimension == rhs.quantized_dimension
-        and _same_optional_float_list(lhs.min, rhs.min)
-        and _same_optional_float_list(lhs.max, rhs.max)
-        and lhs.dtype == rhs.dtype
-    )
-
-
 def _extract_dequantize_args(
     dq: torch.fx.Node,
 ) -> Optional[DequantizePerChannelArgs | DequantizePerTensorArgs]:
@@ -164,12 +124,19 @@ def _extract_dequantize_args(
     dequantize_per_tensor = _get_quantized_decomposed_default_op(
         "dequantize_per_tensor"
     )
+    args: tuple[Any, ...] = dq.args
+    kwargs: dict[str, Any] = dict(dq.kwargs)
+    if kwargs.pop("out_dtype", None) is not None:
+        raise NotYetSupportedError(
+            f"Weight Dequantize {dq.name}: explicit out_dtype is unsupported; "
+            "its dtype conversion cannot be discarded during materialization."
+        )
 
     if dequantize_per_channel is not None and dq.target == dequantize_per_channel:
-        return parse_node_args(DequantizePerChannelArgs, dq)
+        return DequantizePerChannelArgs(*args, **kwargs)
 
     if dequantize_per_tensor is not None and dq.target == dequantize_per_tensor:
-        return parse_node_args(DequantizePerTensorArgs, dq)
+        return DequantizePerTensorArgs(*args, **kwargs)
 
     return None
 
@@ -178,13 +145,14 @@ def _build_quant_param(
     exported_program: ExportedProgram,
     dq: torch.fx.Node,
     dq_args: DequantizePerChannelArgs | DequantizePerTensorArgs,
-    q_weight: torch.fx.Node,
+    storage_dtype: torch.dtype,
 ) -> QuantParam:
     """Build quantization parameters from a dequantize node."""
-    q_weight_meta = q_weight.meta["val"]
-    assert isinstance(q_weight_meta, FakeTensor)
-    # Weight should have quantized values.
-    assert q_weight_meta.dtype != torch.float
+    if dq_args.dtype != storage_dtype:
+        raise RuntimeError(
+            f"{dq.name} declares storage dtype {dq_args.dtype} but its constant "
+            f"stores {storage_dtype}; dequantization cannot be removed."
+        )
 
     quant_param = QuantParam()
     if isinstance(dq_args, DequantizePerChannelArgs):
@@ -199,7 +167,7 @@ def _build_quant_param(
         quant_param.dtype = infer_dtype(
             dq_args.quant_min,
             dq_args.quant_max,
-            q_weight_meta.dtype,
+            storage_dtype,
         )
     elif isinstance(dq_args, DequantizePerTensorArgs):
         quant_param.scale = [dq_args.scale]
@@ -207,7 +175,7 @@ def _build_quant_param(
         quant_param.dtype = infer_dtype(
             dq_args.quant_min,
             dq_args.quant_max,
-            q_weight_meta.dtype,
+            storage_dtype,
         )
     else:
         raise RuntimeError(f"Invalid DQ target: {dq.target}")
@@ -249,6 +217,8 @@ class RemoveWeightDequantOp(PassBase):
         graph_module = exported_program.graph_module
         graph: torch.fx.Graph = graph_module.graph
         dequantize_ops = _get_dequantize_ops()
+        weights = constant_tensors(exported_program)
+        modified = False
 
         for dq in graph.nodes:
             if not dq.op == "call_function":
@@ -257,19 +227,24 @@ class RemoveWeightDequantOp(PassBase):
             if dq.target not in dequantize_ops:
                 continue
 
+            # Activation Q/DQ and user-input DQ are not weight materialization.
+            # Check this before parsing weight-only arguments (e.g. out_dtype).
+            q_weight = dq.args[0] if dq.args else dq.kwargs.get("input")
+            if (
+                not isinstance(q_weight, torch.fx.Node)
+                or q_weight.op != "placeholder"
+                or q_weight.name in exported_program.graph_signature.user_inputs
+                or q_weight not in weights
+            ):
+                continue
+
             dq_args = _extract_dequantize_args(dq)
             if dq_args is None:
                 raise RuntimeError(f"Invalid DQ target: {dq.target}")
 
-            q_weight = dq_args.input
-            # All weights are placeholders.
-            if (
-                q_weight.op != "placeholder"
-                or q_weight.name in exported_program.graph_signature.user_inputs
-            ):
-                continue
-
-            quant_param = _build_quant_param(exported_program, dq, dq_args, q_weight)
+            quant_param = _build_quant_param(
+                exported_program, dq, dq_args, weights[q_weight].dtype
+            )
 
             if QPARAM_KEY in q_weight.meta:
                 existing_quant_param = q_weight.meta[QPARAM_KEY]
@@ -278,7 +253,7 @@ class RemoveWeightDequantOp(PassBase):
                         f"{q_weight.name} has invalid quantization metadata."
                     )
 
-                if not _same_quant_param(existing_quant_param, quant_param):
+                if not same_domain(existing_quant_param, quant_param):
                     raise RuntimeError(
                         f"{dq.name} cannot be removed because {q_weight.name} "
                         "is already annotated with different quantization parameters."
@@ -286,6 +261,7 @@ class RemoveWeightDequantOp(PassBase):
 
             else:
                 q_weight.meta[QPARAM_KEY] = quant_param
+                modified = True
 
             if dq.meta.get(EXPLICIT_EMBEDDING):
                 # Keep the CPU float edge while shared FC consumers still see
@@ -293,14 +269,15 @@ class RemoveWeightDequantOp(PassBase):
                 for user in list(dq.users):
                     if not user.meta.get(EXPLICIT_EMBEDDING):
                         user.replace_input_with(dq, q_weight)
+                        modified = True
                 continue
 
+            modified = bool(dq.users) or modified
             dq.replace_all_uses_with(q_weight, propagate_meta=False)
             logger.debug(f"{dq.name} is removed.")
 
-        graph.eliminate_dead_code()
+        modified = graph.eliminate_dead_code() or modified
         graph.lint()
         graph_module.recompile()
 
-        # Run only once.
-        return PassResult(False)
+        return PassResult(modified)

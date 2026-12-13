@@ -21,8 +21,8 @@ import torch
 from tico.passes import ops
 from tico.passes.decompose_fake_quantize import DecomposeFakeQuantize
 from tico.passes.remove_unused_placeholder import RemoveUnusedPlaceholder
-from tico.quantization.passes.fold_quant_ops import FoldQuantOps
 from tico.quantization.passes.legalize_quantized_clamp import LegalizeQuantizedClamp
+from tico.quantization.passes.resolve_transport_domains import ResolveTransportDomains
 from tico.quantization.wrapq.utils.check_missing_qparam import check_missing_qparam
 from tico.serialize.quant_param import QPARAM_KEY
 from tico.utils.errors import NotYetSupportedError
@@ -111,7 +111,7 @@ def _fold_fake_quant(
     """Export a module and fold its Q-DQ pairs to qparam metadata."""
     exported_program = torch.export.export(module.eval(), args)
     DecomposeFakeQuantize().call(exported_program)
-    FoldQuantOps().call(exported_program)
+    ResolveTransportDomains().call(exported_program)
     return exported_program
 
 

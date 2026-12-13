@@ -28,7 +28,6 @@ from tico.passes.convert_layout_op_to_reshape import ConvertLayoutOpToReshape
 
 from tico.passes.decompose_fake_quantize import DecomposeFakeQuantize
 from tico.passes.fill_meta_val import FillMetaVal
-from tico.quantization.passes.fold_quant_ops import FoldQuantOps
 from tico.quantization.passes.legalize_mx_affine_domains import (
     LegalizeMxAffineDomains,
     run_target_reference,
@@ -39,6 +38,7 @@ from tico.quantization.passes.remove_weight_dequant_op import (
     get_constant,
     RemoveWeightDequantOp,
 )
+from tico.quantization.passes.resolve_transport_domains import ResolveTransportDomains
 from tico.serialize.quant_param import QPARAM_KEY
 from tico.utils.convert import traced_run_decompositions
 from tico.utils.errors import NotYetSupportedError
@@ -367,7 +367,9 @@ class LegalizeMxAffineDomainsTest(unittest.TestCase):
                     self.assertTrue(torch.equal(actual, expected))
                     self.assertTrue(torch.equal(actual_source, left))
                     self._assert_idempotent(ep)
-                    PassManager([FoldQuantOps(), PropagateQParamForward()]).run(ep)
+                    PassManager(
+                        [ResolveTransportDomains(), PropagateQParamForward()]
+                    ).run(ep)
                     if not affine_source:
                         self.assertEqual(sliced.meta[QPARAM_KEY].dtype, "mxint8")
                         self.assertEqual(sliced.meta[QPARAM_KEY].quantized_dimension, 1)
@@ -410,7 +412,7 @@ class LegalizeMxAffineDomainsTest(unittest.TestCase):
         expected = _affine_qdq(quantize_mx(left * right, "int8", -1), 0.007, 19)
         self.assertTrue(torch.equal(_execute(ep, x, cos), expected))
         self._assert_idempotent(ep)
-        PassManager([FoldQuantOps(), PropagateQParamForward()]).run(ep)
+        PassManager([ResolveTransportDomains(), PropagateQParamForward()]).run(ep)
         self.assertEqual(q.meta[QPARAM_KEY].dtype, "mxint8")
         self.assertEqual(q.meta[QPARAM_KEY].quantized_dimension, 2)
 
@@ -691,7 +693,9 @@ class LegalizeMxAffineDomainsTest(unittest.TestCase):
         self.assertTrue(torch.equal(actual_affine, expected_affine))
         self.assertTrue(torch.equal(actual_bias, module.bias))
         self._assert_idempotent(ep)
-        PassManager([FoldQuantOps(), RemoveWeightDequantOp(), QuantizeBias()]).run(ep)
+        PassManager(
+            [ResolveTransportDomains(), RemoveWeightDequantOp(), QuantizeBias()]
+        ).run(ep)
         self.assertIs(native.args[1], affine.args[1])
         weight_node = native.args[1]
         self.assertEqual(weight_node.meta[QPARAM_KEY].dtype, "uint8")
@@ -782,7 +786,7 @@ class LegalizeMxAffineDomainsTest(unittest.TestCase):
         self.assertEqual(len(original_inputs), 2)
         for node in original_inputs:
             self.assertTrue(node.meta.get("_preserve_affine_clipping"))
-        PassManager([FoldQuantOps()]).run(ep)
+        PassManager([ResolveTransportDomains()]).run(ep)
         for node in original_inputs:
             self.assertIn(node, ep.graph.nodes)
             self.assertTrue(node.meta.get("_preserve_affine_clipping"))
@@ -1235,7 +1239,7 @@ class LegalizeMxAffineDomainsTest(unittest.TestCase):
                 ep = _export(RoundTrip(kind), x)
                 self.assertFalse(_legalize(ep).modified)
                 self.assertTrue(torch.equal(_execute(ep, x), expected))
-                PassManager([FoldQuantOps()]).run(ep)
+                PassManager([ResolveTransportDomains()]).run(ep)
                 self.assertEqual(len(_nodes(ep, _MQ)), 1)
                 self.assertEqual(len(_nodes(ep, _Q)), 1)
                 ep.graph.lint()
@@ -1301,7 +1305,7 @@ class LegalizeMxAffineDomainsTest(unittest.TestCase):
         grid = _grid(original)
         self.assertTrue(_legalize(ep).modified)
         self.assertTrue(original.meta.get("_preserve_affine_clipping"))
-        PassManager([FoldQuantOps()]).run(ep)
+        PassManager([ResolveTransportDomains()]).run(ep)
         self.assertIn(original, ep.graph.nodes)
         self.assertEqual(_grid(original), grid)
         source = original.args[0]

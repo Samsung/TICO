@@ -298,8 +298,8 @@ def main() -> None:
     print(f"  embedding: {_storage_key(embed_weight)}")
     print(f"  lm_head  : {_storage_key(lm_head_weight)}")
 
-    # Run the full TICO conversion. This is the path that exercises:
-    #   ConstPropPass -> FoldQuantOps -> RemoveWeightDequantOp -> serializer
+    # Full conversion materializes shared weight storage before resolving
+    # transport domains and serializing their final assignments.
     with SuppressWarning(UserWarning, ".*"):
         circle_model = tico.convert(model, (check_tokens,))
 

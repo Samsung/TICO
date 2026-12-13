@@ -68,7 +68,6 @@ from tico.passes.remove_redundant_to_copy import RemoveRedundantToCopy
 from tico.passes.remove_unused_placeholder import RemoveUnusedPlaceholder
 from tico.passes.restore_linear import RestoreLinear
 from tico.passes.segment_index_select import SegmentIndexSelectConst
-from tico.quantization.passes.fold_quant_ops import FoldQuantOps
 from tico.quantization.passes.insert_quantize_on_dtype_mismatch import (
     InsertQuantizeOnDtypeMismatch,
 )
@@ -80,11 +79,12 @@ from tico.quantization.passes.move_affine_quantize_before_layout import (
 from tico.quantization.passes.preserve_embedding_quantization import (
     PreserveEmbeddingQuantization,
 )
-from tico.quantization.passes.propagate_qparam_backward import PropagateQParamBackward
 from tico.quantization.passes.propagate_qparam_forward import PropagateQParamForward
 from tico.quantization.passes.qparam_safe_const_prop import QParamSafeConstPropPass
 from tico.quantization.passes.quantize_bias import QuantizeBias
 from tico.quantization.passes.remove_weight_dequant_op import RemoveWeightDequantOp
+from tico.quantization.passes.resolve_transport_domains import ResolveTransportDomains
+from tico.quantization.passes.transport_domains import validate_transport_domains
 from tico.quantization.wrapq.utils.check_missing_qparam import check_missing_qparam
 from tico.serialize.circle_serializer import build_circle_bytes, build_circle_model
 from tico.serialize.operators.node_visitor import get_support_targets
@@ -348,20 +348,28 @@ def _prepare_exported_program(
         # Each manager retains RESTART within its phase. A downstream change
         # (e.g. Clamp legalization) must never re-enter pre-fold legalization.
         PassManager(passes=pre_fold_passes).run(exported_program)
+        transport_resolver = ResolveTransportDomains()
         quantize_graph = PassManager(
             passes=[
-                FoldQuantOps(),
+                # Stabilize authoritative coded sources before transport can
+                # interpret requests, on every restart (including clamp rewrites).
                 RemoveWeightDequantOp(),
-                PropagateQParamForward(),
-                PropagateQParamBackward(),
-                LegalizeQuantizedClamp(),
                 QParamSafeConstPropPass(),
+                transport_resolver,
+                PropagateQParamForward(),
+                LegalizeQuantizedClamp(),
                 QuantizeBias(),
                 RemoveUnusedPlaceholder(),
                 InsertQuantizeOnDtypeMismatch(),
             ]
         )
         quantize_graph.run(exported_program)
+        # Late writers such as bias quantization may not request a restart.
+        with exported_program.graph_module._set_replace_hook(
+            exported_program.graph_signature.get_replace_hook()
+        ):
+            transport_resolver.call(exported_program)
+        validate_transport_domains(exported_program)
 
         # For `torch.ops.aten.split_with_sizes`, the qparam is attached to the corresponding `getitem` nodes.
         check_missing_qparam(

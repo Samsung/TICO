@@ -22,8 +22,7 @@ import torch
 
 from tico.ops import Concat
 from tico.quantization.passes.mx_qparam import remap_mx_qparam
-from tico.quantization.passes.propagate_qparam_backward import PropagateQParamBackward
-from tico.quantization.passes.propagate_qparam_forward import PropagateQParamForward
+from tico.quantization.passes.resolve_transport_domains import ResolveTransportDomains
 from tico.serialize.quant_param import QPARAM_KEY, QuantParam
 from tico.utils.errors import NotYetSupportedError
 from tico.utils.mx.mx_ops import quantize_mx
@@ -225,27 +224,27 @@ class MXPropagationPassTest(unittest.TestCase):
     def test_forward_remaps_and_is_idempotent(self):
         ep, source, target = self._export()
         source.meta[QPARAM_KEY] = _mx()
-        PropagateQParamForward().call(ep)
+        ResolveTransportDomains().call(ep)
         self.assertEqual(target.meta[QPARAM_KEY], _mx(1))
         before = copy.deepcopy(target.meta[QPARAM_KEY])
-        PropagateQParamForward().call(ep)
+        ResolveTransportDomains().call(ep)
         self.assertEqual(target.meta[QPARAM_KEY], before)
-        self.assertEqual(source.meta[QPARAM_KEY], _mx())
+        self.assertEqual(source.meta[QPARAM_KEY], _mx(2))
 
     def test_forward_rejects_same_dtype_conflicting_destination(self):
         ep, source, target = self._export()
         source.meta[QPARAM_KEY] = _mx()
         target.meta[QPARAM_KEY] = _mx(2)
         with self.assertRaisesRegex(
-            NotYetSupportedError, "Conflicting MX output domain"
+            NotYetSupportedError, "Cannot convert transport edge"
         ):
-            PropagateQParamForward().call(ep)
-        self.assertEqual(target.meta[QPARAM_KEY], _mx(2))
+            ResolveTransportDomains().call(ep)
+        self.assertEqual(source.meta[QPARAM_KEY], _mx(2))
 
     def test_backward_uses_inverse_permutation(self):
         ep, source, target = self._export()
         target.meta[QPARAM_KEY] = _mx(1)
-        PropagateQParamBackward().call(ep)
+        ResolveTransportDomains().call(ep)
         self.assertEqual(source.meta[QPARAM_KEY], _mx(2))
         self.assertEqual(target.meta[QPARAM_KEY], _mx(1))
 
@@ -253,7 +252,10 @@ class MXPropagationPassTest(unittest.TestCase):
         ep, source, target = self._export()
         source.meta[QPARAM_KEY] = _mx(0)
         target.meta[QPARAM_KEY] = _mx(1)
-        PropagateQParamBackward().call(ep)
+        with self.assertRaisesRegex(
+            NotYetSupportedError, "Cannot convert transport edge"
+        ):
+            ResolveTransportDomains().call(ep)
         self.assertEqual(source.meta[QPARAM_KEY], _mx(0))
 
     def test_backward_does_not_infer_unproven_domain_for_shared_producer(self):
@@ -263,7 +265,8 @@ class MXPropagationPassTest(unittest.TestCase):
         # One layout consumer does not prove the MX grouping of every branch.
         # Folding an explicit marker on the producer is a separate operation.
         target.meta[QPARAM_KEY] = _mx(1)
-        PropagateQParamBackward().call(ep)
+        with self.assertRaisesRegex(NotYetSupportedError, "Unproven transport source"):
+            ResolveTransportDomains().call(ep)
         self.assertNotIn(QPARAM_KEY, source.meta)
 
     def test_tico_width_concat_propagates_mx_domains(self):
@@ -281,13 +284,13 @@ class MXPropagationPassTest(unittest.TestCase):
                 )
                 if backward:
                     target.meta[QPARAM_KEY] = _mx(-1)
-                    PropagateQParamBackward().call(ep)
+                    ResolveTransportDomains().call(ep)
                     for source in sources:
                         self.assertEqual(source.meta[QPARAM_KEY], _mx(2))
                 else:
                     for source in sources:
                         source.meta[QPARAM_KEY] = _mx(-1)
-                    PropagateQParamForward().call(ep)
+                    ResolveTransportDomains().call(ep)
                     self.assertEqual(target.meta[QPARAM_KEY], _mx(2))
 
     def test_concat_rejects_mixed_mx_and_float_inputs(self):
@@ -298,4 +301,4 @@ class MXPropagationPassTest(unittest.TestCase):
         sources = [node for node in ep.graph.nodes if node.op == "placeholder"]
         sources[1].meta[QPARAM_KEY] = _mx(-1)
         with self.assertRaisesRegex(NotYetSupportedError, "different MX domains"):
-            PropagateQParamForward().call(ep)
+            ResolveTransportDomains().call(ep)

@@ -22,14 +22,13 @@ from tico.passes.decompose_fake_quantize_tensor_qparams import (
 )
 from tico.quantization import convert, prepare
 from tico.quantization.config.ptq import PTQConfig
-from tico.quantization.passes.fold_quant_ops import FoldQuantOps
 from tico.quantization.passes.propagate_qparam_forward import (
     _is_qparam_fallback_unary_target,
-    _QPARAM_PRESERVING_UNARY_TARGETS,
     PropagateQParamForward,
 )
+from tico.quantization.passes.resolve_transport_domains import ResolveTransportDomains
 from tico.serialize.quant_param import QPARAM_KEY, QuantParam
-from tico.utils.compat.torch import export_produces_slice
+from tico.utils.errors import NotYetSupportedError
 
 
 class LinearPermuteModule(torch.nn.Module):
@@ -63,15 +62,7 @@ class PropagateQParamForwardTest(unittest.TestCase):
         ep = torch.export.export(m, args, kwargs)
 
         DecomposeFakeQuantizeTensorQParams().call(ep)
-        FoldQuantOps().call(ep)
-        # Before pass
-        for node in ep.graph.nodes:
-            if node.op != "call_function":
-                continue
-            if node.target == torch.ops.aten.permute.default:
-                self.assertFalse(QPARAM_KEY in node.meta)
-        target_pass = PropagateQParamForward()
-        target_pass.call(ep)
+        ResolveTransportDomains().call(ep)
         # After pass
         for node in ep.graph.nodes:
             if node.op != "call_function":
@@ -143,7 +134,11 @@ class SingleOpPropagateQParamForwardTest(unittest.TestCase):
         # Before pass
         self.assertFalse(QPARAM_KEY in self.target.meta)
 
-        target_pass = PropagateQParamForward()
+        target_pass = (
+            PropagateQParamForward()
+            if self.target.target == torch.ops.aten.neg.default
+            else ResolveTransportDomains()
+        )
         target_pass.call(self.ep)
 
         # After pass
@@ -165,18 +160,47 @@ class QParamPreservingUnaryTargetsTest(unittest.TestCase):
         class FakeTarget:
             _schema = FakeSchema()
 
-        self.assertNotIn(FakeTarget(), _QPARAM_PRESERVING_UNARY_TARGETS)
         self.assertTrue(_is_qparam_fallback_unary_target(FakeTarget()))
         self.assertFalse(
             _is_qparam_fallback_unary_target(torch.ops.aten.constant_pad_nd.default)
         )
 
-    def test_zero_padding_remains_a_qparam_preserving_target(self) -> None:
-        """Retain the shared-domain backend contract for Pad."""
-        self.assertIn(
-            torch.ops.aten.constant_pad_nd.default,
-            _QPARAM_PRESERVING_UNARY_TARGETS,
-        )
+
+class ArithmeticFallbackDomainTest(unittest.TestCase):
+    def test_only_missing_arithmetic_outputs_inherit_domains(self):
+        class Fallback(torch.nn.Module):
+            def __init__(self, pool):
+                super().__init__()
+                self.pool = pool
+
+            def forward(self, value):
+                if self.pool:
+                    return torch.ops.circle_custom.maxpool2d.default(value, [2, 2])
+                return -value
+
+        for pool in (False, True):
+            with self.subTest(pool=pool):
+                exported = torch.export.export(
+                    Fallback(pool).eval(), (torch.ones(1, 4, 4, 1),)
+                )
+                source = next(
+                    node for node in exported.graph.nodes if node.op == "placeholder"
+                )
+                result = next(
+                    node for node in exported.graph.nodes if node.op == "call_function"
+                )
+                original = QuantParam(dtype="int16", scale=[0.125], zero_point=[0])
+                source.meta[QPARAM_KEY] = original
+                fallback = PropagateQParamForward()
+                self.assertTrue(fallback.call(exported).modified)
+                self.assertEqual(result.meta[QPARAM_KEY], original)
+                self.assertIsNot(result.meta[QPARAM_KEY], original)
+                self.assertFalse(fallback.call(exported).modified)
+                independent = QuantParam(dtype="int16", scale=[0.5], zero_point=[0])
+                result.meta[QPARAM_KEY] = independent
+                self.assertFalse(fallback.call(exported).modified)
+                self.assertEqual(result.meta[QPARAM_KEY], independent)
+                self.assertEqual(source.meta[QPARAM_KEY], original)
 
 
 class PermuteModule(torch.nn.Module):
@@ -226,16 +250,12 @@ class SliceModule(torch.nn.Module):
         super().__init__()
 
     def forward(self, x):
-        return x[:, 1]
+        return x[:, 1:]
 
     def get_example_inputs(self):
         return (torch.randn(2, 3),), {}
 
 
-@unittest.skipUnless(
-    export_produces_slice(),
-    "Skip when torch doesn't produce redundant slices.",
-)
 class SliceTest(SingleOpPropagateQParamForwardTest):
     def test_u8(self):
         self.setup(SliceModule(), torch.ops.aten.slice.Tensor, dtype="uint8")
@@ -299,7 +319,7 @@ class SplitWithSizesTest(unittest.TestCase):
         self.assertNotIn(QPARAM_KEY, split_node.meta)
         self.assertTrue(all(QPARAM_KEY not in node.meta for node in getitem_nodes))
 
-        PropagateQParamForward().call(ep)
+        ResolveTransportDomains().call(ep)
 
         input_qparam = input_node.meta[QPARAM_KEY]
         self.assertNotIn(QPARAM_KEY, split_node.meta)
@@ -314,16 +334,14 @@ class SplitWithSizesTest(unittest.TestCase):
     def test_s16(self):
         self._run_per_tensor_test("int16")
 
-    def test_per_channel_qparam_is_not_propagated(self):
+    def test_unproven_per_channel_split_is_rejected(self):
         ep, _, split_node, getitem_nodes = self._setup(
             dtype="uint8",
             quantized_dimension=1,
         )
 
-        PropagateQParamForward().call(ep)
-
-        self.assertNotIn(QPARAM_KEY, split_node.meta)
-        self.assertTrue(all(QPARAM_KEY not in node.meta for node in getitem_nodes))
+        with self.assertRaisesRegex(NotYetSupportedError, "per-channel split"):
+            ResolveTransportDomains().call(ep)
 
 
 class NegModule(torch.nn.Module):

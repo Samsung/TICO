@@ -21,7 +21,12 @@ if TYPE_CHECKING:
 import torch
 
 from tico.passes.const_prop_pass import ConstPropPass
+from tico.quantization.passes.transport_domains import (
+    constant_tensors,
+    validate_quantize,
+)
 from tico.serialize.quant_param import QPARAM_KEY, QuantParam
+from tico.utils.passes import PassResult
 
 _INVALID = object()
 
@@ -513,10 +518,69 @@ def _preserve_qparam_for_folded_node(
 
 
 class QParamSafeConstPropPass(ConstPropPass):
-    """Fold constants only through qparam-preserving tensor transformations."""
+    """Materialize safe transforms and explicit float-constant quantization.
+
+    An integer carrier's codes must never be fed to Torch's floating Quantize
+    kernel, even when its intermediate FX value metadata still says float.
+    """
 
     def __init__(self) -> None:
         super().__init__(
             fold_filter=_is_qparam_safe_const_prop_node,
             folded_node_callback=_preserve_qparam_for_folded_node,
         )
+
+    def call(self, exported_program):
+        data = constant_tensors(exported_program)
+        did_fold = False
+
+        def is_affine_quantize(node):
+            schema = getattr(node.target, "_schema", None)
+            return (
+                getattr(schema, "name", "")
+                == "quantized_decomposed::quantize_per_tensor"
+                and getattr(node.target, "_overloadname", None) == "default"
+            )
+
+        def may_fold(node):
+            if not is_affine_quantize(node):
+                return _is_qparam_safe_const_prop_node(node)
+            source = _get_single_tensor_input(node)
+            value = data.get(source) if source is not None else None
+            if (
+                value is None
+                or not value.is_floating_point()
+                or source is None
+                or QPARAM_KEY in source.meta
+                or QPARAM_KEY not in node.meta
+            ):
+                return False
+            validate_quantize(node)
+            return True
+
+        def preserve(node, value):
+            nonlocal did_fold
+            did_fold = True
+            data[node] = value
+            if is_affine_quantize(node):
+                # Destination metadata belongs to the explicit quantizer. The
+                # newly evaluated integer payload realizes that same request.
+                validate_quantize(node)
+                node.meta[QPARAM_KEY] = copy.deepcopy(node.meta[QPARAM_KEY])
+            else:
+                _preserve_qparam_for_folded_node(node, value)
+
+        original_filter, original_callback = (
+            self._fold_filter,
+            self._folded_node_callback,
+        )
+        self._fold_filter, self._folded_node_callback = may_fold, preserve
+        try:
+            result = super().call(exported_program)
+            return PassResult(result.modified or did_fold)
+        finally:
+            # The pass must not retain actual constant tensors after this call.
+            self._fold_filter, self._folded_node_callback = (
+                original_filter,
+                original_callback,
+            )

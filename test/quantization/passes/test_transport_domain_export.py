@@ -1,0 +1,272 @@
+# Copyright (c) 2026 Samsung Electronics Co., Ltd. All Rights Reserved
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#    http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Saved transport tensor domains and native codes, independent of fake parity."""
+
+from __future__ import annotations
+
+import tempfile
+import unittest
+from pathlib import Path
+
+import numpy as np
+
+import tico
+import torch
+from tico.circle import CircleDocument
+from tico.circle.runtime import CircleReferenceRuntime, ExecutionMode
+from tico.utils.errors import NotYetSupportedError
+
+
+class _TransportSiblings(torch.nn.Module):
+    def __init__(
+        self,
+        kind: str,
+        *,
+        direct_first: bool = False,
+        grid: tuple[float, int] = (0.125, 128),
+    ) -> None:
+        super().__init__()
+        self.kind = kind
+        self.direct_first = direct_first
+        self.grid = grid
+
+    def _transport(self, value):
+        if self.kind == "reshape":
+            return value.reshape(2, 2)
+        if self.kind == "permute":
+            return value.permute(1, 0)
+        if self.kind == "slice":
+            return value[:, :2]
+        if self.kind == "expand":
+            return value.expand(2, 4)
+        if self.kind == "pad":
+            return torch.nn.functional.pad(value, (1, 1))
+        if self.kind == "split":
+            # The unused first segment still has a serialized SplitV tensor.
+            return torch.split(value, 2, dim=1)[1]
+        if self.kind == "cat":
+            return torch.cat((value, value), dim=1)
+        if self.kind == "chain":
+            selected = value[:, :2].reshape(2, 1).permute(1, 0)
+            return torch.nn.functional.pad(selected, (1, 1)).expand(2, 4)
+        raise AssertionError(self.kind)
+
+    def forward(self, value):
+        if self.direct_first:
+            direct = torch.fake_quantize_per_tensor_affine(value, 0.5, 128, 0, 255)
+            transported = torch.fake_quantize_per_tensor_affine(
+                self._transport(value), self.grid[0], self.grid[1], 0, 255
+            )
+        else:
+            transported = torch.fake_quantize_per_tensor_affine(
+                self._transport(value), self.grid[0], self.grid[1], 0, 255
+            )
+            direct = torch.fake_quantize_per_tensor_affine(value, 0.5, 128, 0, 255)
+        return transported, direct
+
+
+class _UnanchoredSiblings(torch.nn.Module):
+    def forward(self, value):
+        left = torch.fake_quantize_per_tensor_affine(
+            value.reshape(2, 2), 0.125, 128, 0, 255
+        )
+        right = torch.fake_quantize_per_tensor_affine(
+            value.permute(1, 0), 0.5, 128, 0, 255
+        )
+        return left, right
+
+
+class _SequentialTransport(torch.nn.Module):
+    def forward(self, value):
+        source = torch.fake_quantize_per_tensor_affine(value, 0.125, 128, 0, 255)
+        # This boundary clips -16 to -1. Retargeting it to the final grid
+        # would incorrectly retain -16, even though both sides use uint8.
+        clipped = torch.fake_quantize_per_tensor_affine(source, 0.5, 2, 0, 255)
+        result = torch.fake_quantize_per_tensor_affine(
+            clipped.reshape(2, 2), 0.25, 128, 0, 255
+        )
+        return result, source
+
+
+class TransportDomainExportTest(unittest.TestCase):
+    sample = torch.tensor([[-1.0, -0.5, 0.5, 1.0]])
+    source_codes = np.array([[126, 127, 129, 130]], dtype=np.uint8)
+    expected_real = {
+        "reshape": [[-1.0, -0.5], [0.5, 1.0]],
+        "permute": [[-1.0], [-0.5], [0.5], [1.0]],
+        "slice": [[-1.0, -0.5]],
+        "expand": [[-1.0, -0.5, 0.5, 1.0], [-1.0, -0.5, 0.5, 1.0]],
+        "pad": [[0.0, -1.0, -0.5, 0.5, 1.0, 0.0]],
+        "split": [[0.5, 1.0]],
+        "cat": [[-1.0, -0.5, 0.5, 1.0, -1.0, -0.5, 0.5, 1.0]],
+        "chain": [[0.0, -1.0, -0.5, 0.0], [0.0, -1.0, -0.5, 0.0]],
+    }
+    transport_names = {
+        "RESHAPE",
+        "TRANSPOSE",
+        "STRIDED_SLICE",
+        "SLICE",
+        "BROADCAST_TO",
+        "PAD",
+        "SPLIT",
+        "SPLIT_V",
+        "CONCATENATION",
+    }
+
+    def _saved_runtime(self, model, sample, *, optimize, file_api=False):
+        config = tico.CompileConfigV1(circle_optimize=optimize)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "transport.circle"
+            if file_api:
+                tico.convert_to_file(model, (sample,), path, config=config)
+            else:
+                converted = tico.convert(model, (sample,), config=config)
+                converted.save(path)
+            self.assertGreater(path.stat().st_size, 0)
+            document = CircleDocument.load(path)
+            document.verify(raise_on_error=True)
+            return CircleReferenceRuntime(document)
+
+    def _assert_grid(self, tensor, grid):
+        self.assertEqual(tensor.dtype, np.uint8)
+        self.assertIsNotNone(tensor.quantization)
+        self.assertEqual(tensor.quantization.scale, (grid[0],))
+        self.assertEqual(tensor.quantization.zero_point, (grid[1],))
+
+    def _check_siblings(self, kind, *, direct_first, optimize, grid, file_api=False):
+        model = _TransportSiblings(kind, direct_first=direct_first, grid=grid).eval()
+        runtime = self._saved_runtime(
+            model, self.sample, optimize=optimize, file_api=file_api
+        )
+        program = runtime.program
+        self._assert_grid(program.tensor(program.inputs[0]), (0.5, 128))
+        self._assert_grid(program.tensor(program.outputs[0]), grid)
+        self._assert_grid(program.tensor(program.outputs[1]), (0.5, 128))
+        # The direct branch retains its source ABI and graph-output identity.
+        self.assertEqual(program.outputs[1], program.inputs[0])
+        transports = [op for op in program.operators if op.name in self.transport_names]
+        self.assertTrue(transports)
+        for operator in transports:
+            # Shape/axis/padding operands are semantic integers. All tensor
+            # outputs, including an unused split slot, preserve the input grid.
+            input_index = (
+                operator.inputs[1] if operator.name == "SPLIT" else operator.inputs[0]
+            )
+            input_grid = program.tensor(input_index).quantization
+            for index in operator.outputs:
+                self.assertEqual(program.tensor(index).quantization, input_grid)
+        quantizes = [op for op in program.operators if op.name == "QUANTIZE"]
+        self.assertEqual(len(quantizes), int(grid != (0.5, 128)))
+        self.assertFalse(any(op.name == "DEQUANTIZE" for op in program.operators))
+        native = runtime.run([self.source_codes], mode=ExecutionMode.NATIVE)
+        fake = runtime.run([self.sample.numpy()], mode=ExecutionMode.FAKE_QUANTIZE)
+        expected = np.asarray(self.expected_real[kind], dtype=np.float32)
+        # Independent affine formula; inputs and binary-exact grids avoid ties.
+        expected_codes = (expected / grid[0] + grid[1]).astype(np.uint8)
+        np.testing.assert_array_equal(native.outputs[0], expected_codes)
+        np.testing.assert_array_equal(
+            (native.outputs[0].astype(np.float32) - grid[1]) * grid[0], expected
+        )
+        np.testing.assert_array_equal(fake.outputs[0], expected)
+        np.testing.assert_array_equal(model(self.sample)[0].numpy(), expected)
+        np.testing.assert_array_equal(native.outputs[1], self.source_codes)
+        np.testing.assert_array_equal(fake.outputs[1], self.sample.numpy())
+
+    def test_sibling_requests_preserve_native_domains_in_both_orders(self):
+        for kind in self.expected_real:
+            for direct_first in (False, True):
+                for optimize in (False, True):
+                    with self.subTest(
+                        kind=kind, direct_first=direct_first, optimize=optimize
+                    ):
+                        self._check_siblings(
+                            kind,
+                            direct_first=direct_first,
+                            optimize=optimize,
+                            grid=(0.125, 128),
+                        )
+
+    def test_identical_domains_remove_redundant_quantizers(self):
+        for kind in self.expected_real:
+            with self.subTest(kind=kind):
+                self._check_siblings(
+                    kind, direct_first=False, optimize=True, grid=(0.5, 128)
+                )
+
+    def test_same_scale_different_zero_point_is_a_domain_change(self):
+        for direct_first in (False, True):
+            with self.subTest(direct_first=direct_first):
+                self._check_siblings(
+                    "reshape",
+                    direct_first=direct_first,
+                    optimize=True,
+                    grid=(0.5, 96),
+                )
+
+    def test_file_conversion_enforces_the_same_transport_contract(self):
+        for optimize in (False, True):
+            with self.subTest(optimize=optimize):
+                self._check_siblings(
+                    "reshape",
+                    direct_first=False,
+                    optimize=optimize,
+                    grid=(0.125, 128),
+                    file_api=True,
+                )
+
+    def test_conflicting_unanchored_requests_reject_before_file_replacement(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "transport.circle"
+            path.write_bytes(b"existing artifact")
+            with self.assertRaisesRegex(
+                NotYetSupportedError, "Ambiguous transport source"
+            ):
+                tico.convert_to_file(_UnanchoredSiblings().eval(), (self.sample,), path)
+            self.assertEqual(path.read_bytes(), b"existing artifact")
+
+    def test_transport_preserves_sequential_rounding_and_saturation(self):
+        sample = torch.tensor([[-16.0, -0.625, 0.625, 1.625]])
+        input_codes = np.array([[0, 123, 133, 141]], dtype=np.uint8)
+        expected_codes = np.array([[124, 126], [130, 134]], dtype=np.uint8)
+        expected_real = np.array([[-1.0, -0.5], [0.5, 1.5]], dtype=np.float32)
+        model = _SequentialTransport().eval()
+        for optimize in (False, True):
+            with self.subTest(optimize=optimize):
+                runtime = self._saved_runtime(model, sample, optimize=optimize)
+                native = runtime.run([input_codes], mode=ExecutionMode.NATIVE)
+                fake = runtime.run([sample.numpy()], mode=ExecutionMode.FAKE_QUANTIZE)
+                np.testing.assert_array_equal(native.outputs[0], expected_codes)
+                np.testing.assert_array_equal(
+                    (native.outputs[0].astype(np.float32) - 128) * 0.25,
+                    expected_real,
+                )
+                np.testing.assert_array_equal(fake.outputs[0], expected_real)
+                np.testing.assert_array_equal(model(sample)[0].numpy(), expected_real)
+                np.testing.assert_array_equal(native.outputs[1], input_codes)
+                quantizes = [
+                    op for op in runtime.program.operators if op.name == "QUANTIZE"
+                ]
+                self.assertEqual(len(quantizes), 2)
+                self.assertTrue(
+                    any(
+                        runtime.program.tensor(op.outputs[0]).quantization.zero_point
+                        == (2,)
+                        for op in quantizes
+                    )
+                )
+
+
+if __name__ == "__main__":
+    unittest.main()

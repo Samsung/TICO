@@ -24,8 +24,8 @@ import torch
 from tico.circle import CircleDocument
 from tico.quantization.config.ptq import PTQConfig
 from tico.quantization.config.specs import affine, mx
-from tico.quantization.passes.fold_quant_ops import FoldQuantOps
 from tico.quantization.passes.legalize_mx_affine_domains import run_target_reference
+from tico.quantization.passes.remove_weight_dequant_op import RemoveWeightDequantOp
 from tico.quantization.wrapq.dtypes import DType
 from tico.quantization.wrapq.qscheme import QScheme
 from tico.quantization.wrapq.wrappers.qwen_vl.quant_vision_attention import (
@@ -259,14 +259,15 @@ class TestVisionMxExport(unittest.TestCase):
             for optimize in (False, True):
                 with self.subTest(head_dim=head_dim, chunks=splits, o1=optimize):
                     snapshots: list[torch.export.ExportedProgram] = []
-                    fold = FoldQuantOps.call
+                    # Snapshot executable Q/DQ before weight dequantization is folded.
+                    fold = RemoveWeightDequantOp.call
 
                     def capture(pass_self, ep):
                         if not snapshots:
                             snapshots.append(copy.deepcopy(ep))
                         return fold(pass_self, ep)
 
-                    with patch.object(FoldQuantOps, "call", capture):
+                    with patch.object(RemoveWeightDequantOp, "call", capture):
                         converted = tico.convert(
                             module,
                             inputs,

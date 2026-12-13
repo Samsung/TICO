@@ -24,7 +24,6 @@ from typing import Any
 import torch
 from torch.export import ExportedProgram
 
-from tico.quantization.passes.preserve_embedding_quantization import FLOAT_EMBEDDING
 from tico.serialize.quant_param import QPARAM_KEY, QuantParam
 from tico.utils import logging
 from tico.utils.errors import NotYetSupportedError
@@ -35,12 +34,9 @@ from tico.utils.utils import quant_min_max
 from tico.utils.validate_args_kwargs import (
     AddTensorArgs,
     BmmArgs,
-    CatArgs,
     LinearArgs,
     MulTensorArgs,
-    PermuteArgs,
     ReluArgs,
-    ReshapeArgs,
 )
 
 
@@ -96,36 +92,6 @@ def _u8_to_i16(qparam: QuantParam) -> QuantParam:
     return new_qparam
 
 
-def _insert_quantize_op_before(node, inp):
-    graph = node.graph
-    qparam: QuantParam = node.meta[QPARAM_KEY]
-    assert qparam.scale is not None and len(qparam.scale) == 1
-    assert qparam.zero_point is not None and len(qparam.zero_point) == 1
-    assert qparam.quantized_dimension is None
-    scale = qparam.scale[0]
-    zerop = qparam.zero_point[0]
-    min_, max_ = quant_min_max(qparam.dtype)
-    dtype = getattr(torch, qparam.dtype)
-
-    with graph.inserting_before(node):
-        q_args = (inp, scale, zerop, min_, max_, dtype)
-        quantize = create_node(
-            graph,
-            torch.ops.quantized_decomposed.quantize_per_tensor.default,
-            args=q_args,
-            origin=node,
-        )
-        quantize.meta[QPARAM_KEY] = copy.deepcopy(qparam)
-        # Folded quantized edges may already have integer value metadata, but
-        # PyTorch's quantize_per_tensor meta kernel accepts only float32 input.
-        # Circle requantization needs just the source shape and destination dtype.
-        quantize.meta["val"] = torch.empty_like(inp.meta["val"], dtype=dtype)
-
-    node.replace_input_with(inp, quantize)
-
-    return quantize
-
-
 def _insert_quantize_op_after(node):
     graph = node.graph
     qparam: QuantParam = node.meta[QPARAM_KEY]
@@ -147,8 +113,8 @@ def _insert_quantize_op_after(node):
     quantize.replace_input_with(quantize, node)
 
     quantize.meta[QPARAM_KEY] = copy.deepcopy(qparam)
-    # Mirror ``_insert_quantize_op_before``: the Quantize output carries the
-    # destination storage dtype, whatever the producer's FX value dtype is.
+    # The Quantize output carries its destination storage dtype, independently
+    # of the arithmetic producer's FX value dtype.
     quantize.meta["val"] = torch.empty_like(node.meta["val"], dtype=dtype)
 
     return quantize
@@ -186,6 +152,7 @@ def _linear_handler(node, logger):
         raise NotYetSupportedError(
             f"Unsupported dtype: From {qparam_dtype(inp)} to {qparam_dtype(node)}"
         )
+    return True
 
 
 def _add_handler(node, logger):
@@ -219,6 +186,7 @@ def _add_handler(node, logger):
         logger.debug(f"quantize_per_tensor.default is inserted after {node.name}.")
     else:
         raise NotYetSupportedError("Unsupported dtype")
+    return True
 
 
 def _mul_handler(node, logger):
@@ -249,107 +217,7 @@ def _mul_handler(node, logger):
         logger.debug(f"quantize_per_tensor.default is inserted after {node.name}.")
     else:
         raise NotYetSupportedError("Unsupported dtype")
-
-
-def _same_domain(lhs: QuantParam, rhs: QuantParam) -> bool:
-    """Return whether two qparams describe one integer grid.
-
-    The grid is defined by the storage dtype, scale, zero point and the
-    granularity axis. Observer ``min``/``max`` statistics are metadata and must
-    not trigger a conversion. Scales compare exactly: an approximate match
-    would silently skip a conversion the backend requires.
-    """
-    return (
-        lhs.dtype == rhs.dtype
-        and lhs.scale == rhs.scale
-        and lhs.zero_point == rhs.zero_point
-        and lhs.quantized_dimension == rhs.quantized_dimension
-    )
-
-
-def _cat_handler(node, logger):
-    """Make every CONCATENATION input and output share one quantization domain.
-
-    Circle CONCATENATION copies integer codes, so a backend expects identical
-    qparams on all of its inputs and its output. Any domain change is made
-    explicit with a per-tensor Quantize, regardless of the concat axis or the
-    module that produced the concat:
-
-    * identical input and output domains: nothing is inserted;
-    * every input shares domain ``A`` and the output requests ``B``: the
-      concat runs in ``A`` and one Quantize converts its output to ``B``;
-    * distinct input domains: each input connection whose domain differs from
-      the output domain gets a Quantize to that domain. Producers keep their
-      own domain, including graph inputs, graph outputs and tensors shared
-      with other consumers, and a repeated operand reuses one conversion.
-
-    An input that is itself a requantization keeps that earlier rounding step;
-    the new Quantize is chained after it instead of retargeting it.
-    """
-    cat_args = CatArgs(*node.args, **node.kwargs)
-    tensors = cat_args.tensors
-
-    # A CPU float layout may leave the embedding island at an integer concat.
-    # Convert that edge rather than assigning an integer grid to the float value.
-    if QPARAM_KEY in node.meta:
-        for inp in dict.fromkeys(tensors):
-            if inp.meta.get(FLOAT_EMBEDDING) and QPARAM_KEY not in inp.meta:
-                _insert_quantize_op_before(node, inp)
-        tensors = CatArgs(*node.args, **node.kwargs).tensors
-
-    if any(QPARAM_KEY not in x.meta for x in tensors):
-        return
-
-    if QPARAM_KEY not in node.meta:
-        return
-
-    assert len(tensors) > 0
-    destination: QuantParam = node.meta[QPARAM_KEY]
-    sources = [x.meta[QPARAM_KEY] for x in tensors]
-    if all(_same_domain(source, destination) for source in sources):
-        return
-
-    qparams = sources + [destination]
-    # Preserve the existing treatment of incompletely annotated concats,
-    # including MX domains that carry no affine scale.
-    if any(
-        not qparam.dtype or qparam.scale is None or qparam.zero_point is None
-        for qparam in qparams
-    ):
-        return
-
-    if any(
-        qparam.dtype not in ("uint8", "int16")
-        or qparam.quantized_dimension is not None
-        or len(qparam.scale) != 1
-        or len(qparam.zero_point) != 1
-        for qparam in qparams
-    ):
-        raise NotYetSupportedError(
-            f"Unsupported distinct-domain concat {node.name}: "
-            f"inputs={[qparam_dtype(x) for x in tensors]}, "
-            f"output={destination.dtype}. "
-            "Only per-tensor affine uint8/int16 qparams are supported."
-        )
-
-    first = sources[0]
-    if all(_same_domain(source, first) for source in sources[1:]):
-        # Every input already shares one grid. Concatenate in that grid and
-        # requantize the whole result once at the output boundary.
-        quantize = _insert_quantize_op_after(node)
-        quantize.meta[QPARAM_KEY] = copy.deepcopy(destination)
-        node.meta[QPARAM_KEY] = copy.deepcopy(first)
-        logger.debug(f"quantize_per_tensor.default is inserted after {node.name}.")
-        return
-
-    # Normalize to the intended output grid. Convert only this consumer's
-    # connections: producers may be graph inputs, graph outputs, or shared
-    # with other operators. ``replace_input_with`` rewires every occurrence of
-    # a repeated operand to the same Quantize.
-    for inp in dict.fromkeys(tensors):
-        if not _same_domain(inp.meta[QPARAM_KEY], destination):
-            _insert_quantize_op_before(node, inp)
-            logger.debug(f"quantize_per_tensor.default is inserted before {node.name}.")
+    return True
 
 
 def _bmm_handler(node, logger):
@@ -381,66 +249,7 @@ def _bmm_handler(node, logger):
         logger.debug(f"quantize_per_tensor.default is inserted after {node.name}.")
     else:
         raise NotYetSupportedError("Unsupported dtype")
-
-
-def _permute_handler(node, logger):
-    per_args = PermuteArgs(*node.args, **node.kwargs)
-    inp = per_args.input
-
-    if QPARAM_KEY not in inp.meta:
-        return
-
-    if QPARAM_KEY not in node.meta:
-        return
-
-    if qparam_dtype(inp) == qparam_dtype(node):
-        return
-
-    if qparam_dtype(inp) == "int16" and qparam_dtype(node) == "uint8":
-        # A new Quantize Op (s16 to u8) is inserted before (not after)
-        # permute Op to reduce tensor size ealier
-        quantize = _insert_quantize_op_before(node, inp)
-
-        quantize.meta[QPARAM_KEY] = copy.deepcopy(node.meta[QPARAM_KEY])
-        logger.debug(f"quantize_per_tensor.default is inserted before {node.name}.")
-    elif qparam_dtype(inp) == "uint8" and qparam_dtype(node) == "int16":
-        quantize = _insert_quantize_op_after(node)
-
-        quantize.meta[QPARAM_KEY] = copy.deepcopy(node.meta[QPARAM_KEY])
-        node.meta[QPARAM_KEY] = _i16_to_u8(node.meta[QPARAM_KEY])
-        logger.debug(f"quantize_per_tensor.default is inserted after {node.name}.")
-    else:
-        raise NotYetSupportedError("Unsupported dtype")
-
-
-def _reshape_handler(node, logger):
-    reshape_args = ReshapeArgs(*node.args, **node.kwargs)
-    inp = reshape_args.input
-
-    if QPARAM_KEY not in inp.meta:
-        return
-
-    if QPARAM_KEY not in node.meta:
-        return
-
-    if qparam_dtype(inp) == qparam_dtype(node):
-        return
-
-    if qparam_dtype(inp) == "int16" and qparam_dtype(node) == "uint8":
-        # A new Quantize Op (s16 to u8) is inserted before (not after)
-        # reshape Op to reduce tensor size ealier
-        quantize = _insert_quantize_op_before(node, inp)
-
-        quantize.meta[QPARAM_KEY] = copy.deepcopy(node.meta[QPARAM_KEY])
-        logger.debug(f"quantize_per_tensor.default is inserted before {node.name}.")
-    elif qparam_dtype(inp) == "uint8" and qparam_dtype(node) == "int16":
-        quantize = _insert_quantize_op_after(node)
-
-        quantize.meta[QPARAM_KEY] = copy.deepcopy(node.meta[QPARAM_KEY])
-        node.meta[QPARAM_KEY] = _i16_to_u8(node.meta[QPARAM_KEY])
-        logger.debug(f"quantize_per_tensor.default is inserted after {node.name}.")
-    else:
-        raise NotYetSupportedError("Unsupported dtype")
+    return True
 
 
 def _relu_handler(node, logger):
@@ -470,59 +279,25 @@ def _relu_handler(node, logger):
         logger.debug(f"quantize_per_tensor.default is inserted after {node.name}.")
     else:
         raise NotYetSupportedError("Unsupported dtype")
+    return True
 
 
 _op_handler: defaultdict[Any, Any | None] = defaultdict(lambda: None)
 _op_handler[torch.ops.aten.linear.default] = _linear_handler
 _op_handler[torch.ops.aten.add.Tensor] = _add_handler
 _op_handler[torch.ops.aten.mul.Tensor] = _mul_handler
-_op_handler[torch.ops.aten.cat.default] = _cat_handler
 _op_handler[torch.ops.aten.bmm.default] = _bmm_handler
-_op_handler[torch.ops.aten.permute.default] = _permute_handler
-_op_handler[torch.ops.aten.reshape.default] = _reshape_handler
 _op_handler[torch.ops.aten.relu.default] = _relu_handler
 
 
 @trace_graph_diff_on_pass
 class InsertQuantizeOnDtypeMismatch(PassBase):
-    """
-    Insert quantize Op in the operators where circle's type inference is violated.
-    Example. FullyConnected
-    [BEFORE]
-      Op (uint8) -  aten.linear.default (int16)
-    [AFTER]
-      Op (uint8) -  aten.linear.default (uint8) - quantized_decomposed.quantize_per_tensor.default (int16)
-    Why is this pass necessary?
-    - For some operators, circle's type inference pass overwrites the input's dtype to
-    the output's dtype. For the above example, fully-connected layer (aten.linear.default)'s
-    output dtype (int16) is updated to the input dtype (uint8), which breaks the semantics.
-    This problem can occur in the tools (ex: circle2circle) that automatically apply type inference.
-    - To resolve the issue, we insert quantize operators not to violate circle's type inference logic.
-    - NOTE For some cases, Quantize Op is inserted before the operators.
+    """Adapt arithmetic output dtypes to Circle operator requirements.
 
-    Let's assume Reshape Op's input is int16 and output is uint8. There are two possible places to insert
-    Quantize Op.
-
-    1. Insert Quantize before Reshape.
-
-    ```
-    Predecessor (int16)-> Quantize (uint8) -> Reshape (uint8) -> ...
-    ```
-
-    2. Insert Quantize after Reshape.
-
-    ```
-    Predecessor (int16)-> Reshape (int16) -> Quantize (uint8) -> ...
-    ```
-
-    Comparing 1) and 2), the difference is that Reshape operation is conducted in uint8 or int16.
-    We go with 1), which does Reshape in uint8, for faster execution. Note that Reshape Op does not
-    change the value, so its dytpe does not affect accuracy.
-
-    For ``aten.cat`` the same mechanism legalizes every quantization-domain
-    mismatch, not only dtype changes: a Circle CONCATENATION must use one
-    scale, zero point and dtype on all of its inputs and its output. See
-    ``_cat_handler`` for the input-connection and output-boundary rules.
+    Linear, add, mul, bmm and relu keep their existing native-output policy,
+    followed by an explicit Quantize when the requested output dtype differs.
+    MXINT8-input Linear natively produces INT16 and needs no adapter. Transport
+    domain inference and conversions belong to ``ResolveTransportDomains``.
     """
 
     def __init__(self):
@@ -533,6 +308,7 @@ class InsertQuantizeOnDtypeMismatch(PassBase):
 
         graph_module = exported_program.graph_module
         graph: torch.fx.Graph = graph_module.graph
+        modified = False
 
         for node in graph.nodes:
             if node.op != "call_function":
@@ -540,11 +316,10 @@ class InsertQuantizeOnDtypeMismatch(PassBase):
 
             handler = _op_handler[node.target]
             if handler is not None:
-                handler(node, logger)
+                modified = bool(handler(node, logger)) or modified
 
-        graph.eliminate_dead_code()
+        modified = graph.eliminate_dead_code() or modified
         graph.lint()
         graph_module.recompile()
 
-        # Run only once.
-        return PassResult(False)
+        return PassResult(modified)

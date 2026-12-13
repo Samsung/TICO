@@ -21,7 +21,7 @@ import unittest
 import torch
 
 from tico.passes.decompose_fake_quantize import DecomposeFakeQuantize
-from tico.quantization.passes.fold_quant_ops import FoldQuantOps
+from tico.quantization.passes.resolve_transport_domains import ResolveTransportDomains
 from tico.serialize.quant_param import QPARAM_KEY
 
 
@@ -117,7 +117,7 @@ def _fold(module: torch.nn.Module):
     args = (torch.randn(1, 3, 2, 2),)
     program = torch.export.export(module.eval(), args)
     DecomposeFakeQuantize().call(program)
-    FoldQuantOps().call(program)
+    ResolveTransportDomains().call(program)
     return program
 
 

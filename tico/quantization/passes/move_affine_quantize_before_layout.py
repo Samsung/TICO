@@ -122,7 +122,7 @@ def _layout_source(node: torch.fx.Node) -> torch.fx.Node | None:
 class MoveAffineQuantizeBeforeLayout(PassBase):
     """Move MXINT8 -> layouts -> INT16 Q/DQ to MXINT8 -> INT16 Q/DQ -> layouts.
 
-    Run after layout normalization and embedding protection, before FoldQuantOps.
+    Run after layout normalization and embedding protection, before ResolveTransportDomains.
     Match only scalar, fixed per-tensor affine default overloads with identical
     scale, zero point, storage dtype and range, and implicit float32 DQ output. Each static
     reshape/permute result must have exactly the next layout or Q as its sole user

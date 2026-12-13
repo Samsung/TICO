@@ -32,12 +32,12 @@ from tico.circle.runtime import (
 )
 from tico.passes.decompose_fake_quantize import DecomposeFakeQuantize
 from tico.passes.fill_meta_val import FillMetaVal
-from tico.quantization.passes.fold_quant_ops import FoldQuantOps
 from tico.quantization.passes.preserve_embedding_quantization import (
     EXPLICIT_EMBEDDING,
     FLOAT_EMBEDDING,
     PreserveEmbeddingQuantization,
 )
+from tico.quantization.passes.resolve_transport_domains import ResolveTransportDomains
 from tico.serialize.quant_param import QPARAM_KEY
 from tico.utils.convert import _prepare_exported_program
 
@@ -359,7 +359,7 @@ class EmbeddingLayoutConsumerBoundaryTest(unittest.TestCase):
         original = _policy_signature(exported)
         policy.call(exported)
         self.assertEqual(_policy_signature(exported), original)
-        FoldQuantOps().call(exported)
+        ResolveTransportDomains().call(exported)
         folded = _policy_signature(exported)
         policy.call(exported)
         self.assertEqual(_policy_signature(exported), folded)
@@ -604,7 +604,7 @@ class EmbeddingLayoutConsumerBoundaryTest(unittest.TestCase):
         policy = PreserveEmbeddingQuantization()
         policy.call(exported)
         self.assertEqual(_policy_signature(exported)[3], 1)
-        FoldQuantOps().call(exported)
+        ResolveTransportDomains().call(exported)
         folded = _policy_signature(exported)
         policy.call(exported)
         self.assertEqual(_policy_signature(exported), folded)

@@ -31,8 +31,8 @@ from tico.passes.decompose_fake_quantize_tensor_qparams import (
     get_constant_from_tensor,
 )
 from tico.passes.fill_meta_val import FillMetaVal
-from tico.quantization.passes.fold_quant_ops import FoldQuantOps
 from tico.quantization.passes.remove_weight_dequant_op import RemoveWeightDequantOp
+from tico.quantization.passes.resolve_transport_domains import ResolveTransportDomains
 from tico.serialize.quant_param import QPARAM_KEY
 
 from test.support.helper import num_of_ops
@@ -125,7 +125,7 @@ class DecomposeFakeQuantizeTensorQParamUint4Dtype(PassTest):
         self.run_pass(DecomposeFakeQuantizeTensorQParams())
         self.run_pass(ConstPropPass())
         self.run_pass(FillMetaVal())
-        self.run_pass(FoldQuantOps())
+        self.run_pass(ResolveTransportDomains())
         self.run_pass(RemoveWeightDequantOp())
         for n in self.ep.graph.nodes:
             if QPARAM_KEY not in n.meta:

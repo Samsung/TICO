@@ -23,8 +23,8 @@ import torch
 from tico.circle import CircleDocument
 from tico.circle.runtime import CircleReferenceRuntime, ExecutionMode
 from tico.passes.decompose_fake_quantize import DecomposeFakeQuantize
-from tico.quantization.passes.fold_quant_ops import FoldQuantOps
 from tico.quantization.passes.remove_weight_dequant_op import RemoveWeightDequantOp
+from tico.quantization.passes.resolve_transport_domains import ResolveTransportDomains
 from tico.serialize.quant_param import QPARAM_KEY
 
 
@@ -86,7 +86,7 @@ class FoldQuantOpsSharedProducerTest(unittest.TestCase):
             _SharedResidual().eval(), (torch.tensor([0.25, 0.75]),)
         )
         DecomposeFakeQuantize().call(program)
-        FoldQuantOps().call(program)
+        ResolveTransportDomains().call(program)
         residual = next(
             node
             for node in program.graph.nodes
@@ -108,7 +108,7 @@ class FoldQuantOpsSharedProducerTest(unittest.TestCase):
                 for node in program.graph.nodes
             )
         )
-        FoldQuantOps().call(program)
+        ResolveTransportDomains().call(program)
         self.assertEqual(residual.meta[QPARAM_KEY].scale, [0.25])
 
     def test_shared_quantized_domains_keep_requantization(self):
@@ -116,7 +116,7 @@ class FoldQuantOpsSharedProducerTest(unittest.TestCase):
         inputs = (torch.tensor([0.25, 0.75]),)
         program = torch.export.export(module, inputs)
         DecomposeFakeQuantize().call(program)
-        FoldQuantOps().call(program)
+        ResolveTransportDomains().call(program)
         RemoveWeightDequantOp().call(program)
         residual = next(
             node
@@ -173,7 +173,7 @@ class FoldQuantOpsSharedProducerTest(unittest.TestCase):
                     (torch.tensor([0.25, 0.75]),),
                 )
                 DecomposeFakeQuantize().call(program)
-                FoldQuantOps().call(program)
+                ResolveTransportDomains().call(program)
                 RemoveWeightDequantOp().call(program)
                 residual = next(
                     node
@@ -221,7 +221,7 @@ class FoldQuantOpsSharedProducerTest(unittest.TestCase):
         inputs = (torch.tensor([0.25, 0.875]), torch.tensor([0.25, 0.75]))
         program = torch.export.export(_DistinctConcatDomains().eval(), inputs)
         DecomposeFakeQuantize().call(program)
-        FoldQuantOps().call(program)
+        ResolveTransportDomains().call(program)
         concat = next(
             node
             for node in program.graph.nodes

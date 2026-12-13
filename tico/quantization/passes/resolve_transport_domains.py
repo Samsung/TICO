@@ -1,0 +1,592 @@
+# Copyright (c) 2026 Samsung Electronics Co., Ltd. All Rights Reserved
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#    http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Resolve requested quantization boundaries before erasing their provenance."""
+
+from __future__ import annotations
+
+import copy
+from dataclasses import dataclass
+
+import torch
+from torch.export import ExportedProgram
+
+from tico.quantization.passes.preserve_embedding_quantization import (
+    EXPLICIT_EMBEDDING,
+    FLOAT_EMBEDDING,
+)
+from tico.quantization.passes.transport_domains import (
+    constant_tensors,
+    is_transport,
+    map_transport_domain,
+    same_domain,
+    transport_inputs,
+    validate_quantize,
+)
+from tico.serialize.quant_param import QPARAM_KEY, QuantParam
+from tico.utils.errors import NotYetSupportedError
+from tico.utils.mx.dtypes import (
+    assert_supported_mx_export_options,
+    is_mx_dtype,
+    mx_dtype_from_elem_format,
+    normalize_mx_axis,
+    normalize_mx_elem_format,
+)
+from tico.utils.passes import PassBase, PassResult
+from tico.utils.utils import get_quant_dtype, quant_min_max
+from tico.utils.validate_args_kwargs import (
+    DequantizePerTensorArgs,
+    QuantizePerTensorArgs,
+)
+
+
+def _schema(node: torch.fx.Node) -> str:
+    return getattr(getattr(node.target, "_schema", None), "name", "")
+
+
+def _unresolved_quantization_boundary(node: torch.fx.Node) -> bool:
+    """Missing metadata never authorizes inference across an explicit boundary.
+
+    Weight DQ domains become authoritative only after RemoveWeightDequantOp
+    can materialize their constant carriers. Preserve consumer quantizers until
+    that domain is known, including during standalone resolver calls.
+    """
+    name = _schema(node)
+    return QPARAM_KEY not in node.meta and name.startswith(
+        (
+            "quantized_decomposed::quantize",
+            "quantized_decomposed::dequantize",
+            "circle_custom::quantize",
+            "circle_custom::dequantize",
+        )
+    )
+
+
+def _assign(node: torch.fx.Node, domain: QuantParam) -> None:
+    node.meta[QPARAM_KEY] = copy.deepcopy(domain)
+
+
+def _arg(node: torch.fx.Node, index: int):
+    if index < len(node.args):
+        return node.args[index]
+    argument = getattr(node.target, "_schema").arguments[index]
+    return node.kwargs.get(argument.name, argument.default_value)
+
+
+def _mx_options(node: torch.fx.Node) -> tuple[str, int, str, str]:
+    source = _arg(node, 0)
+    assert isinstance(source, torch.fx.Node)
+    if _schema(node) == "circle_custom::dequantize_mx":
+        source = _arg(source, 0)
+        assert isinstance(source, torch.fx.Node)
+    element, raw_axis = _arg(node, 1), _arg(node, 2)
+    assert isinstance(element, str) and isinstance(raw_axis, int)
+    elem_format = normalize_mx_elem_format(element)
+    axis = normalize_mx_axis(raw_axis, source.meta["val"].ndim)
+    method, rounding = _arg(node, 3), _arg(node, 4)
+    assert isinstance(method, str) and isinstance(rounding, str)
+    assert_supported_mx_export_options(
+        elem_format=elem_format, shared_exp_method=method, round=rounding
+    )
+    return elem_format, axis, method, rounding
+
+
+@dataclass(frozen=True)
+class QuantizationRequest:
+    """One marker destination and executable effect, not a storage assignment."""
+
+    quantize: torch.fx.Node
+    dequantize: torch.fx.Node
+    source: torch.fx.Node
+    domain: QuantParam
+    effect: tuple
+    preserve_clipping: bool
+
+
+def _requests(graph: torch.fx.Graph) -> list[QuantizationRequest]:
+    result = []
+    effect: tuple
+    for dq in graph.nodes:
+        schema = _schema(dq)
+        if (
+            schema == "quantized_decomposed::dequantize_per_tensor"
+            and dq.target
+            == torch.ops.quantized_decomposed.dequantize_per_tensor.default
+        ):
+            q = _arg(dq, 0)
+            assert isinstance(q, torch.fx.Node)
+            if q.target != torch.ops.quantized_decomposed.quantize_per_tensor.default:
+                continue
+            qa = QuantizePerTensorArgs(*[_arg(q, i) for i in range(6)])
+            if dq.kwargs.get("out_dtype") is not None:
+                raise NotYetSupportedError(
+                    f"Quantization request {dq.name}: explicit Dequantize out_dtype is unsupported; it cannot be discarded during folding."
+                )
+            da = DequantizePerTensorArgs(*[_arg(dq, i) for i in range(6)])
+            if (qa.scale, qa.zero_p, qa.dtype, qa.quant_min, qa.quant_max) != (
+                da.scale,
+                da.zero_point,
+                da.dtype,
+                da.quant_min,
+                da.quant_max,
+            ):
+                continue
+            domain = QuantParam(
+                dtype=get_quant_dtype(qa.quant_min, qa.quant_max),
+                scale=[qa.scale],
+                zero_point=[qa.zero_p],
+            )
+            effect = (qa.quant_min, qa.quant_max, qa.dtype)
+            preserve = bool(q.meta.get("_preserve_affine_clipping")) or (
+                domain.dtype == "int16" and qa.quant_min == -32767
+            )
+            if preserve:
+                q.meta["_preserve_affine_clipping"] = True
+        elif schema == "circle_custom::dequantize_mx":
+            q = _arg(dq, 0)
+            assert isinstance(q, torch.fx.Node)
+            if _schema(q) != "circle_custom::quantize_mx" or _mx_options(
+                q
+            ) != _mx_options(dq):
+                continue
+            options = _mx_options(q)
+            domain = QuantParam(
+                dtype=mx_dtype_from_elem_format(options[0]),
+                quantized_dimension=options[1],
+            )
+            effect, preserve = options, False
+        else:
+            continue
+        source = _arg(q, 0)
+        assert isinstance(source, torch.fx.Node)
+        result.append(QuantizationRequest(q, dq, source, domain, effect, preserve))
+    return result
+
+
+def _insert_conversion(
+    source: torch.fx.Node, domain: QuantParam, before: torch.fx.Node | None = None
+) -> torch.fx.Node:
+    """Create an affine conversion without retargeting its producer."""
+    if (
+        domain.quantized_dimension is not None
+        or domain.dtype not in ("uint8", "int16")
+        or domain.scale is None
+        or domain.zero_point is None
+        or len(domain.scale) != 1
+        or len(domain.zero_point) != 1
+    ):
+        raise NotYetSupportedError(
+            f"Cannot convert transport edge from {source.name} to {domain}: only per-tensor affine uint8/int16 adapters are supported."
+        )
+    graph = source.graph
+    context = (
+        graph.inserting_before(before)
+        if before is not None
+        else graph.inserting_after(source)
+    )
+    with context:
+        low, high = quant_min_max(domain.dtype)
+        output = graph.call_function(
+            torch.ops.quantized_decomposed.quantize_per_tensor.default,
+            (
+                source,
+                domain.scale[0],
+                domain.zero_point[0],
+                low,
+                high,
+                getattr(torch, domain.dtype),
+            ),
+        )
+    output.meta = dict(source.meta)
+    output.meta.pop(FLOAT_EMBEDDING, None)
+    output.meta.pop("_preserve_affine_clipping", None)
+    _assign(output, domain)
+    output.meta["val"] = torch.empty_like(
+        source.meta["val"], dtype=getattr(torch, domain.dtype)
+    )
+    return output
+
+
+class ResolveTransportDomains(PassBase):
+    """Inventory, resolve and lower quantization requests as one phase.
+
+    Plans retain small effect descriptors, never weights or calibration values.
+    The late refresh rebuilds assignments from live nodes; surviving quantizers
+    retain their executable range/clipping effects instead of inferring them
+    from tensor qparams after destructive rewrites.
+    """
+
+    def __init__(self):
+        self.requests: tuple[QuantizationRequest, ...] = ()
+        self._marker_quantizers: set[torch.fx.Node] = set()
+
+    def call(self, exported_program: ExportedProgram) -> PassResult:
+        graph = exported_program.graph
+        nodes = list(graph.nodes)
+        self._floating_constants = {
+            node
+            for node, value in constant_tensors(exported_program).items()
+            if value.is_floating_point()
+        }
+        before = (
+            str(graph),
+            {
+                node: (
+                    copy.deepcopy(node.meta.get(QPARAM_KEY)),
+                    node.meta.get("_preserve_affine_clipping"),
+                )
+                for node in nodes
+            },
+        )
+        for node in nodes:
+            if QPARAM_KEY in node.meta:
+                continue
+            if (
+                node.target
+                == torch.ops.quantized_decomposed.quantize_per_tensor.default
+            ):
+                args = QuantizePerTensorArgs(*[_arg(node, i) for i in range(6)])
+                if (
+                    get_quant_dtype(args.quant_min, args.quant_max) == "int16"
+                    and args.quant_min == -32767
+                ):
+                    node.meta["_preserve_affine_clipping"] = True
+                _assign(
+                    node,
+                    QuantParam(
+                        dtype=get_quant_dtype(args.quant_min, args.quant_max),
+                        scale=[args.scale],
+                        zero_point=[args.zero_p],
+                    ),
+                )
+            elif _schema(node) == "circle_custom::quantize_mx":
+                options = _mx_options(node)
+                _assign(
+                    node,
+                    QuantParam(
+                        dtype=mx_dtype_from_elem_format(options[0]),
+                        quantized_dimension=options[1],
+                    ),
+                )
+        # Validate marker arguments before lowering can erase range/storage proof.
+        for node in nodes:
+            if (
+                node.target
+                == torch.ops.quantized_decomposed.quantize_per_tensor.default
+            ):
+                if _arg(node, 3) == -32767 and _arg(node, 4) == 32767:
+                    node.meta["_preserve_affine_clipping"] = True
+                validate_quantize(node)
+        for node in nodes:
+            domain = node.meta.get(QPARAM_KEY)
+            if domain is not None and is_mx_dtype(domain.dtype):
+                domain = copy.deepcopy(domain)
+                if _schema(node) in {
+                    "circle_custom::quantize_mx",
+                    "circle_custom::dequantize_mx",
+                }:
+                    domain.quantized_dimension = _mx_options(node)[1]
+                else:
+                    domain.quantized_dimension = normalize_mx_axis(
+                        domain.quantized_dimension, node.meta["val"].ndim
+                    )
+                _assign(node, domain)
+        requests = _requests(graph)
+        self.requests = tuple(requests)
+        self._marker_quantizers.intersection_update(nodes)
+        self._marker_quantizers.update(request.quantize for request in requests)
+        self._request_sources = {request.source for request in requests}
+        desired = {
+            node: copy.deepcopy(node.meta[QPARAM_KEY])
+            for node in nodes
+            if is_transport(node) and QPARAM_KEY in node.meta
+        }
+        self._assigned_transport = set(desired)
+        for request in requests:
+            q, dq, source, domain = (
+                request.quantize,
+                request.dequantize,
+                request.source,
+                request.domain,
+            )
+            _assign(q, domain)
+            if dq.meta.get(EXPLICIT_EMBEDDING):
+                continue
+            _assign(dq, domain)
+            if is_transport(source):
+                desired.setdefault(source, domain)
+            elif (
+                not source.meta.get(FLOAT_EMBEDDING)
+                and QPARAM_KEY not in source.meta
+                and not _unresolved_quantization_boundary(source)
+                and (
+                    source not in self._floating_constants or is_mx_dtype(domain.dtype)
+                )
+            ):
+                # First direct producer request retains the existing NPU input
+                # policy; independent transport requests cannot win this race.
+                _assign(source, domain)
+        # Float literal regions retain shared real-valued consumers. Quantized
+        # connections obtain separate encoded values during materialization.
+        self._floating_constants = {
+            node for node in self._floating_constants if QPARAM_KEY not in node.meta
+        }
+        for node in nodes:
+            if (
+                is_transport(node)
+                and QPARAM_KEY not in node.meta
+                and all(
+                    source in self._floating_constants
+                    for source in transport_inputs(node)
+                )
+            ):
+                self._floating_constants.add(node)
+        self._infer_missing(desired)
+        for node in nodes:
+            if (
+                not is_transport(node)
+                or node.meta.get(FLOAT_EMBEDDING)
+                or node in self._floating_constants
+            ):
+                continue
+            inputs = transport_inputs(node)
+            destination = desired.get(node)
+            if node.target == torch.ops.aten.cat.default:
+                self._concat(node, inputs, destination)
+                continue
+            if not inputs or QPARAM_KEY not in inputs[0].meta:
+                # Marker-derived MX requests retain their explicit Q on a real
+                # float transport. A bare assignment cannot be silently erased.
+                if destination is not None and node not in self._request_sources:
+                    raise NotYetSupportedError(
+                        f"Unproven transport source for {node.name}: cannot realize {destination} without an explicit Quantize boundary."
+                    )
+                node.meta.pop(QPARAM_KEY, None)
+                continue
+            actual = map_transport_domain(inputs[0].meta[QPARAM_KEY], node)
+            _assign(node, actual)
+            self._bare_request(node, actual, destination)
+        self._lower(requests)
+        # Late constant materialization can establish a previously unknown
+        # transport grid after its DQ was lowered. Keep marker provenance until
+        # final refresh so a now-proven identity does not survive as extra work.
+        for quantize in self._marker_quantizers:
+            if (
+                quantize.target
+                != torch.ops.quantized_decomposed.quantize_per_tensor.default
+            ):
+                continue
+            source = _arg(quantize, 0)
+            assert isinstance(source, torch.fx.Node)
+            source_domain = source.meta.get(QPARAM_KEY)
+            destination = quantize.meta.get(QPARAM_KEY)
+            if (
+                is_transport(source)
+                and not source.meta.get(FLOAT_EMBEDDING)
+                and source_domain is not None
+                and destination is not None
+                and same_domain(source_domain, destination)
+                and not quantize.meta.get("_preserve_affine_clipping")
+            ):
+                quantize.replace_all_uses_with(source, propagate_meta=False)
+        graph.eliminate_dead_code()
+        graph.lint()
+        exported_program.graph_module.recompile()
+        after = (
+            str(graph),
+            {
+                node: (
+                    node.meta.get(QPARAM_KEY),
+                    node.meta.get("_preserve_affine_clipping"),
+                )
+                for node in graph.nodes
+            },
+        )
+        return PassResult(before != after)
+
+    def _infer_missing(self, desired):
+        proposals: dict[torch.fx.Node, QuantParam] = {}
+
+        visited = set()
+
+        def propose(node, domain):
+            key = (
+                node,
+                domain.dtype,
+                tuple(domain.scale or ()),
+                tuple(domain.zero_point or ()),
+                domain.quantized_dimension,
+            )
+            if key in visited:
+                return
+            visited.add(key)
+            if (
+                QPARAM_KEY in node.meta
+                or node.meta.get(FLOAT_EMBEDDING)
+                or _unresolved_quantization_boundary(node)
+            ):
+                return
+            if node in self._floating_constants and not is_mx_dtype(domain.dtype):
+                return
+            if is_mx_dtype(domain.dtype) and len(node.users) != 1:
+                return
+            if not is_transport(node):
+                previous = proposals.get(node)
+                if previous is not None and not same_domain(previous, domain):
+                    raise NotYetSupportedError(
+                        f"Ambiguous transport source {node.name}: incompatible unanchored requests {previous} and {domain}."
+                    )
+                proposals[node] = domain
+                return
+            if is_mx_dtype(domain.dtype) and node.target not in (
+                torch.ops.aten.reshape.default,
+                torch.ops.aten.permute.default,
+                torch.ops.aten.cat.default,
+            ):
+                return
+            mapped = map_transport_domain(domain, node, backward=True)
+            for source in transport_inputs(node):
+                propose(source, mapped)
+
+        demands = list(desired.items()) + [
+            (request.source, request.domain)
+            for request in self.requests
+            if is_transport(request.source)
+        ]
+        for node, domain in demands:
+            if is_mx_dtype(domain.dtype) and node not in self._assigned_transport:
+                continue
+            if is_mx_dtype(domain.dtype) and node.target not in (
+                torch.ops.aten.reshape.default,
+                torch.ops.aten.permute.default,
+                torch.ops.aten.cat.default,
+            ):
+                continue
+            for source in transport_inputs(node):
+                if QPARAM_KEY not in source.meta:
+                    propose(source, map_transport_domain(domain, node, backward=True))
+        for node, domain in proposals.items():
+            _assign(node, domain)
+
+    def _bare_request(self, node, actual, destination):
+        if (
+            destination is not None
+            and not same_domain(actual, destination)
+            and node not in self._request_sources
+        ):
+            conversion = _insert_conversion(node, destination)
+            node.replace_all_uses_with(conversion, propagate_meta=False)
+            conversion.replace_input_with(conversion, node)
+
+    @staticmethod
+    def _lower(requests):
+        for request in requests:
+            q, dq = request.quantize, request.dequantize
+            if dq.meta.get(EXPLICIT_EMBEDDING):
+                for user in list(dq.users):
+                    if not dq.meta.get(FLOAT_EMBEDDING) or not user.meta.get(
+                        EXPLICIT_EMBEDDING
+                    ):
+                        user.replace_input_with(dq, q)
+                continue
+            source = _arg(q, 0)
+            assert isinstance(source, torch.fx.Node)
+            actual = source.meta.get(QPARAM_KEY)
+            replacement = (
+                source
+                if actual is not None
+                and same_domain(actual, request.domain)
+                and not request.preserve_clipping
+                else q
+            )
+            dq.replace_all_uses_with(replacement, propagate_meta=False)
+
+    def _concat(self, node, inputs, destination):
+        # Literal payloads need encoding on quantized connections, not a label.
+        known = [
+            source.meta[QPARAM_KEY] for source in inputs if QPARAM_KEY in source.meta
+        ]
+        if (
+            destination is None
+            and known
+            and any(source in self._floating_constants for source in inputs)
+        ):
+            if all(same_domain(known[0], domain) for domain in known[1:]):
+                destination = known[0]
+            elif all(
+                domain.dtype == "int16"
+                and domain.quantized_dimension is None
+                and domain.scale is not None
+                and len(domain.scale) == 1
+                for domain in known
+            ):
+                destination = max(known, key=lambda domain: domain.scale[0])
+        if destination is not None:
+            for source in dict.fromkeys(inputs):
+                if (
+                    source.meta.get(FLOAT_EMBEDDING)
+                    or source in self._floating_constants
+                ) and QPARAM_KEY not in source.meta:
+                    conversion = _insert_conversion(source, destination, before=node)
+                    node.replace_input_with(source, conversion)
+            inputs = transport_inputs(node)
+        if not inputs:
+            return
+        if any(QPARAM_KEY not in source.meta for source in inputs):
+            if any(
+                QPARAM_KEY in source.meta and is_mx_dtype(source.meta[QPARAM_KEY].dtype)
+                for source in inputs
+            ):
+                raise NotYetSupportedError(
+                    f"Concat {node.name} has different MX domains, including an unassigned input."
+                )
+            return
+        sources = [source.meta[QPARAM_KEY] for source in inputs]
+        first = sources[0]
+        uniform = all(same_domain(first, qparam) for qparam in sources[1:])
+        if destination is None:
+            if uniform:
+                destination = first
+            elif all(
+                q.dtype == "int16"
+                and q.scale is not None
+                and len(q.scale) == 1
+                and q.quantized_dimension is None
+                for q in sources
+            ):
+                destination = max(sources, key=lambda q: q.scale[0])
+            else:
+                return
+        if uniform:
+            actual = map_transport_domain(first, node)
+            _assign(node, actual)
+            self._bare_request(node, actual, destination)
+            return
+        if any(
+            q.dtype not in ("uint8", "int16")
+            or q.quantized_dimension is not None
+            or q.scale is None
+            or len(q.scale) != 1
+            or q.zero_point is None
+            or len(q.zero_point) != 1
+            for q in sources + [destination]
+        ):
+            raise NotYetSupportedError(
+                f"Unsupported distinct-domain concat {node.name}: only per-tensor affine uint8/int16 qparams are supported."
+            )
+        for source in dict.fromkeys(inputs):
+            if not same_domain(source.meta[QPARAM_KEY], destination):
+                conversion = _insert_conversion(source, destination, before=node)
+                node.replace_input_with(source, conversion)
+        _assign(node, map_transport_domain(destination, node))

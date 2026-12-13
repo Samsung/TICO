@@ -197,8 +197,8 @@ DecomposeFakeQuantize
 DecomposeFakeQuantizeTensorQParams
 ```
 
-This exposes quantization behavior in forms that later decomposition, qparam
-propagation, and Circle serialization understand.
+This exposes quantization requests in forms that later decomposition, transport
+domain resolution, and Circle serialization understand.
 
 The tensor-qparams cachemask variant requires a compile-time constant
 `fake_quant_enabled` flag. The decomposition applies the flag's integer semantics:
@@ -343,52 +343,107 @@ LegalizeMxAffineDomains             (legalize_mx_affine_domains=True)
 ```
 
 Q/DQ provenance is still available throughout this phase. Once this manager
-finishes, conversion crosses into the folded representation using a second manager:
+finishes, a second manager resolves requested domains and lowers the quantization
+markers:
 
 ```text
-FoldQuantOps
 RemoveWeightDequantOp
-PropagateQParamForward
-PropagateQParamBackward
-LegalizeQuantizedClamp
 QParamSafeConstPropPass
+ResolveTransportDomains
+PropagateQParamForward
+LegalizeQuantizedClamp
 QuantizeBias
 RemoveUnusedPlaceholder
 InsertQuantizeOnDtypeMismatch
 ```
 
-A modification by a downstream pass restarts only this second manager at
-`FoldQuantOps`; it cannot re-enter embedding protection, layout movement or MX/affine
-pre-fold legalization after their Q/DQ provenance has been removed. This retains
-normal downstream fixed-point processing, including quantized Clamp legalization,
-and determines activation domains before bias quantization. The phase boundary
-also applies when the MX/affine option is disabled; the existing enabled pre-fold
-policies keep their order and downstream passes retain their restart behavior.
+A modification reported by a downstream pass restarts only this second manager at
+`RemoveWeightDequantOp`; it cannot re-enter embedding protection, layout movement
+or MX/affine pre-fold legalization after their original Q/DQ provenance has been
+removed. The phase boundary also applies when the MX/affine option is disabled.
+
+Weight-domain discovery and constant materialization precede transport resolution
+on every restart. This establishes authoritative literal domains before a later
+Clamp or arithmetic rewrite can restart the bundle. Weight removal only parses
+actual constant carriers, skipping dynamic Q/DQ and user inputs. Constant-only
+scale-vector transformations retain their existing owner; they do not imply
+support for the same operation on runtime channel-quantized activations.
+
+Floating constant payloads and their float users retain their real-valued domains.
+Quantized connections use explicit conversions, which constant propagation may
+materialize as integer payloads. Final validation checks actual affine constant
+storage against its declared domain; FX value metadata alone cannot prove that
+floating data has been encoded. MX physical encoding retains its existing owner.
+
+`ResolveTransportDomains` owns the scoped transport operations: reshape, permute,
+slice, expand, nonnegative zero padding, concat, and individual
+`split_with_sizes` results represented by `getitem`. It inventories matching Q/DQ
+requests before lowering them. Each request records its destination grid separately
+from its executable range and clipping effect. Direct non-transport producer
+requests establish source anchors before transport requests are reconciled, so a
+layout branch cannot claim a shared source merely because it appears earlier in
+the graph. Compatible backward inference can fill unassigned sources; conflicting
+unanchored requests are rejected instead of selecting a grid by consumer order.
+Explicit quantization boundaries remain provenance barriers while their domains
+are unresolved, including weight DQ awaiting materialization. Affine Quantize
+arguments are validated before lowering can erase their range/storage proof.
+
+The resolver maps actual storage domains through transport operations using the
+pure rules in `transport_domains.py`. A requested output grid does not change the
+domain in which the transport copies codes. A differing supported affine request
+retains or gains an explicit Quantize boundary; a redundant matching Q/DQ can be
+removed only when its clipping obligation permits that removal. Quantize outputs
+own their destination domains independently of matching DQ siblings and direct
+integer users. Mismatched DQ parameters are not used to retarget a shared Quantize.
+Protected CPU embedding float values retain their separate boundary policy.
+
+`PropagateQParamForward` now supplies only the INT16 negation and custom MaxPool
+fallbacks, filling missing output qparams without replacing established ones.
+`InsertQuantizeOnDtypeMismatch` owns arithmetic compatibility for Linear, Add, Mul,
+BMM and ReLU. It does not infer transport domains or legalize concat. MXINT8-input
+Linear can natively produce INT16, so that case keeps both domains without an
+additional adapter. Activation domains are resolved before bias quantization.
+
+After the second manager settles, conversion unconditionally calls the resolver
+again within this quantization bundle. This refresh covers late constant and bias
+rewrites even when they did not request a manager restart, under the graph-signature
+replacement hook. Matched marker identities survive until this refresh, allowing
+newly proven same-grid affine transport identities to be removed without dropping
+float or clipping boundaries. Constant propagation retains its distinct ownership
+of actual constant evaluation and coupled payload/qparam transformation; it does
+not choose runtime consumer grids. The read-only
+`validate_transport_domains` then checks complete mapped domains on every scoped
+quantized transport connection, concat input agreement, and Quantize arguments
+against destination metadata. Fully floating transport remains valid. Incomplete,
+incompatible or unsupported quantized transport fails before serialization with
+an operator and edge/domain diagnostic. The serializer consumes these final
+assignments; it does not resolve transport requests independently.
 
 `LegalizeQuantizedClamp` converts constant Clamp bounds to the activation's
 per-tensor integer domain, aligns the Clamp input to that same scale and zero point,
 and removes bounds that cover the complete quantized dtype range. Backend-specific
 Clamp lowering and Linear fusion remain outside the core converter.
 
-It then reports missing qparams non-strictly, with a specific exception for
-`split_with_sizes` because qparams are attached to its `getitem` result nodes.
+After strict transport validation, conversion also reports missing qparams
+non-strictly, with a specific exception for `split_with_sizes` because qparams are
+attached to its `getitem` result nodes. This presence report is distinct from the
+transport consistency check.
 
 MX quantization stores a validated, non-negative block axis in tensor qparams.
-Propagation remaps that axis through permutations and permits reshapes only when
-the existing 32-element blocks remain intact, including aligned attention head
-splits and merges. Unsupported regrouping raises an explicit error. Folding visits
-affine and MX Q/DQ pairs in graph order and preserves a `QUANTIZE` boundary when
+The shared mapping rules remap that axis through permutations and permit reshapes
+only when the existing 32-element blocks remain intact, including aligned attention
+head splits and merges. Unsupported regrouping raises an explicit error. The
+resolver lowers affine and MX Q/DQ pairs and preserves a `QUANTIZE` boundary when
 the MX axis or element format changes, including changes after layout operations.
 The Circle transpose-region optimization conservatively preserves MX regions;
 see the [Circle pass contracts](../tico/circle/README.md).
 
 An affine Quantize may feed several Dequantize nodes and direct integer consumers.
-`FoldQuantOps` assigns the destination domain to the Quantize independently of its
-consumer count, then folds each matching Dequantize separately. A genuine grid change
+The resolver lowers each matching Dequantize separately. A genuine grid change
 remains one shared Circle `QUANTIZE`; direct integer consumers retain their codes and
-qparams even when matching Dequantize consumers fold into the source domain.
-Nonmatching Dequantize parameters are not folded or used to retarget the shared domain;
-serialization rejects a Dequantize whose arguments disagree with its input qparams.
+qparams even when matching Dequantize consumers resolve to the source domain.
+Serialization rejects a remaining Dequantize whose arguments disagree with its
+input qparams.
 
 `move_affine_quantize_before_layout` is enabled by default (`True`) as the current
 NPU deployment export policy for
@@ -396,7 +451,7 @@ NPU deployment export policy for
 It moves the existing matching affine Q/DQ pair before the complete layout chain,
 so that chain exports with the original INT16 scale and zero point. It adds no
 observer, calibration, or quantization stage and retains the original MX quantizer
-and its rounding/grouping. The pass runs before folding can propagate an MX domain
+and its rounding/grouping. The pass runs before resolution can map an MX domain
 into a reshape that would require regrouping MX blocks.
 
 The layout chain must have a single use at every step, counting graph outputs;
@@ -425,18 +480,11 @@ circle_model = tico.convert(quantized_model.eval(), example_args, config=config)
 This phase legalizes and completes a graph that has already been prepared as quantized.
 It is not a replacement for model calibration or the public quantization workflow.
 
-Affine backward propagation may retarget an explicit per-tensor Quantize to a
-Concat's domain, including through reshape/permute nodes, when the
-quantized dtype matches, the Quantize's sole user is the propagating node, and
-its input has no established quantization domain. A proven requantization retains
-its original boundary even when private.
-Explicit Quantize boundaries marked by `PreserveEmbeddingQuantization` are
-excluded from this retargeting, even when their float inputs have no qparams.
-See [embedding boundary invariants](cpu_token_embedding.md#export-pass-invariants).
-Retargeting updates its scale/zero-point arguments and output qparam metadata
-atomically and stops at its input boundary. Shared Quantize outputs, unsupported
-overloads, and non-affine or non-scalar domains remain unchanged. Serialization
-rejects Quantize arguments and output metadata that disagree.
+The resolver does not retarget an existing Quantize to satisfy a downstream
+transport request. It preserves that boundary's domain and inserts any supported
+additional conversion on the affected connection. This also protects sequential
+rounding and saturation. Explicit embedding boundaries remain governed by the
+[embedding boundary invariants](cpu_token_embedding.md#export-pass-invariants).
 
 The third graph snapshot is emitted after this phase when enabled.
 
@@ -505,6 +553,9 @@ At the end of conversion:
 - Circle shapes and shape signatures are internally consistent.
 - Quantized tensors carry qparam metadata in a representation understood by the
   serializer.
+- Scoped quantized transport connections satisfy the shared storage-domain rules,
+  and remaining Quantize arguments agree with their destination qparams. Requested
+  grids alone are not final storage assignments.
 
 ## 7. Compile configuration
 
@@ -521,9 +572,9 @@ At the end of conversion:
 | `convert_expand_to_slice_cat` | `False` | `ConvertExpandToSliceCat` |
 | `eliminate_rank_round_trip` | `False` | Currently not consumed; the pass is instantiated with `enabled=True`. |
 | `circle_optimize` | `True` | Shared Circle O1 document pipeline, after packing on the bytes path and before final packing on the file path. |
-| `preserve_embedding_quantization` | `False` | Conditionally inserts `PreserveEmbeddingQuantization` before `FoldQuantOps` to preserve explicit quantization boundaries in supported embedding paths during Circle export. |
+| `preserve_embedding_quantization` | `False` | Conditionally inserts `PreserveEmbeddingQuantization` before `ResolveTransportDomains` to preserve explicit quantization boundaries in supported embedding paths during Circle export. |
 | `legalize_mx_affine_domains` | `False` | Opt-in pre-fold target quantization policy: explicit MXINT8 activation adapters and native output rounding; no export-time calibration. |
-| `move_affine_quantize_before_layout` | `True` | Conditionally inserts `MoveAffineQuantizeBeforeLayout` after embedding-boundary preservation and before `FoldQuantOps`, moving existing INT16 affine Q/DQ ahead of supported static MXINT8 layout chains. |
+| `move_affine_quantize_before_layout` | `True` | Conditionally inserts `MoveAffineQuantizeBeforeLayout` after embedding-boundary preservation and before `ResolveTransportDomains`, moving existing INT16 affine Q/DQ ahead of supported static MXINT8 layout chains. |
 
 `CompileConfigBase.from_dict()` applies only keys already present on the dataclass. The
 current implementation ignores unknown fields rather than rejecting them. Configuration
@@ -676,8 +727,8 @@ because deep copying would break its calibration catcher restoration.
 
 After a model has been quantized or instrumented to contain supported quantization
 operations, the core Circle conversion path detects those operations and performs
-qparam folding, propagation, bias quantization, safe constant propagation, placeholder
-cleanup, and dtype-bridge insertion.
+transport-domain resolution and Q/DQ lowering, bias quantization, safe constant
+propagation, placeholder cleanup, and arithmetic dtype-bridge insertion.
 
 These graph passes do not perform calibration and do not select a quantization
 algorithm.
@@ -701,9 +752,11 @@ explicit with a `QUANTIZE`:
 - An input that is itself a requantization keeps that earlier rounding and saturation
   step; the concat conversion is chained after it, never merged into it.
 
-Fully annotated domains outside this scope (per-channel or non-`uint8`/`int16`
-affine grids) are rejected explicitly, and incompletely annotated or MX concats keep
-their existing contracts. Running the legalization again does not add operators.
+Distinct-domain conversions outside this scope (per-channel or non-`uint8`/`int16`
+affine grids) are rejected explicitly. Matching per-channel and MX domains require
+a proven channel-partition or MX-block mapping. A partly quantized concat cannot
+pass final transport validation with missing domains; a wholly floating concat
+remains valid. Running the resolver again does not add equivalent operators.
 
 The NPU compiler previously realized mismatched concat inputs with implicit
 rescales; the explicit `QUANTIZE` describes the same source-to-destination domain
@@ -719,8 +772,8 @@ of those domains; they do not require physical Circle `QUANTIZE` and `DEQUANTIZE
 operators at every marked point. With the default embedding export policy, or
 outside embedding paths explicitly preserved by
 `CompileConfigV1(preserve_embedding_quantization=True)`, for a producer with no
-existing qparams, `FoldQuantOps` converts its first quantization point into tensor
-metadata:
+existing qparams, `ResolveTransportDomains` uses a direct producer request as a
+storage anchor before reconciling requests reached through transport paths:
 
 ```text
 op -> Q(A) -> DQ(A)    =>    op [QPARAM=A]
@@ -742,13 +795,13 @@ op [QPARAM=A] -> Q(B) -> DQ(B)    =>    op [QPARAM=A] -> Quantize [QPARAM=B]
 ```
 
 Scale, zero-point, dtype, and MX element format or axis can distinguish domains.
-Supported view chains, per-tensor split/getitem outputs, zero padding in a
+Supported transport chains, per-tensor split/getitem outputs, zero padding in a
 per-tensor affine domain, and same-domain concatenations retain proven source
-domains so folding can distinguish redundant annotation from requantization.
+domains so resolution can distinguish redundant annotation from requantization.
 Zero PAD preserves its input domain; a different requested output grid requires
 an explicit requantization boundary, since native PAD copies interior integer
-codes. Propagation preserves established producer and
-consumer domains, and a private quantizer with a proven source domain cannot be
+codes. The resolver preserves established producer and consumer domains, and a
+private quantizer with a proven source domain cannot be
 retargeted to a later consumer's grid: sequential rounding and saturation remain
 observable even when storage dtypes match.
 MX propagation also checks axis remapping and shared-exponent block membership;
@@ -782,7 +835,7 @@ external backend validation remain separate checks; see
 `CompileConfigV1(legalize_mx_affine_domains=True)` inserts
 `LegalizeMxAffineDomains` after embedding protection and
 `MoveAffineQuantizeBeforeLayout` in the pre-fold manager. That manager completes
-before `FoldQuantOps`, propagation and `QuantizeBias` enter their separate restart
+before `ResolveTransportDomains` and `QuantizeBias` enter their separate restart
 scope; downstream changes cannot execute this Q/DQ-dependent policy on a folded
 graph. See [quantization phase ordering](#56-conditional-quantization-bundle).
 Its initial default is **False**. The independent layout option
