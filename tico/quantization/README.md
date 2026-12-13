@@ -172,8 +172,10 @@ in-memory `deepcopy()` during a callback retains independent live statistics and
 progress without active runner ownership or scoped diagnostics. Checkpoint
 restoration retains its existing reset/recalibration requirements.
 
-The runner requires a fixed, declared observer/source inventory. Lazy sites such
-as decomposed Conv3D are unsupported and retain their manual workflow. Steps
+The runner requires a fixed, declared observer/source inventory. For Conv3d,
+initialize each prepared wrapper's profile from its input shape before calling
+the runner; see [Conv3d profiles](./wrapq/README.md#conv3d-observation-profiles).
+Steps
 requiring gradient delivery or context absent from their declared source path
 reject before collection. See [gradient calibration](#gradient-calibration) for
 the supported loss and activation contract. Dataset-wide observers such as `dataset_mse` and `mse_octav` declare their

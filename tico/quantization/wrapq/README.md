@@ -1004,7 +1004,89 @@ targets. An omitted target retains the module's configured `output_padding`.
 Static targets are resolved before Circle export and preserve the requested
 output shape in the artifact.
 
-The registered `nn.Conv3d` wrapper decomposes convolution into temporal slices,
+For unregistered module types, `strict_wrap` controls whether unsupported wrapping
+boundaries raise an error or allow the existing recursive traversal to continue.
+Once a registered wrapper is selected, its constructor errors propagate unchanged
+in either mode. A wrapper's `NotImplementedError` for an unsupported model variant
+therefore fails preparation immediately, including with `strict_wrap=False`.
+
+The canonical registered `nn.Conv3d` wrapper is
+[`QuantConv3dDecomposed`](wrappers/nn/quant_conv3d_decomposed.py). It decomposes
+convolution before calibration so intermediate Conv2d outputs and accumulators
+receive their own quantization parameters; decomposing only at export cannot
+calibrate these sites. Its class and module path remain unchanged for supported
+imports and checkpoints. The unused native Conv3d wrapper has been removed.
+
+### Conv3d observation profiles
+
+Before using `calibrate()`, call
+`initialize_observation_profile(input_shape)` on each prepared
+`QuantConv3dDecomposed`. Supply that module's native input shape, either
+`[N, C, T, H, W]` or `[C, T, H, W]`. For example:
+
+```python
+import torch
+from torch import nn
+from tico.quantization import prepare, calibrate, convert
+from tico.quantization.config import PTQConfig
+
+prepared = prepare(nn.Conv3d(2, 4, (2, 1, 1)).eval(), PTQConfig())
+prepared.wrapped.initialize_observation_profile((1, 2, 3, 4, 4))
+
+def make_calibration_data():
+    generator = torch.Generator().manual_seed(1)
+    for _ in range(4):
+        yield torch.randn(1, 2, 3, 4, 4, generator=generator)
+
+report = calibrate(prepared, data_factory=make_calibration_data,
+                   forward_fn=lambda model, sample: model(sample))
+quantized = convert(prepared)
+```
+
+For nested or multiple Conv3d modules, initialize each wrapper using its own
+input geometry, for example `prepared.features[0].wrapped.initialize_observation_profile(...)`.
+This method only computes geometry and registers owned observers. It executes
+no forward, consumes no samples, changes no training state, and collects no
+statistics. There is no discovery pass to replay or account for in the report.
+The lifecycle is prepare → initialize profiles → plan and collect with
+`calibrate()` → freeze with `convert()`. Weight collection remains static; it
+does not repeat during runtime passes. Intermediate sites participate in every
+step requested by their configured observer, including Dataset MSE replay.
+
+The profile retains `input_slice_k*`, `conv2d_out_k*`, and separate
+`accumulator_t*` observers. Temporal output size follows the convolution's stride,
+dilation and actual padding, including asymmetric `same` padding. With temporal
+kernel size greater than one, inputs must retain the same temporal output extent.
+Different temporal input extents within the same stride bucket are allowed. With
+temporal kernel size one there are no accumulator sites, so temporal extent may
+vary. Batch and spatial dimensions may vary when the convolution and configured
+observer rank/channel contracts permit them. Batched and unbatched inputs keep
+their native boundary ranks and axes; a per-channel observer bound to one rank
+still rejects a different rank.
+
+Full-patch execution has only weight and boundary observers. Changing between
+full-patch and general decomposition requires a new calibration cycle, even if
+their temporal output extents match. Incompatible profiles fail before boundary
+observation; forward never silently replaces an initialized inventory.
+Compatible initialization is idempotent and preserves existing grids, including
+locked imports. To change inventory, call the lifecycle
+`enable_calibration(prepared)` from `tico.quantization.wrapq.lifecycle` (or
+`prepared.enable_calibration()` on a wrapper), initialize the new profiles,
+and collect fresh calibration data. This explicit reset also resets prior qparams.
+
+The legacy manual workflow still initializes sites on its first forward and
+supports single-step observers. It obeys the same subsequent profile checks.
+State dicts restore the existing temporal profile before loading intermediate
+observer state. Existing frozen and manual full-patch checkpoints with no explicit
+marker restore as full-patch-only; the canonical checkpoint/import paths are unchanged.
+Restored full-patch identification persists before the runner resets statistics,
+so that reset cannot make its observer inventory input-dependent again.
+Profile initialization and replacement construct all observers before registering
+them. Construction or registration failure retains the previous inventory,
+ownership and profile, allowing a corrected initialization to be retried. This
+local guarantee does not make a whole-model `load_state_dict()` transactional.
+
+The decomposition uses temporal slices,
 Conv2d operations and accumulation while preserving `padding_mode` (`zeros`,
 `reflect`, `replicate`, or `circular`), including asymmetric `padding="same"`.
 Temporal boundary extension precedes the per-kernel slice observers; spatial
@@ -1020,12 +1102,6 @@ use channel axis 0 for unbatched inputs or 1 for batched inputs, while
 intermediate observers retain the decomposition's batched shapes and axes.
 The wrapper does not remap a configured observer axis when input rank changes.
 The existing Circle per-channel activation export limitation still applies.
-
-For unregistered module types, `strict_wrap` controls whether unsupported wrapping
-boundaries raise an error or allow the existing recursive traversal to continue.
-Once a registered wrapper is selected, its constructor errors propagate unchanged
-in either mode. A wrapper's `NotImplementedError` for an unsupported model variant
-therefore fails preparation immediately, including with `strict_wrap=False`.
 
 ### LayerNorm arithmetic
 

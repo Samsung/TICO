@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from typing import Dict, Optional, Tuple
+from typing import Dict, Optional, Sequence, Tuple
 
 import torch
 import torch.nn as nn
@@ -64,29 +64,137 @@ class QuantConv3dDecomposed(QuantModuleBase):
         # Store original module
         self.module = fp
 
-        # Dynamic observers (created lazily during first forward pass)
+        # Profile-local sites, initialized explicitly or by manual calibration.
         self._input_slice_obs: Dict[int, ObserverBase] = {}  # Maps k (int) -> observer
         self._conv2d_obs: Dict[int, ObserverBase] = {}  # Maps k (int) -> observer
         self._acc_obs: Dict[int, ObserverBase] = {}  # Maps t_out (int) -> observer
 
-        # Tracking for lazy observer creation
-        self._dynamic_obs_calibrated = False
         self._dynamic_profile: Optional[Tuple[int, int]] = None
+        self._full_patch_profile: Optional[bool] = False
 
     def _clear_dynamic_observers(self) -> None:
         for observers in (self._input_slice_obs, self._conv2d_obs, self._acc_obs):
             for observer in observers.values():
                 delattr(self, observer.name)
             observers.clear()
-        self._dynamic_obs_calibrated = False
         self._dynamic_profile = None
+        self._full_patch_profile = False
+
+    def _profile_is_initialized(self) -> bool:
+        if self._dynamic_profile is not None:
+            return True
+        full_patch = getattr(self, "_full_patch_profile", None)
+        if full_patch is not None:
+            return full_patch
+        if self._mode is Mode.QUANT:
+            # Legacy frozen state without intermediate sites could only execute
+            # the full-patch path, including no-data boundary policies.
+            return True
+        # Legacy state dicts and whole-module objects lack the marker. Boundary
+        # shape becomes available after child state loads, including manual CALIB
+        # checkpoints that can still freeze without another forward.
+        shape = self.obs_act_in._observed_shape
+        return shape is not None and self._resolve_observation_profile(shape) is None
 
     def validate_calibration_runner(self) -> None:
-        raise RuntimeError(
-            "QuantConv3dDecomposed creates observation sites during forward; "
-            "calibrate() does not support this dynamic observer inventory. "
-            "Use the legacy manual calibration workflow."
+        if not self._profile_is_initialized():
+            raise RuntimeError(
+                "QuantConv3dDecomposed: call initialize_observation_profile(input_shape) "
+                "before calibrate(); the Conv3d observer inventory must be known "
+                "before planning."
+            )
+        if self._dynamic_profile is None:
+            # Persist an inferred legacy full-patch profile before the runner
+            # resets the boundary statistics that identified it.
+            self._full_patch_profile = True
+
+    def initialize_observation_profile(self, input_shape: Sequence[int]) -> None:
+        """Register input-dependent sites without executing or observing tensors.
+
+        Accept native batched NCTHW or unbatched CTHW geometry. Repeated compatible
+        initialization preserves observer identities, statistics and imported grids.
+        To change inventory, call enable_calibration() and initialize again before
+        collecting a fresh dataset. Full-patch execution has no intermediate sites.
+        """
+        shape = tuple(input_shape)
+        if len(shape) not in (4, 5) or any(type(n) is not int or n <= 0 for n in shape):
+            raise ValueError(
+                "Conv3d input_shape must contain 4 or 5 positive integers."
+            )
+        profile = self._resolve_observation_profile(shape)
+        if self._profile_is_initialized():
+            self._check_observation_profile(profile)
+            if profile is None:
+                self._full_patch_profile = True
+            return
+        if self._mode is Mode.QUANT:
+            raise RuntimeError(
+                "Conv3d profile is unavailable; reprepare and recalibrate."
+            )
+        if profile is None:
+            self._full_patch_profile = True
+        else:
+            self._create_dynamic_observers(*profile)
+
+    def _check_observation_profile(self, profile: Optional[Tuple[int, int]]) -> None:
+        expected = self._dynamic_profile
+        # With kT=1 there are no per-position accumulators, so T_out may vary.
+        compatible = profile == expected or (
+            profile is not None
+            and expected is not None
+            and profile[0] == expected[0] == 1
         )
+        if not compatible:
+            raise RuntimeError(
+                f"Incompatible Conv3d observation profile: initialized {expected} "
+                f"({'full-patch' if expected is None else 'decomposed'}), received "
+                f"{profile} ({'full-patch' if profile is None else 'decomposed'}). "
+                "Call enable_calibration(), initialize_observation_profile(input_shape), "
+                "and recalibrate before conversion."
+            )
+
+    def _resolve_observation_geometry(
+        self, input_shape: Sequence[int]
+    ) -> Tuple[Padding3D, Optional[Tuple[int, int]]]:
+        """Resolve padding, valid output extents and the execution profile once."""
+        if input_shape[-4] != self.module.in_channels:
+            raise RuntimeError(
+                f"Channels mismatch: input C={input_shape[-4]}, "
+                f"expected {self.module.in_channels}"
+            )
+        spatial = tuple(input_shape[-3:])
+        kernel = self.module.kernel_size
+        stride = self.module.stride
+        dilation = self.module.dilation
+        padding = self._parse_padding(self.module.padding)
+        output = tuple(
+            (n + before + after - d * (k - 1) - 1) // s + 1
+            for n, before, after, d, k, s in zip(
+                spatial, padding[::2], padding[1::2], dilation, kernel, stride
+            )
+        )
+        if any(n <= 0 for n in output):
+            raise RuntimeError(f"Calculated output size is too small: {output}")
+        if (
+            spatial == kernel
+            and stride == kernel
+            and not any(padding)
+            and dilation == (1, 1, 1)
+            and self.module.groups == 1
+        ):
+            return padding, None
+        return padding, (kernel[0], output[0])
+
+    def _resolve_observation_profile(
+        self, input_shape: Sequence[int]
+    ) -> Optional[Tuple[int, int]]:
+        return self._resolve_observation_geometry(input_shape)[1]
+
+    def _validate_freeze(self, plan, available: set[str]) -> None:
+        if not self._profile_is_initialized():
+            raise RuntimeError(
+                "Conv3d profile is unavailable; initialize and recalibrate."
+            )
 
     def observation_sources(self):
         return (
@@ -111,29 +219,57 @@ class QuantConv3dDecomposed(QuantModuleBase):
     def get_extra_state(self):
         state = super().get_extra_state()
         state["conv3d_profile"] = self._dynamic_profile
+        state["conv3d_full_patch"] = (
+            self._profile_is_initialized() and self._dynamic_profile is None
+        )
         return state
 
     def set_extra_state(self, state):
-        super().set_extra_state(state)
-        if "conv3d_profile" not in state:
-            raise RuntimeError(
-                "Missing Conv3d observer profile; reprepare and recalibrate."
-            )
-        profile = state["conv3d_profile"]
-        if profile is not None and (
-            not isinstance(profile, tuple)
-            or len(profile) != 2
-            or not all(type(n) is int and n > 0 for n in profile)
-            or profile[0] != self.module.kernel_size[0]
-        ):
-            raise RuntimeError(
-                "Incompatible Conv3d observer profile; reprepare and recalibrate."
-            )
-        if profile != self._dynamic_profile:
-            self._clear_dynamic_observers()
-            if profile is not None:
-                # Recreate ownership before PyTorch descends into child state.
-                self._create_dynamic_observers(*profile)
+        previous = (
+            self._mode,
+            self._ready_capabilities,
+            self._conditional_unavailable,
+            self._frozen_schema,
+        )
+        try:
+            super().set_extra_state(state)
+            if "conv3d_profile" not in state:
+                raise RuntimeError(
+                    "Missing Conv3d observer profile; reprepare and recalibrate."
+                )
+            profile = state["conv3d_profile"]
+            if profile is not None and (
+                not isinstance(profile, tuple)
+                or len(profile) != 2
+                or not all(type(n) is int and n > 0 for n in profile)
+                or profile[0] != self.module.kernel_size[0]
+            ):
+                raise RuntimeError(
+                    "Incompatible Conv3d observer profile; reprepare and recalibrate."
+                )
+            full_patch = state.get("conv3d_full_patch")
+            if ("conv3d_full_patch" in state and type(full_patch) is not bool) or (
+                full_patch and profile is not None
+            ):
+                raise RuntimeError(
+                    "Incompatible Conv3d full-patch profile; recalibrate."
+                )
+            if profile != self._dynamic_profile:
+                if profile is None:
+                    self._clear_dynamic_observers()
+                else:
+                    # Replace ownership before PyTorch descends into child state.
+                    # Construction failure must retain the previous valid inventory.
+                    self._create_dynamic_observers(*profile)
+            self._full_patch_profile = full_patch
+        except Exception:
+            (
+                self._mode,
+                self._ready_capabilities,
+                self._conditional_unavailable,
+                self._frozen_schema,
+            ) = previous
+            raise
 
     def _create_dynamic_observers(
         self,
@@ -148,28 +284,32 @@ class QuantConv3dDecomposed(QuantModuleBase):
             T_out: Number of output temporal positions
         """
 
-        def create_observer(obs_name_prefix, obs_dictionary, dict_key):
-            obs_name = f"{obs_name_prefix}{dict_key}"
-            obs = self._make_obs(obs_name)
-            obs_dictionary[dict_key] = obs
-            self.add_module(obs_name, obs)
-            # Profile-local observers must be registered so exported qparam buffers
-            # have real module ownership. Plain dictionaries alone are insufficient.
-
-        # Input slice observers (one for each temporal kernel position)
-        for k in range(kT):
-            create_observer(f"input_slice_k", self._input_slice_obs, k)
-
-        # Conv2d output observers (one for each temporal kernel position)
-        for k in range(kT):
-            create_observer(f"conv2d_out_k", self._conv2d_obs, k)
-
-        # Accumulator observers (one for each output temporal position)
-        if kT > 1:
-            for t_out in range(T_out):
-                create_observer(f"accumulator_t", self._acc_obs, t_out)
-
-        self._dynamic_obs_calibrated = True
+        # Constructors may reject configured policies. Stage everything locally
+        # so a failure cannot publish an incomplete profile or replace old grids.
+        input_slices = {k: self._make_obs(f"input_slice_k{k}") for k in range(kT)}
+        conv2d_outputs = {k: self._make_obs(f"conv2d_out_k{k}") for k in range(kT)}
+        accumulators = (
+            {t: self._make_obs(f"accumulator_t{t}") for t in range(T_out)}
+            if kT > 1
+            else {}
+        )
+        previous_modules = self._modules.copy()
+        try:
+            for observers in (self._input_slice_obs, self._conv2d_obs, self._acc_obs):
+                for observer in observers.values():
+                    self._modules.pop(observer.name, None)
+            for observers in (input_slices, conv2d_outputs, accumulators):
+                for observer in observers.values():
+                    self.add_module(observer.name, observer)
+        except Exception:
+            # Restore order and ownership without invoking a failing registration
+            # hook again. Existing dictionaries and metadata are still untouched.
+            self._modules.clear()
+            self._modules.update(previous_modules)
+            raise
+        self._input_slice_obs = input_slices
+        self._conv2d_obs = conv2d_outputs
+        self._acc_obs = accumulators
         self._dynamic_profile = (kT, T_out)
 
     @staticmethod
@@ -396,13 +536,31 @@ class QuantConv3dDecomposed(QuantModuleBase):
             raise RuntimeError(
                 f"Channels mismatch: input C={C_in}, weight C/groups={C_in_weight}, groups={groups}"
             )
+        padding, profile = self._resolve_observation_geometry(x.shape)
+        if self._profile_is_initialized():
+            self._check_observation_profile(profile)
+        elif self._mode is Mode.QUANT:
+            raise RuntimeError(
+                "Conv3d profile is unavailable; reprepare and recalibrate."
+            )
+        elif profile is None:
+            self._full_patch_profile = True
+        else:
+            self._create_dynamic_observers(*profile)
         x_q = self._fq(x, self.obs_act_in)
-        result = self._forward_batched(x_q.unsqueeze(0) if unbatched else x_q)
+        result = self._forward_batched(
+            x_q.unsqueeze(0) if unbatched else x_q, padding, profile
+        )
         if unbatched:
             result = result.squeeze(0)
         return self._fq(result, self.obs_act_out)
 
-    def _forward_batched(self, x_q: torch.Tensor) -> torch.Tensor:
+    def _forward_batched(
+        self,
+        x_q: torch.Tensor,
+        padding: Padding3D,
+        profile: Optional[Tuple[int, int]],
+    ) -> torch.Tensor:
         """
         Compute Conv3d on a normalized 5D input between boundary observers.
 
@@ -422,13 +580,10 @@ class QuantConv3dDecomposed(QuantModuleBase):
         Input slices, Conv2d outputs and temporal accumulations retain their
         dedicated fake-quantization sites.
         """
-        N, _, T_in, H_in, W_in = x_q.shape
-        C_out, _, kT, kH, kW = self.module.weight.shape
-        sT, sH, sW = self.module.stride
-        dT, dH, dW = self.module.dilation
-        groups = self.module.groups
-
-        # Parse padding into explicit per-side values.
+        N, _, T_in, _, _ = x_q.shape
+        C_out, _, kT, _, _ = self.module.weight.shape
+        sT = self.module.stride[0]
+        dT = self.module.dilation[0]
         (
             pad_t_front,
             pad_t_back,
@@ -436,38 +591,15 @@ class QuantConv3dDecomposed(QuantModuleBase):
             pad_h_bottom,
             pad_w_left,
             pad_w_right,
-        ) = self._parse_padding(self.module.padding)
-
-        no_padding = (
-            pad_t_front == 0
-            and pad_t_back == 0
-            and pad_h_top == 0
-            and pad_h_bottom == 0
-            and pad_w_left == 0
-            and pad_w_right == 0
-        )
+        ) = padding
 
         # Get quantized weight.
         w = self.module.weight
         if self._mode is Mode.QUANT:
             w = self.obs_weight.fake_quant(w)
 
-        # Check for special case:
-        # - kernel_size = input_size
-        # - stride = kernel_size
-        # - padding = 0
-        # - dilation = 1
-        # - groups = 1
-        is_special_case = (
-            (kT, kH, kW) == (T_in, H_in, W_in)
-            and (sT, sH, sW) == (kT, kH, kW)
-            and no_padding
-            and (dT, dH, dW) == (1, 1, 1)
-            and groups == 1
-        )
-
-        # Special case: Conv3d reduces to matrix multiplication
-        if is_special_case:
+        # Full-patch eligibility was resolved together with the observer profile.
+        if profile is None:
             # Reshape input: (N, C_in, T_in, H_in, W_in) -> (N, 1, 1, C_in*T_in*H_in*W_in)
             x_q = x_q.reshape(N, 1, 1, -1)
 
@@ -487,23 +619,7 @@ class QuantConv3dDecomposed(QuantModuleBase):
 
         # Normal case: Conv3d is decomposed into Conv2d and Add operations.
         T_padded = T_in + pad_t_front + pad_t_back
-        T_out = (T_padded - dT * (kT - 1) - 1) // sT + 1
-        H_out = (H_in + pad_h_top + pad_h_bottom - dH * (kH - 1) - 1) // sH + 1
-        W_out = (W_in + pad_w_left + pad_w_right - dW * (kW - 1) - 1) // sW + 1
-
-        if T_out <= 0 or H_out <= 0 or W_out <= 0:
-            raise RuntimeError(
-                "Calculated output size is too small: "
-                f"T_out={T_out}, H_out={H_out}, W_out={W_out}"
-            )
-
-        # Create dynamic observers on first forward pass.
-        if not self._dynamic_obs_calibrated:
-            if self._mode is Mode.QUANT:
-                raise RuntimeError(
-                    "Trying to quantize without calibration. Need to calibrate first."
-                )
-            self._create_dynamic_observers(kT, T_out)
+        T_out = profile[1]
 
         # Apply temporal padding.
         padded_input = self._apply_temporal_padding(x_q, pad_t_front, pad_t_back)
