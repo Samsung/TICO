@@ -308,8 +308,13 @@ class TestGemma4VisionPatchCompaction(unittest.TestCase):
             pixels, positions = self.profile.compact_inputs(self.pixels, self.positions)
             if quantized:
                 model.enable_calibration()
-                with torch.no_grad():
-                    model(pixels, positions)
+                with (
+                    torch.no_grad(),
+                    model.vision_tower.static_execution(
+                        pixels, positions
+                    ) as compact_inputs,
+                ):
+                    model(*compact_inputs)
                 model.freeze_qparams()
             before = _observer_state(model)
             for spatial in (False, True):

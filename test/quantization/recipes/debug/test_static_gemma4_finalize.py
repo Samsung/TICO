@@ -121,8 +121,9 @@ def make_runtime(
     # Only the expensive vision frontend is replaced. Its output still traverses
     # the real fixed-slot fusion and full-sequence PLE projection.
     runtime._get_or_create_vision_prefill = lambda _: torch.nn.Identity()
-    runtime.vision_profile = SimpleNamespace(
-        compact_inputs=lambda pixels, positions: (pixels, positions)
+    runtime._prepare_vision_inputs = lambda pixels, positions, **kwargs: (
+        pixels,
+        positions,
     )
     runtime.lm_head = torch.nn.Sequential(text.norm, torch.nn.Linear(16, 128))
     observer = text.obs_per_layer_inputs if ple else None

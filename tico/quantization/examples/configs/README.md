@@ -423,7 +423,13 @@ model_args:
 This profile selects a 1056x576 image and 264 visual tokens for either variant.
 The HF processor retains its 2520-patch capacity; static calibration, export,
 and runtime validate the coordinates and use only the 2376 valid patches in the
-vision graph. No extra compaction setting is required. See the
+vision graph. Ordinary eager forwards remain HF-compatible with variable image
+geometry, batches, and video even when this profile is configured; the static
+calibration callback enters an explicit validated execution scope. No extra
+compaction setting is required. Static calibration enforces the profile image
+dimensions before HF preprocessing using the processor's resampling filter and
+temporarily disables its adaptive resize, restoring that setting afterward.
+See the
 [compact vision contract](../../recipes/export/gemma4_artifacts.md#compact-static-vision-inputs)
 for pooling, metadata, and recalibration requirements.
 The legacy `e2b_66x36_264` profile and existing

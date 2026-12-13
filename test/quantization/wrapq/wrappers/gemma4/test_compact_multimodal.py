@@ -95,8 +95,8 @@ class TestCompactMultimodal(unittest.TestCase):
             copy.deepcopy(fp),
             qcfg=PTQConfig(model_args={"vision": vision_args}),
         ).eval()
-        # The inline static profile selects the changed vision host boundary;
-        # eager text fusion and PLE retain their normal forward contract.
+        # The explicit host scope selects static vision execution; eager text
+        # fusion and PLE retain their normal forward contract.
         compact_owner = cast(QuantGemma4Model, compact.model.wrapped)
         assert compact_owner.vision_tower is not None
         compact_vision = cast(
@@ -175,7 +175,17 @@ class TestCompactMultimodal(unittest.TestCase):
                     use_cache=False,
                 )
                 baseline = generic(**inputs).logits
-                candidate = compact(**inputs).logits
+                with compact_vision.static_execution(pixels, positions) as (
+                    compact_pixels,
+                    compact_positions,
+                ):
+                    candidate = compact(
+                        **{
+                            **inputs,
+                            "pixel_values": compact_pixels,
+                            "image_position_ids": compact_positions,
+                        }
+                    ).logits
                 # FP32 attention reductions may use different GEMM shapes after
                 # compaction; 2e-5 covers roundoff as in nearby wrapper tests.
                 torch.testing.assert_close(candidate, baseline, atol=2e-5, rtol=2e-5)

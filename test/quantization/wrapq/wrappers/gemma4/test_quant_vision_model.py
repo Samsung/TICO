@@ -152,8 +152,8 @@ class TestQuantGemma4VisionModel(unittest.TestCase):
         pixels = torch.rand(1, profile.graph_num_patches, profile.patch_vector_size)
         positions = profile.build_image_position_ids(compact=True)
         model.enable_calibration()
-        with torch.no_grad():
-            model(pixels, positions)
+        with torch.no_grad(), model.static_execution(pixels, positions) as compact:
+            model(*compact)
         model.freeze_qparams()
         model.require_static_compact_calibration(profile)
         checkpoint = io.BytesIO()
@@ -172,8 +172,13 @@ class TestQuantGemma4VisionModel(unittest.TestCase):
         loaded.load_state_dict(legacy)
         with self.assertRaisesRegex(RuntimeError, "fresh compact calibration"):
             loaded.require_static_compact_calibration(profile)
+        with torch.no_grad():
+            self.assertTrue(
+                torch.isfinite(loaded(pixels, positions).last_hidden_state).all()
+            )
         with self.assertRaisesRegex(RuntimeError, "fresh compact calibration"):
-            loaded(pixels, positions)
+            with loaded.static_execution(pixels, positions):
+                pass
         with self.assertRaisesRegex(RuntimeError, "fresh compact calibration"):
             loaded.as_export_module(
                 pixel_position_ids=positions, static_profile=profile
@@ -184,8 +189,13 @@ class TestQuantGemma4VisionModel(unittest.TestCase):
         loaded.enable_calibration()
         self.assertIsNone(loaded._static_vision_calibration_contract)
         padded_pixels = torch.cat((pixels, torch.zeros_like(pixels)), dim=1)
-        with torch.no_grad():
-            loaded(padded_pixels, profile.build_image_position_ids())
+        with (
+            torch.no_grad(),
+            loaded.static_execution(
+                padded_pixels, profile.build_image_position_ids()
+            ) as compact,
+        ):
+            loaded(*compact)
         self.assertEqual(
             loaded._static_vision_calibration_contract, profile.to_manifest()
         )
@@ -193,7 +203,8 @@ class TestQuantGemma4VisionModel(unittest.TestCase):
         invalid_positions = profile.build_image_position_ids()
         invalid_positions[:, 0] = -1
         with self.assertRaisesRegex(ValueError, "does not match"):
-            loaded(padded_pixels, invalid_positions)
+            with loaded.static_execution(padded_pixels, invalid_positions):
+                self.fail("Invalid coordinates entered static execution.")
         self.assertIsNone(loaded._static_vision_calibration_contract)
 
     def test_00_prepare_wraps_vision_model_when_registered(self):

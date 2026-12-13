@@ -444,8 +444,14 @@ with that count.
 | Pooler output slots | 280 | 264 |
 | Projected visual embeddings | `[264, 1536]` | `[264, 1536]` |
 
-The host uses the unchanged HF processor for resize, RGB conversion,
-normalization, patchification, flattening order, and text placeholders. Before a
+The generic eager path uses native HF preprocessing, including adaptive resize.
+For explicit static calibration, the adapter first resizes the source PIL image
+to the configured profile dimensions with the processor's `resample` filter and
+temporarily sets `do_resize=False`. Gemma4's adaptive resize is derived from its
+patch budget and ignores an assigned `image_processor.size`; setting that field
+alone cannot enforce the static grid. The adapter restores `do_resize` even if
+preprocessing fails. HF still owns RGB conversion, normalization, patchification,
+flattening order, and text placeholders. Before a
 static vision call, `profile.compact_inputs(pixel_values, image_position_ids)`
 validates batch size one, patch-vector width, matching sequence dimensions, and
 the exact canonical row-major coordinates for the selected rectangular grid.
@@ -468,13 +474,46 @@ use `N_valid = num_visual_tokens * pooling_kernel_size**2`; passing the processo
 budget of 280 as the compact pooler's output length would violate that relation.
 Spatial pooling emits only its valid rows, and the MatMul profile has only the
 valid output rows. The general HF-compatible eager vision wrapper still
-accepts padded inputs and removes their padded pooled outputs.
+accepts padded inputs and removes their padded pooled outputs, even when the
+wrapper has a configured static profile. The profile does not implicitly select
+static execution for ordinary image, batched-image, or video calls.
 
 This optimization changes only vision patch padding. `visual_start_idx`, image
 placeholder count, visual-token order, multimodal fusion, text sequence length,
 text masks/positions, PLE, KV caches, and text-only execution retain their
-existing contracts. CPU patchification, projection layout, resize policy,
-attention algorithms, and the Circle schema are unchanged.
+existing contracts. CPU patchification, projection layout, the existing static
+resolution profiles, generic HF resize policy, attention algorithms, and the
+Circle schema are unchanged.
+
+### Explicit static execution and host validation
+
+`QuantGemma4VisionModel.forward()` retains HF-compatible padded variable geometry.
+Static execution is explicit: `vision.static_execution(pixels, positions,
+device=device)` validates and compacts the host tensors, transfers only the
+compact pair, and yields the exact tensors to pass to the model within that
+scope. A context-local binding identifies the participating vision owner and
+the validated tensor identities and position mutation version. Forward checks
+that binding without reading device coordinates back to the host. Substituting
+inputs or mutating the bound positions is rejected. Exiting the context restores
+the previous binding, including after an exception; no temporary execution flag
+is serialized into a checkpoint.
+
+The adapter's calibration callback owns this boundary. Calibration input builders
+retain raw padded HF processor outputs, so cached samples are not implicitly
+treated as deployment inputs. Wrapped PTQ callbacks enter `static_execution`;
+raw HF/GPTQ replay validates and compacts on the host before device transfer.
+Text-only samples do not enter a vision scope. Generic benchmark and video
+execution do not inherit the callback's static choice.
+
+The debug runtime records a receipt for its validated compact coordinates after
+transfer. Reusing the exact position tensor with the same profile, mutation
+version, shape, stride, dtype, device, storage offset and data pointer skips
+repeated coordinate comparisons and device-to-host copies. Inference tensors
+without mutation counters are copied once to runtime-owned ordinary tensors.
+New or mutated external coordinates go through strict profile validation again;
+matching tensor shape alone is not a validation receipt. This host optimization
+does not change exported graph shapes, operators, schema-v2 vision metadata, or
+frozen stage boundaries.
 
 ### Vision artifact compatibility
 
@@ -498,10 +537,15 @@ vision pipeline loader.
 
 ### Calibration and frozen checkpoints
 
-Static-profile calibration uses the same validated host compaction as static
-execution, before collecting patch, encoder, attention-logit/softmax, and pooler
-activation statistics. Both raw GPTQ replay and the PTQ calibration runner receive
-compact inputs. Split graph boundaries continue to replay their source
+Explicit static-profile calibration uses the same validated host compaction as
+static execution, before collecting patch, encoder, attention-logit/softmax, and
+pooler activation statistics. Both raw GPTQ replay and the PTQ calibration runner
+receive compact inputs at their callbacks. Generic eager calibration retains
+padded, variable-geometry inputs. Mixing generic and compact vision statistics
+within one calibration cycle is rejected; call `enable_calibration()` to reset
+the observers and execution provenance before switching paths. A generic cycle
+cannot produce a compact deployment marker. Split graph boundaries continue to
+replay their source
 observers' frozen grids; export neither reenables observers nor edits source
 qparams. Profile-generated constants retain their separate observer ownership
 as described below.
@@ -515,6 +559,13 @@ calibration provenance with the profile geometry in state dictionaries and
 whole-module checkpoints. Static quantized export requires matching provenance.
 Old padded or unmarked checkpoints are rejected with a recalibration diagnostic;
 there is no automatic qparam migration or export bypass for frozen padded grids.
+
+Generic eager benchmarks may execute a checkpoint calibrated for compact static
+deployment when its observer grids support those tensors. That executability
+does not establish benchmark accuracy for different image geometries or
+calibration distributions. Keep generic benchmark quality and fixed-profile
+deployment quality as separate measurements; neither route silently recalibrates
+the checkpoint.
 
 Reusing frozen padded qparams would be a separate Q1 experiment, not evidence of
 compact calibration. It is not supported by the production static export

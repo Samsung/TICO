@@ -20,7 +20,7 @@ import re
 import string
 import tempfile
 from dataclasses import dataclass, field
-from typing import Any, Dict, Iterable, List, Optional, Set, Tuple, TypedDict
+from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple, TypedDict
 
 import torch
 from datasets import Dataset, IterableDataset, load_dataset
@@ -714,6 +714,7 @@ def build_vlm_inputs(
     question: str,
     return_tensors: str = "pt",
     max_seq_len: Optional[int] = None,
+    image_transform: Callable[[Any], Any] | None = None,
 ):
     """
     Build processor inputs for a single image-question example.
@@ -727,10 +728,14 @@ def build_vlm_inputs(
             processors use it to compute an image pixel budget; other
             processors retain their model-specific visual settings. The final
             sequence length is always validated when ``input_ids`` are present.
+        image_transform: Optional host preparation of an image before processor
+            execution. The default preserves the original image.
 
     Returns:
         A processor output object containing model-ready multimodal inputs.
     """
+    if image is not None and image_transform is not None:
+        image = image_transform(image)
     prompt = build_prompt(processor, question)
     return _build_processor_inputs(
         processor=processor,
@@ -1539,6 +1544,7 @@ def get_calib_inputs(
     allow_benchmark_overlap: bool = False,
     allow_unregistered_dataset: bool = False,
     filter_config: Optional[CalibFilterConfig] = None,
+    image_transform: Callable[[Any], Any] | None = None,
 ):
     """
     Build calibration inputs by preprocessing image-question pairs.
@@ -1567,6 +1573,7 @@ def get_calib_inputs(
             registered safety policy.
         filter_config: Optional :class:`CalibFilterConfig` for independent ID
             or class-quota selection. When active, ``n_samples`` is ignored.
+        image_transform: Optional image preparation passed to ``build_vlm_inputs``.
 
     Returns:
         A list of processor output objects, one per example.
@@ -1638,6 +1645,7 @@ def get_calib_inputs(
                 question=item["question"],
                 return_tensors="pt",
                 max_seq_len=max_seq_len,
+                image_transform=image_transform,
             )
             calib_inputs.append(inputs)
 
@@ -1666,6 +1674,7 @@ def get_calib_inputs(
             question=item["question"],
             return_tensors="pt",
             max_seq_len=max_seq_len,
+            image_transform=image_transform,
         )
         calib_inputs.append(inputs)
 
@@ -1801,6 +1810,7 @@ def get_mixed_calib_inputs(
     allow_benchmark_overlap: bool = False,
     allow_unregistered_dataset: bool = False,
     text_format: str = "raw",
+    image_transform: Callable[[Any], Any] | None = None,
 ) -> List[Dict[str, Any]]:
     """
     Build calibration inputs from multiple datasets.
@@ -1859,6 +1869,7 @@ def get_mixed_calib_inputs(
             registered safety policy.
         text_format: Presentation of text-only windows (``raw``, ``bos`` or
             ``chat_prefix``); see ``_build_text_calib_inputs``.
+        image_transform: Optional image preparation for image-text samples only.
 
     Returns:
         A list of processor output objects from all datasets.
@@ -1912,6 +1923,7 @@ def get_mixed_calib_inputs(
                 allow_benchmark_overlap=allow_benchmark_overlap,
                 allow_unregistered_dataset=allow_unregistered_dataset,
                 filter_config=fc,
+                image_transform=image_transform,
             )
 
             calib_inputs.extend(selected_inputs)
@@ -1988,6 +2000,7 @@ def get_mixed_calib_inputs(
                     question=item["question"],
                     return_tensors="pt",
                     max_seq_len=max_seq_len,
+                    image_transform=image_transform,
                 )
                 calib_inputs.append(inputs)
 

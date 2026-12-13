@@ -14,7 +14,7 @@
 
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Iterator, Mapping, Sequence
+from typing import Any, Callable, Iterator, Mapping, Sequence
 
 import torch
 import tqdm
@@ -331,41 +331,116 @@ class Gemma4Adapter(ModelAdapter):
     def _fixed_image_processor_size(
         processor: Any,
         image_size: tuple[int, int] | None,
-    ) -> Iterator[None]:
-        """Temporarily force processor image resizing for static calibration."""
+    ) -> Iterator[Callable[[Any], Any] | None]:
+        """Resize source images explicitly and suspend HF's adaptive resize.
+
+        Gemma4 derives its resize from image aspect ratio and patch budget;
+        assigning ``image_processor.size`` does not constrain that operation.
+        HF's RGB conversion precedes resizing; normalization and patchification
+        remain in the processor.
+        """
         if image_size is None:
-            yield
+            yield None
             return
+
+        from PIL import Image
+        from transformers.image_transforms import convert_to_rgb
 
         image_processor = getattr(processor, "image_processor", None)
-        if image_processor is None:
-            yield
-            return
-
         height, width = image_size
-        updates: dict[str, Any] = {
-            "do_resize": True,
-            "size": {"height": height, "width": width},
-        }
-        if hasattr(image_processor, "crop_size"):
-            updates["crop_size"] = {"height": height, "width": width}
+        resample = getattr(image_processor, "resample", Image.Resampling.BICUBIC)
+        processor_defaults = getattr(
+            getattr(processor, "valid_processor_kwargs", None), "_defaults", {}
+        )
+        # Match the effective default passed by ProcessorMixin.__call__ to
+        # the image processor, including Gemma4Processor's RGB default.
+        do_convert_rgb = processor_defaults.get("images_kwargs", {}).get(
+            "do_convert_rgb", getattr(image_processor, "do_convert_rgb", False)
+        )
 
-        originals: dict[str, tuple[bool, Any]] = {}
-        for attr, value in updates.items():
-            originals[attr] = (
-                hasattr(image_processor, attr),
-                getattr(image_processor, attr, None),
+        def resize_image(image):
+            if not isinstance(image, Image.Image):
+                raise TypeError(
+                    "Static Gemma4 calibration requires PIL images before preprocessing."
+                )
+            if do_convert_rgb:
+                image = convert_to_rgb(image)
+            if image.size == (width, height):
+                return image
+            return image.resize((width, height), resample=resample)
+
+        had_resize = hasattr(image_processor, "do_resize")
+        original_resize = getattr(image_processor, "do_resize", None)
+        if image_processor is None:
+            raise ValueError(
+                "Static Gemma4 calibration requires processor.image_processor."
             )
-            setattr(image_processor, attr, value)
-
+        image_processor.do_resize = False
         try:
-            yield
+            yield resize_image
         finally:
-            for attr, (had_attr, original) in originals.items():
-                if had_attr:
-                    setattr(image_processor, attr, original)
-                elif hasattr(image_processor, attr):
-                    delattr(image_processor, attr)
+            if had_resize:
+                image_processor.do_resize = original_resize
+            else:
+                delattr(image_processor, "do_resize")
+
+    @classmethod
+    @contextmanager
+    def _calibration_execution(
+        cls, ctx: RecipeContext, model: torch.nn.Module, batch: Mapping[str, Any]
+    ) -> Iterator[dict[str, Any]]:
+        """Validate static vision once on the host and bind its exact graph input."""
+        from tico.quantization.wrapq.wrappers.gemma4.quant_vision_model import (
+            QuantGemma4VisionModel,
+        )
+
+        profile = cls._calibration_vision_profile(ctx)
+        if profile is None or (
+            batch.get("pixel_values") is None
+            and batch.get("image_position_ids") is None
+        ):
+            yield move_to_device(dict(batch), ctx.device)
+            return
+        owners = [
+            module
+            for module in model.modules()
+            if isinstance(module, QuantGemma4VisionModel)
+        ]
+        if len(owners) > 1:
+            raise ValueError(
+                "Static Gemma4 calibration requires one vision model owner."
+            )
+        if not owners:
+            # Original HF/GPTQ replay has no wrapped execution scope. Its native
+            # pooler derives output length from the compact patch sequence.
+            yield move_to_device(
+                cls._compact_calibration_inputs(ctx, batch), ctx.device
+            )
+            return
+        if getattr(owners[0], "static_vision_profile", None) != profile:
+            raise ValueError(
+                "Calibration static vision profile does not match the wrapped vision model."
+            )
+        pixels = batch.get("pixel_values")
+        positions = batch.get("image_position_ids")
+        if not isinstance(pixels, torch.Tensor) or not isinstance(
+            positions, torch.Tensor
+        ):
+            raise ValueError(
+                "Static Gemma4 calibration requires tensor pixel_values and "
+                "image_position_ids together."
+            )
+        with owners[0].static_execution(pixels, positions, device=ctx.device) as pair:
+            inputs = move_to_device(
+                {
+                    key: value
+                    for key, value in batch.items()
+                    if key not in ("pixel_values", "image_position_ids")
+                },
+                ctx.device,
+            )
+            inputs.update(pixel_values=pair[0], image_position_ids=pair[1])
+            yield inputs
 
     def build_calibration_inputs(self, ctx: RecipeContext) -> list[dict]:
         """Build VLM calibration inputs for fixed image-text PTQ."""
@@ -386,7 +461,9 @@ class Gemma4Adapter(ModelAdapter):
             if profile is not None
             else self._static_calibration_image_size(ctx.cfg)
         )
-        with self._fixed_image_processor_size(ctx.processor, image_size):
+        with self._fixed_image_processor_size(
+            ctx.processor, image_size
+        ) as image_transform:
             inputs = build_vlm_calibration_inputs(
                 processor=ctx.processor,
                 dataset=calib.get("dataset", "vqav2"),
@@ -402,8 +479,8 @@ class Gemma4Adapter(ModelAdapter):
                     calib.get("allow_unregistered_dataset", False)
                 ),
                 text_format=calib.get("text_format"),
+                image_transform=image_transform,
             )
-        inputs = [self._compact_calibration_inputs(ctx, batch) for batch in inputs]
         if decode_steps:
             for batch in inputs:
                 self._decode_calibration_inputs(ctx, batch, decode_steps)
@@ -655,8 +732,8 @@ class Gemma4Adapter(ModelAdapter):
         model.eval()
         with torch.no_grad():
             for batch in iterator:
-                inputs = self._compact_calibration_inputs(ctx, batch)
-                model(**move_to_device(inputs, ctx.device))
+                with self._calibration_execution(ctx, model, batch) as inputs:
+                    model(**inputs)
 
     def calibrate_prepared_model(
         self,
@@ -681,9 +758,10 @@ class Gemma4Adapter(ModelAdapter):
             return iter(iterator)
 
         def forward_fn(prepared, batch):
-            batch = move_to_device(
-                self._compact_calibration_inputs(ctx, batch), ctx.device
-            )
+            with self._calibration_execution(ctx, prepared, batch) as inputs:
+                run_batch(prepared, inputs)
+
+        def run_batch(prepared, batch):
             if not decode_steps:
                 # Retain the prefill-only input/cache policy from the raw hook.
                 prepared(**batch)

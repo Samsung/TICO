@@ -1100,9 +1100,7 @@ def _make_ple_runtime(*, max_seq: int, num_layers: int, ple_dim: int):
 
     runtime = object.__new__(StaticGemma4Runtime)
     # The vision frontend is replaced by the counting tests below.
-    runtime.vision_profile = SimpleNamespace(  # type: ignore[assignment]
-        compact_inputs=lambda pixels, positions: (pixels, positions)
-    )
+    runtime._prepare_vision_inputs = lambda pixels, positions, **kwargs: (pixels, positions)  # type: ignore[assignment]
     runtime.rope_convention = "pre_negated_sin"
     runtime.device = torch.device("cpu")
     runtime.layout = SimpleNamespace(max_seq=max_seq)  # type: ignore[assignment]

@@ -106,8 +106,13 @@ class TestGemma4VisionEncoderWithPostExport(unittest.TestCase):
         positions = profile.build_image_position_ids(compact=True)
         if quantized:
             model.enable_calibration()
-            with torch.no_grad():
-                model(pixels, positions)
+            with (
+                torch.no_grad(),
+                model.vision_tower.static_execution(
+                    pixels, positions
+                ) as compact_inputs,
+            ):
+                model(*compact_inputs)
             model.freeze_qparams()
         bundle = build_gemma4_vision_split_export_bundle(
             model,

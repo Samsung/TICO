@@ -13,7 +13,7 @@
 # limitations under the License.
 
 from collections.abc import Mapping, Sequence
-from typing import Any
+from typing import Any, Callable
 
 from tico.quantization.evaluation.vlm_eval_utils import (
     get_calib_inputs,
@@ -42,6 +42,7 @@ def build_vlm_calibration_inputs(
     allow_benchmark_overlap: bool = False,
     allow_unregistered_dataset: bool = False,
     text_format: str | None = DEFAULT_TEXT_CALIBRATION_FORMAT,
+    image_transform: Callable[[Any], Any] | None = None,
 ) -> list[dict]:
     """
     Build VLM calibration inputs from either one dataset or a mixed dataset set.
@@ -95,6 +96,8 @@ def build_vlm_calibration_inputs(
         text_format: Presentation of text-only windows in mixed mode: ``raw``
             (default), ``bos`` or ``chat_prefix``. Image-text samples always
             use the processor chat template and are not affected.
+        image_transform: Optional host image preparation applied immediately
+            before the processor. Text-only samples are unaffected.
 
     Returns:
         A list of processor output dictionaries for calibration.
@@ -110,6 +113,7 @@ def build_vlm_calibration_inputs(
             allow_benchmark_overlap=allow_benchmark_overlap,
             allow_unregistered_dataset=allow_unregistered_dataset,
             text_format=text_format,
+            image_transform=image_transform,
         )
 
     if dataset is not None and "," in dataset:
@@ -122,6 +126,7 @@ def build_vlm_calibration_inputs(
             allow_benchmark_overlap=allow_benchmark_overlap,
             allow_unregistered_dataset=allow_unregistered_dataset,
             text_format=text_format,
+            image_transform=image_transform,
         )
 
     return get_calib_inputs(
@@ -132,4 +137,5 @@ def build_vlm_calibration_inputs(
         max_seq_len=max_seq_len,
         allow_benchmark_overlap=allow_benchmark_overlap,
         allow_unregistered_dataset=allow_unregistered_dataset,
+        image_transform=image_transform,
     )
