@@ -15,6 +15,7 @@
 """Real saved SDPA prefill graphs retain the selected mask ABI and decode grids."""
 
 import copy
+import inspect
 import json
 import tempfile
 import unittest
@@ -63,6 +64,10 @@ from test.quantization.recipes.debug.test_static_gemma4_finalize import (
     cache_snapshot,
     make_batch,
     make_runtime,
+)
+
+from test.quantization.recipes.export.gemma4_numerical_reference import (
+    assert_stage_numerical_reference,
 )
 from test.quantization.wrapq.wrappers.gemma4.test_quant_for_conditional_generation import (
     _make_vision_config,
@@ -130,15 +135,22 @@ class TestGemma4SDPATextPipeline(unittest.TestCase):
             ).eval()
             ids = torch.ones(1, 10, dtype=torch.long)
             ids[:, :4] = 10
-            positions = torch.cartesian_prod(torch.arange(4), torch.arange(4))[None]
+            _, _, vision, text = _unwrap_gemma4_components(model)
+            profile = vision.static_vision_profile
+            assert profile is not None
+            pixels = torch.randn(1, profile.num_patches, profile.patch_vector_size)
+            positions = profile.build_image_position_ids()
             with torch.no_grad():
-                model(
-                    input_ids=ids,
-                    pixel_values=torch.randn(1, 16, 48),
-                    image_position_ids=positions,
-                    use_cache=True,
-                )
-                _, _, _, text = _unwrap_gemma4_components(model)
+                with vision.static_execution(pixels, positions) as (
+                    static_pixels,
+                    static_positions,
+                ):
+                    model(
+                        input_ids=ids,
+                        pixel_values=static_pixels,
+                        image_position_ids=static_positions,
+                        use_cache=True,
+                    )
                 text(inputs_embeds=torch.randn(1, 10, 16), use_cache=True)
             model = convert(model).eval()
             reference = model
@@ -227,12 +239,62 @@ class TestGemma4SDPATextPipeline(unittest.TestCase):
                 self.assertIs(
                     contradictory.finalize_layers[0], contradictory.decode_layers[2]
                 )
-            wrapper_head_inputs: list[torch.Tensor] = []
             saved_head_inputs: list[torch.Tensor] = []
-            handle = runtime.lm_head.register_forward_pre_hook(
-                lambda module, args: wrapper_head_inputs.append(args[0].clone())
-            )
-            self.addCleanup(handle.remove)
+            source_examples: dict[tuple[str, int, int], tuple[tuple, dict]] = {}
+            source_modules: dict[tuple[str, int], nn.Module] = {}
+            source_contexts: dict[tuple[str, str, int], dict[str, Any]] = {}
+            recording_handles: list[Any] = []
+            invocation = "prefill"
+
+            def record_source(key: tuple[str, int]):
+                def record(module, args, kwargs, output):
+                    del output
+                    bound = inspect.signature(module.forward).bind(*args, **kwargs)
+                    bound.apply_defaults()
+                    source_contexts[(invocation, *key)] = torch.utils._pytree.tree_map(
+                        lambda value: (
+                            value.detach().clone()
+                            if isinstance(value, torch.Tensor)
+                            else value
+                        ),
+                        {
+                            name: value
+                            for name, value in bound.arguments.items()
+                            if name
+                            not in (
+                                "hidden_states",
+                                "past_key_value",
+                                "shared_key_value",
+                            )
+                        },
+                    )
+                    incoming = args[0] if args else kwargs["hidden_states"]
+                    example_key = (*key, incoming.shape[1])
+                    if example_key not in source_examples:
+                        source_examples[example_key] = torch.utils._pytree.tree_map(
+                            lambda value: (
+                                value.detach().clone()
+                                if isinstance(value, torch.Tensor)
+                                else value
+                            ),
+                            (args, kwargs),
+                        )
+
+                return record
+
+            for phase, modules in (
+                ("prefill", runtime.prefill_layers),
+                ("decode", runtime.decode_layers),
+                ("head", (runtime.lm_head,)),
+            ):
+                for index, module in enumerate(modules):
+                    key = (phase, index)
+                    source_modules[key] = module
+                    recording_handles.append(
+                        module.register_forward_hook(
+                            record_source(key), with_kwargs=True
+                        )
+                    )
 
             def assert_logits(actual, expected, phase):
                 if not quantized:
@@ -266,19 +328,17 @@ class TestGemma4SDPATextPipeline(unittest.TestCase):
                 self.assertEqual(
                     list(output_grid.scale), source_output.scale.flatten().tolist()
                 )
-                reference_hidden = wrapper_head_inputs[phase]
-                if all_sdpa:
-                    # This additional capability test exercises one more fused
-                    # shared-consumer layer. Match the head's actual incoming
-                    # boundary rather than accumulating independent per-stage
-                    # frozen-grid rounding across the entire decoder stack.
-                    reference_hidden = saved_head_inputs[phase]
-                    expected = runtime._apply_final_logit_softcapping(
-                        qmodel.lm_head(text.norm(reference_hidden))[:, -1, :]
-                    )
+                # Every decoder and head operation is checked on identical
+                # saved inputs below. Independent frozen-grid rounding can
+                # accumulate across layers, so a one-quantum whole-stack bound
+                # is not a valid numerical reference.
+                reference_hidden = saved_head_inputs[phase]
+                expected = runtime._apply_final_logit_softcapping(
+                    qmodel.lm_head(text.norm(reference_hidden))[:, -1, :]
+                )
                 normalized = linear.obs_act_in.fake_quant(text.norm(reference_hidden))
-                # Verify the upstream SDPA/decoder/norm difference is at most
-                # one normalized-input quantum before propagating it through
+                # Verify the head's local norm difference is at most one
+                # normalized-input quantum before propagating it through
                 # the actual serialized projection weights. Host softcapping
                 # is 1-Lipschitz and needs no additional error budget.
                 input_quantum = max(input_grid.scale)
@@ -409,6 +469,7 @@ class TestGemma4SDPATextPipeline(unittest.TestCase):
             )
             expected = runtime.prefill_decoder(hidden, None, masks, rope, 4)
             if shared and not all_sdpa:
+                invocation = "finalize"
                 expected_finalized = runtime.prefill_decoder(
                     hidden, None, masks, rope, 4, last_token_only=True
                 )
@@ -426,8 +487,147 @@ class TestGemma4SDPATextPipeline(unittest.TestCase):
                             actual_value, expected_value, atol=0, rtol=0
                         )
             token = torch.tensor([[17]])
+            # Capture decode's ABI without changing the reference prefill cache.
+            probe = copy.copy(runtime)
+            probe.layer_caches = copy.deepcopy(runtime.layer_caches)
+            invocation = "decode"
+            probe.decode_one(token)
+            for handle in recording_handles:
+                handle.remove()
+            # Resolve graph constants before the deliberate source-layout change
+            # below. Replay uses these captured operations and frozen grids.
+            source_programs = {
+                key: torch.export.export(
+                    source_modules[key[:2]], args, kwargs, strict=False
+                )
+                for key, (args, kwargs) in source_examples.items()
+            }
+            if quantized:
+                self.assertEqual(_state_contract(text), frozen_state)
             reference_runtime = copy.copy(runtime)
             runtime.use_text_pipeline(str(root))
+            seen_calls: list[tuple[str, int]] = []
+            previous_hidden: torch.Tensor | None = None
+            corruption_checked = False
+            decode_cache_before = None
+
+            def compare_stage(key: tuple[str, int]):
+                def compare(stage, args, kwargs, output):
+                    nonlocal previous_hidden, corruption_checked
+                    incoming = args[0] if args else kwargs["hidden_states"]
+                    original = source_modules[key]
+                    bound = inspect.signature(original.forward).bind(*args, **kwargs)
+                    bound.apply_defaults()
+                    for name, expected_context in source_contexts[
+                        (invocation, *key)
+                    ].items():
+                        if expected_context is None:
+                            self.assertIsNone(bound.arguments[name])
+                        else:
+                            torch.testing.assert_close(
+                                bound.arguments[name], expected_context, atol=0, rtol=0
+                            )
+                    if key[0] != "head":
+                        index = key[1]
+                        producer = runtime.shared_kv_producers.get(index)
+                        expected_past = expected_shared = None
+                        if invocation == "decode":
+                            assert decode_cache_before is not None
+                            if producer is None:
+                                expected_past = decode_cache_before[index]
+                            else:
+                                expected_shared = tuple(
+                                    torch.cat(
+                                        (
+                                            decode_cache_before[producer][role],
+                                            producer_outputs[producer][role],
+                                        ),
+                                        dim=2,
+                                    )
+                                    for role in (0, 1)
+                                )
+                        elif producer is not None:
+                            # This fixture's shared consumers use full attention
+                            # (C=S), including the last prompt token in finalize.
+                            expected_shared = producer_outputs[producer]
+                        for name, expected_kv in (
+                            ("past_key_value", expected_past),
+                            ("shared_key_value", expected_shared),
+                        ):
+                            if expected_kv is None:
+                                self.assertIsNone(bound.arguments.get(name))
+                            else:
+                                torch.testing.assert_close(
+                                    bound.arguments[name], expected_kv, atol=0, rtol=0
+                                )
+                    assert previous_hidden is not None
+                    connected = previous_hidden
+                    if connected.shape[1] != incoming.shape[1]:
+                        connected = connected[:, 3:4, :]
+                    torch.testing.assert_close(incoming, connected, atol=0, rtol=0)
+                    program = source_programs[(*key, incoming.shape[1])]
+                    assert_stage_numerical_reference(
+                        stage,
+                        original,
+                        args,
+                        kwargs,
+                        exported_program=program,
+                        actual_outputs=output,
+                    )
+                    if quantized and not corruption_checked:
+                        bound = stage.input_spec.bind(args, kwargs, check=False)
+                        trace = stage.runtime.run(
+                            bound, mode=stage.execution_mode, trace=True
+                        )
+                        assert trace.tensor_values is not None
+                        first = stage.runtime.program.operators[0].outputs[0]
+                        grid = stage.runtime.program.tensor(first).quantization
+                        assert grid is not None and len(grid.scale) == 1
+                        for off_grid in (False, True):
+                            values = dict(trace.tensor_values)
+                            corrupted = values[first].copy()
+                            if off_grid:
+                                corrupted.flat[0] = np.nextafter(
+                                    corrupted.flat[0], np.float32(np.inf)
+                                )
+                                message = "Off-grid saved boundary"
+                            else:
+                                code = (
+                                    0
+                                    if abs(float(corrupted.flat[0])) > grid.scale[0]
+                                    else 16384
+                                )
+                                corrupted.flat[0] = np.float32(code * grid.scale[0])
+                                message = "Operation-local numerical reference failed"
+                            values[first] = corrupted
+                            with (
+                                self.subTest(off_grid=off_grid),
+                                self.assertRaisesRegex(AssertionError, message),
+                            ):
+                                assert_stage_numerical_reference(
+                                    stage,
+                                    original,
+                                    args,
+                                    kwargs,
+                                    exported_program=program,
+                                    trace_values=values,
+                                )
+                        corruption_checked = True
+                    previous_hidden = output[0] if isinstance(output, tuple) else output
+                    seen_calls.append(key)
+
+                return compare
+
+            for phase, modules in (
+                ("prefill", runtime.prefill_layers),
+                ("decode", runtime.decode_layers),
+                ("head", (runtime.lm_head,)),
+            ):
+                for index, module in enumerate(modules):
+                    handle = module.register_forward_hook(
+                        compare_stage((phase, index)), with_kwargs=True
+                    )
+                    self.addCleanup(handle.remove)
             for modules in (runtime.prefill_layers, runtime.decode_layers):
                 for index, module in enumerate(modules):
                     if pipeline.layers[index]["is_shared"]:
@@ -449,14 +649,30 @@ class TestGemma4SDPATextPipeline(unittest.TestCase):
                 _attention(layer).select_prefill_export_layout(
                     "sdpa" if shared and not all_sdpa else "unrolled"
                 )
+            invocation = "prefill"
+            producer_outputs.clear()
+            previous_hidden = hidden
             actual = runtime.prefill_decoder(hidden, None, masks, rope, 4)
+            expected_calls = [
+                ("prefill", index) for index in range(len(text.layers))
+            ] + [("head", 0)]
+            self.assertEqual(seen_calls, expected_calls)
             assert_logits(actual, expected, 0)
             full_cache = cache_snapshot(runtime)
             assert_cache_copies(full_cache)
             if shared and not all_sdpa:
+                invocation = "finalize"
+                producer_outputs.clear()
+                previous_hidden = hidden
                 finalized = runtime.prefill_decoder(
                     hidden, None, masks, rope, 4, last_token_only=True
                 )
+                expected_calls.extend(
+                    ("prefill" if index < pipeline.suffix_start else "decode", index)
+                    for index in range(len(text.layers))
+                )
+                expected_calls.append(("head", 0))
+                self.assertEqual(seen_calls, expected_calls)
                 assert_logits(finalized, expected_finalized, 1)
                 for actual_pair, expected_pair in zip(
                     cache_snapshot(runtime), full_cache
@@ -488,10 +704,21 @@ class TestGemma4SDPATextPipeline(unittest.TestCase):
             reference_runtime.past_len = runtime.past_len
             reference_runtime.decode_kv_policy = runtime.decode_kv_policy
             expected_decode = reference_runtime.decode_one(token)
+            invocation = "decode"
+            decode_cache_before = cache_snapshot(runtime)
+            producer_outputs.clear()
+            previous_hidden = runtime.token_embedding(token)
             actual_decode = runtime.decode_one(token)
             assert_logits(
                 actual_decode, expected_decode, 2 if shared and not all_sdpa else 1
             )
+            expected_calls.extend(
+                ("decode", index) for index in range(len(text.layers))
+            )
+            expected_calls.append(("head", 0))
+            self.assertEqual(seen_calls, expected_calls)
+            if quantized:
+                self.assertTrue(corruption_checked)
             assert_cache_copies(cache_snapshot(runtime), previous=full_cache)
             # Removing or contradicting declarations must fail before execution.
             manifest["layers"][0].pop("prefill_attention_mask")

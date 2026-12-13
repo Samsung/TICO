@@ -125,15 +125,22 @@ def _make_quantized_model(*, ple=False, activation_dtype=None):
     ).eval()
     ids = torch.ones(1, 10, dtype=torch.long)
     ids[:, :4] = 10
-    positions = torch.cartesian_prod(torch.arange(4), torch.arange(4))[None]
+    _, _, vision, text = _unwrap_gemma4_components(model)
+    profile = vision.static_vision_profile
+    assert profile is not None
+    pixels = torch.randn(1, profile.num_patches, profile.patch_vector_size)
+    positions = profile.build_image_position_ids()
     with torch.no_grad():
-        model(
-            input_ids=ids,
-            pixel_values=torch.randn(1, 16, 48),
-            image_position_ids=positions,
-            use_cache=True,
-        )
-        _, _, _, text = _unwrap_gemma4_components(model)
+        with vision.static_execution(pixels, positions) as (
+            static_pixels,
+            static_positions,
+        ):
+            model(
+                input_ids=ids,
+                pixel_values=static_pixels,
+                image_position_ids=static_positions,
+                use_cache=True,
+            )
         external = torch.randn(1, 10, 16)
         text(
             inputs_embeds=external,
