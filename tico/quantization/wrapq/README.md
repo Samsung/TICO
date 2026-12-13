@@ -953,7 +953,14 @@ targets. An omitted target retains the module's configured `output_padding`.
 Static targets are resolved before Circle export and preserve the requested
 output shape in the artifact.
 
-The registered `nn.Conv3d` wrapper decomposes convolution into temporal slices,
+The canonical registered `nn.Conv3d` wrapper is
+[`QuantConv3dDecomposed`](wrappers/nn/quant_conv3d_decomposed.py). It decomposes
+convolution before calibration so intermediate Conv2d outputs and accumulators
+receive their own quantization parameters; decomposing only at export cannot
+calibrate these sites. Its class and module path remain unchanged for supported
+imports and checkpoints. The unused native Conv3d wrapper has been removed.
+
+The decomposition uses temporal slices,
 Conv2d operations and accumulation while preserving `padding_mode` (`zeros`,
 `reflect`, `replicate`, or `circular`), including asymmetric `padding="same"`.
 Temporal boundary extension precedes the per-kernel slice observers; spatial
