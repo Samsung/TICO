@@ -305,6 +305,12 @@ class AffineObserverBase(ObserverBase):
     def collection_required(self) -> bool:
         return self.fake_quant_enabled
 
+    @property
+    def _collects_observation_values(self) -> bool:
+        # Manual collection remains numerical even with fake quantization off;
+        # collection_required controls whether readiness needs those statistics.
+        return True
+
     def validate_statistics_ready(self, *, require_extent: bool = True) -> None:
         self._check_frozen_policy()
         if self._frozen:
