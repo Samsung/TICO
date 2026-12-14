@@ -47,8 +47,8 @@ class _TestGemma4Adapter(Gemma4Adapter):
 class TestGemma4AdapterStaticCalibration(unittest.TestCase):
     """Tests for Gemma4 static image sizing during calibration input build."""
 
-    def test_build_calibration_inputs_forces_static_image_processor_size(self):
-        """Static Gemma4 image dimensions should be applied during preprocessing."""
+    def test_partial_geometry_without_profile_keeps_native_processor(self):
+        """A generic model retains native preprocessing despite unrelated fields."""
         adapter = _TestGemma4Adapter()
         image_processor = SimpleNamespace(
             do_resize=False,
@@ -83,10 +83,7 @@ class TestGemma4AdapterStaticCalibration(unittest.TestCase):
             self.assertFalse(image_processor.do_resize)
             self.assertEqual(image_processor.size, {"height": 224, "width": 224})
             self.assertEqual(image_processor.crop_size, {"height": 224, "width": 224})
-            from PIL import Image
-
-            resized = kwargs["image_transform"](Image.new("RGB", (300, 200)))
-            self.assertEqual(resized.size, (896, 896))
+            self.assertNotIn("image_transform", kwargs)
             return [{"input_ids": "sample"}]
 
         with patch.object(
@@ -146,25 +143,6 @@ class TestGemma4AdapterStaticCalibration(unittest.TestCase):
         self.assertFalse(image_processor.do_resize)
         self.assertEqual(image_processor.size, {"height": 224, "width": 224})
 
-    def test_static_calibration_image_size_requires_height_and_width(self):
-        """Partial static image size configuration should fail clearly."""
-        adapter = _TestGemma4Adapter()
-        ctx = RecipeContext(
-            cfg={
-                "model_args": {
-                    "vision": {
-                        "image_height": 896,
-                        "num_visual_tokens": 256,
-                    }
-                }
-            },
-            adapter=adapter,
-            processor=SimpleNamespace(image_processor=SimpleNamespace()),
-        )
-
-        with self.assertRaisesRegex(ValueError, "image_height"):
-            adapter.build_calibration_inputs(ctx)
-
     def test_named_profile_retains_processor_outputs_without_changing_text(self):
         adapter = Gemma4Adapter()
         profile = get_gemma4_static_vision_profile("e2b_66x36_264")
@@ -191,7 +169,7 @@ class TestGemma4AdapterStaticCalibration(unittest.TestCase):
 
         def build(**kwargs):
             self.assertFalse(processor.image_processor.do_resize)
-            self.assertIsNotNone(kwargs["image_transform"])
+            self.assertIsInstance(kwargs["processor"], gemma4_mod.Gemma4StaticProcessor)
             return [sample]
 
         with patch.object(gemma4_mod, "build_vlm_calibration_inputs", build):

@@ -85,6 +85,20 @@ The same command pattern applies to `llama_eval_suite.yaml` (for example,
 quantization pipeline in the config. The saved checkpoint must correspond to
 the configured model/tokenizer/processor.
 
+For Gemma4 static vision, the checkpoint's profile also determines image
+preprocessing and compact execution. Compare FP-native (no static profile)
+against FP-static (same float weights with the profile) to measure preprocessing
+effects, then FP-static against Quant-static to measure quantization effects.
+`evaluation_protocol.json` records the preprocessing kind/profile. Do not
+attribute a native-versus-static preprocessing difference to quantization.
+Static image benchmarks use one shared processor policy and preserve dynamic
+text prompts. Ordered multi-image eager inference is supported with explicit
+matching placeholders; the current MMMU single-image builder rejects static
+samples containing additional images. Static Video-MME/native video is rejected
+because its independent per-frame processor budget does not implement the fixed
+profile. Generic Gemma4 video and all text-only benchmarks retain their existing
+behavior. See the [Gemma4 accuracy protocol and commands](../export/gemma4_artifacts.md#evaluation-and-reproducible-accuracy-comparisons).
+
 `--output-dir` controls the protocol record. Existing task-specific output and
 results-cache paths remain explicit task settings. When evaluating LLaVA-Bench,
 use separate candidate-answer/review/summary paths for FP and Quant, or enable

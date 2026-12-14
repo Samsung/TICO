@@ -140,9 +140,28 @@ def _observer_state(model):
 class TestGemma4VisionEncoderExport(unittest.TestCase):
     """Exercise original multi-layer vision math, not mocked converter modules."""
 
-    def _build(self, *, quantized: bool, padded: bool = False):
+    def _build(
+        self,
+        *,
+        quantized: bool,
+        padded: bool = False,
+        static_profile: Gemma4StaticVisionProfile | None = None,
+    ):
         torch.manual_seed(17)
-        model = TinyVisionOwner().eval()
+        qcfg = None
+        if static_profile is not None:
+            qcfg = PTQConfig(
+                activation=affine(DType.int(16)),
+                weight=affine(DType.int(16)),
+                model_args={
+                    "vision": {
+                        key: value
+                        for key, value in static_profile.to_vision_model_args().items()
+                        if key != "profile"
+                    }
+                },
+            )
+        model = TinyVisionOwner(qcfg=qcfg).eval()
         pixel_values = torch.rand(1, 4, 3)
         positions = torch.tensor([[[0, 0], [1, 0], [0, 1], [1, 1]]])
         if padded:
@@ -157,7 +176,10 @@ class TestGemma4VisionEncoderExport(unittest.TestCase):
             model.freeze_qparams()
         before = _observer_state(model)
         bundle = build_gemma4_vision_split_export_bundle(
-            model, pixel_position_ids=positions, output_dtype=pixel_values.dtype
+            model,
+            pixel_position_ids=positions,
+            output_dtype=pixel_values.dtype,
+            static_profile=static_profile,
         )
         for stage in (
             bundle.monolithic,
@@ -327,9 +349,8 @@ class TestGemma4VisionEncoderExport(unittest.TestCase):
 
     def test_float_circle_pipeline_matches_monolithic(self):
         """Export four actual files and execute their manifest order on reference."""
-        model, bundle, pixels, before = self._build(quantized=False)
         profile = Gemma4StaticVisionProfile(
-            name="tiny",
+            name="custom",
             visual_start_idx=0,
             num_visual_tokens=1,
             max_soft_tokens=1,
@@ -337,6 +358,9 @@ class TestGemma4VisionEncoderExport(unittest.TestCase):
             patch_grid_width=2,
             patch_size=1,
             pooling_kernel_size=2,
+        )
+        model, bundle, pixels, before = self._build(
+            quantized=False, static_profile=profile
         )
         with tempfile.TemporaryDirectory() as tmpdir, torch.no_grad():
             output_dir = Path(tmpdir)

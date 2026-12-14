@@ -300,17 +300,26 @@ The built-in execution semantics remain:
 | Gemma4 | Full prompt prefill, then exactly the configured number of greedy generated-token cached decodes (default 0), including after EOS. Existing padding, logical position, cache and native/static capacity checks apply. |
 | Gemma4 Assistant | One full FP-target assisted generation per prompt, calling the prepared assistant's wrapped module. The aggregate assistant-call cap resets per pass and is checked after each completed prompt, before yielding the next. The target is reused across passes; hooks/settings are cleaned up and evaluation controls target retention. |
 
-Gemma4 fixed-profile image calibration preserves raw padded processor samples in
-the input list. Its callback validates/compacts before device transfer and enters
-the wrapped vision model's explicit `static_execution` scope; raw HF/GPTQ replay
-uses the same host validation without a wrapped scope. A configured profile alone
-does not constrain ordinary eager image, batch, or video forwards. Generic and
-compact vision statistics cannot share one calibration cycle: reset through
-`enable_calibration()` before changing execution paths. Static image dimensions
-are enforced on source PIL images with the processor's resampling filter, while
-HF adaptive resize is temporarily disabled and restored on success or failure.
-See the [Gemma4 vision contract](../export/gemma4_artifacts.md#explicit-static-execution-and-host-validation)
-for binding/provenance ownership and runtime validation reuse.
+Gemma4's static profile selects fixed preprocessing and compact vision at model
+preparation. The common `Gemma4StaticProcessor` supplies canonical compact
+calibration inputs, including sensitivity inputs; raw HF/GPTQ callbacks validate
+and compact external samples before transfer, and wrapped PTQ ordinary forward
+enforces the same contract. GPTQ stage/layer replay derives from compact captured
+features. Persistent sensitivity caches require matching contract provenance.
+Models without a profile preserve generic padded preprocessing and execution.
+
+The same helper resizes source PIL images with the processor's RGB conversion
+and resampling policy, temporarily disables adaptive resize with exception-safe
+restoration, and keeps HF normalization, patchification and placeholders.
+Evaluation uses it for static image benchmarks and ordered multi-image eager
+inputs. Static Video-MME/native video processing is rejected explicitly because
+its independent per-frame patch budget is incompatible; generic video remains
+supported. The existing MMMU builder supports one image, so static samples with
+additional images raise rather than being silently skipped. Text-only calibration
+and evaluation remain unchanged, and benchmark prompt lengths/placeholder
+positions are independent of deployment fusion layout.
+See the [Gemma4 vision contract](../export/gemma4_artifacts.md#static-model-execution-and-host-validation)
+for geometry validation, versioned checkpoint provenance and migration.
 
 A report counts callback invocations (samples/prompts), which can differ from
 internal prefill/decode or assistant draft-call counts. No report file or new

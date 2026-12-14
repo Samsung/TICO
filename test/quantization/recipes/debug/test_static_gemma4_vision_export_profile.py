@@ -383,6 +383,7 @@ class TestGemma4StaticVisionExportProfile(unittest.TestCase):
         vision_model = object.__new__(QuantGemma4VisionModel)
         nn.Module.__init__(vision_model)
         vision_model._mode = Mode.QUANT
+        vision_model.static_vision_profile = self.profile
         wrapped_model = _FakeWrappedModel()
         wrapped_model.vision_tower = _FakePTQWrapper(vision_model)
         runtime = cast(
@@ -394,7 +395,7 @@ class TestGemma4StaticVisionExportProfile(unittest.TestCase):
                 vision_profile=self.profile,
             ),
         )
-        with self.assertRaisesRegex(RuntimeError, "fresh compact calibration"):
+        with self.assertRaisesRegex(RuntimeError, "Reprepare, recalibrate"):
             StaticGemma4Runtime._get_or_create_vision_prefill(
                 runtime, self.position_ids
             )

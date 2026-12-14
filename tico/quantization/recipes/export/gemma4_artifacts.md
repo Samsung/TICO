@@ -446,178 +446,230 @@ with that count.
 | Pooler output slots | 280 | 264 |
 | Projected visual embeddings | `[264, 1536]` | `[264, 1536]` |
 
-The generic eager path uses native HF preprocessing, including adaptive resize.
-For explicit static calibration, the adapter first resizes the source PIL image
-to the configured profile dimensions with the processor's `resample` filter and
-temporarily sets `do_resize=False`. Gemma4's adaptive resize is derived from its
-patch budget and ignores an assigned `image_processor.size`; setting that field
-alone cannot enforce the static grid. The adapter restores `do_resize` even if
-preprocessing fails. HF still owns RGB conversion, normalization, patchification,
-flattening order, and text placeholders. Before a
-static vision call, `profile.compact_inputs(pixel_values, image_position_ids)`
-validates batch size one, patch-vector width, matching sequence dimensions, and
-the exact canonical row-major coordinates for the selected rectangular grid.
-The padded form must have a suffix containing only `(-1, -1)` coordinates.
-The helper then takes fixed prefix slices of both tensors. An already compact
-input is accepted only after the same exact grid validation; calling the helper
-again is idempotent. A black or all-zero valid patch remains valid because
-padding is identified by coordinates rather than pixel values.
+The generic model has no static vision profile and uses native HF preprocessing,
+including adaptive resize, variable image geometry and padded masked attention.
+A model configured with a static vision profile uses fixed geometry and compact,
+mask-free vision for ordinary calibration and inference as well as Circle export.
+The profile declares the supported model contract; a static checkpoint cannot
+select padded vision as an alternate execution path.
 
-`profile.build_image_position_ids(compact=True)` generates graph coordinates;
-the default continues to generate processor coordinates. The compact graph
-bakes patch positional embeddings and uses compact RoPE, Q/K/V, logits,
-residuals, and layer boundaries throughout the encoder. No dynamic boolean
-compaction runs inside the NPU graph. Padded keys did not contribute to valid
-queries in the previous masked path; removing them preserves that attention
-relationship. Compact unrolled attention now also removes its all-zero mask
-addition while retaining the frozen softmax-input quantization boundary.
+Previously, compact calibration observed only zero masks, while ordinary eager
+forward still allowed padded attention. Those frozen mask grids could clip
+negative padding values and admit invalid patches; the following `mask_add`
+grid could introduce additional clipping. Separating the model contracts removes
+that mismatch instead of adding checkpoint compatibility branches.
 
-All five granularities use this contract by default. Both pooling implementations
-use `N_valid = num_visual_tokens * pooling_kernel_size**2`; passing the processor
-budget of 280 as the compact pooler's output length would violate that relation.
-Spatial pooling emits only its valid rows, and the MatMul profile has only the
-valid output rows. The general HF-compatible eager vision wrapper still
-accepts padded inputs and removes their padded pooled outputs, even when the
-wrapper has a configured static profile. The profile does not implicitly select
-static execution for ordinary image, batched-image, or video calls.
+`Gemma4StaticProcessor` in `recipes/data/gemma4.py` applies #1191's fixed-image
+policy to calibration, eager evaluation and static runtime: RGB conversion and
+PIL resize use the HF processor's conversion policy and resampling filter, then
+HF performs pixel normalization, patchification, patch ordering and placeholder
+insertion. Adaptive resize is temporarily disabled and restored on success or
+failure. Gemma4's adaptive resize follows patch budgets, so assigning
+`image_processor.size` alone cannot enforce the grid. Neither processor budgets,
+`max_soft_tokens` nor model `default_output_length` are changed.
 
-These optimizations remove only vision patch padding and redundant compact
-vision masks. `visual_start_idx`, image
-placeholder count, visual-token order, multimodal fusion, text sequence length,
-text masks/positions, PLE, KV caches, and text-only execution retain their
-existing contracts. CPU patchification, projection layout, the existing static
-resolution profiles, generic HF resize policy, attention algorithms, and the
-Circle binary schema are unchanged.
+For `e2b_66x36_264`, the profile derives a 576 by 1056 image, 36 by 66 patch grid,
+patch size 16, processor capacity 2520, compact sequence length 2376, and 264
+visual tokens. Callers derive these values from the profile rather than
+maintaining separate calibration, evaluation or runtime dimensions.
 
-### Explicit static execution and host validation
+### Static model execution and host validation
 
-`QuantGemma4VisionModel.forward()` retains HF-compatible padded variable geometry.
-Static execution is explicit: `vision.static_execution(pixels, positions,
-device=device)` validates and compacts the host tensors, transfers only the
-compact pair, and yields the exact tensors to pass to the model within that
-scope. A context-local binding identifies the participating vision owner and
-the validated tensor identities and position mutation version. Forward checks
-that binding without reading device coordinates back to the host. Substituting
-inputs or mutating the bound positions is rejected. Exiting the context restores
-the previous binding, including after an exception; no temporary execution flag
-is serialized into a checkpoint.
+`QuantGemma4VisionModel.forward()` validates and compacts both canonical padded
+processor outputs and already compact inputs. Each image/frame in an eager
+batch runs through the same batch-size-one compact computation, preserving its
+order; exported graphs remain batch size one. The profile checks patch-vector
+width, sequence dimensions, exact canonical row-major coordinates and a padded
+suffix containing only `(-1, -1)`. Compaction takes fixed prefix slices. It is
+idempotent, and a black or zero-valued valid patch stays present. Incompatible
+geometry raises an error directing the caller to static preprocessing.
 
-The adapter's calibration callback owns this boundary. Calibration input builders
-retain raw padded HF processor outputs, so cached samples are not implicitly
-treated as deployment inputs. Wrapped PTQ callbacks enter `static_execution`;
-raw HF/GPTQ replay validates and compacts on the host before device transfer.
-Text-only samples do not enter a vision scope. Generic benchmark and video
-execution do not inherit the callback's static choice.
+`profile.build_image_position_ids(compact=True)` generates compact coordinates;
+the default continues to generate processor coordinates. Patch embeddings,
+RoPE, Q/K/V, logits, residuals and encoder boundaries all use compact lengths.
+No dummy patches, attention mask, mask addition or dynamic compaction enter the
+exported graph. Pooling uses the valid patch count and emits 264 rows for the
+default profile, without processor-padding output slots.
 
-The debug runtime records a receipt for its validated compact coordinates after
-transfer. Reusing the exact position tensor with the same profile, mutation
-version, shape, stride, dtype, device, storage offset and data pointer skips
-repeated coordinate comparisons and device-to-host copies. Inference tensors
-without mutation counters are copied once to runtime-owned ordinary tensors.
-New or mutated external coordinates go through strict profile validation again;
-matching tensor shape alone is not a validation receipt. This host optimization
-does not add validation operators to the exported graph or change
-frozen stage boundaries.
+The temporary `static_execution()` context and its ContextVar are removed:
+ordinary forward now follows the model-level profile. `_vision_calibration_kind`
+and generic/compact calibration mixing checks are unnecessary because one model
+has one stable execution contract. Text fusion is independent of this vision
+specialization. `validate_static_layout` retains its opt-in placeholder-layout
+validation; benchmark prompts keep their dynamic lengths and image positions
+and need not use deployment `visual_start_idx`.
+
+The debug runtime retains its host validation receipt cache. The same coordinates,
+profile and tensor mutation/storage metadata can reuse validation without a
+repeated device-to-host comparison. New or mutated external coordinates undergo
+strict validation. Inference tensors without mutation counters are copied once
+to runtime-owned normal tensors. This cache validates inputs; it does not select
+an execution mode or add graph operations.
 
 ### Vision artifact compatibility
 
-Compact `vision_profile.json` retains schema version 2 and
-`input_layout: compact`. `vision_pipeline.json` uses schema version 3 with an
-explicit mask-free attention contract. Its encoder inputs are hidden states,
-RoPE cos, RoPE sin, in that order. Schema-v2 pipelines from #1191 used an
-additional additive-mask input for unrolled attention and must be regenerated.
-Checkpoint format and profile geometry are unchanged. The profile records `graph_num_patches`,
-`graph_image_position_ids_shape`, and `graph_image_position_ids_sha256` separately
-from processor capacity and coordinates. Legacy `num_patches` and
-`image_position_ids_*` profile fields continue to describe the processor-facing
-padded tensor; explicit `processor_*` fields carry the same meaning. A hash from
-`position_ids_sha256(compact=True)` describes the compact graph specialization.
+`vision_profile.json` keeps schema version 2 and `input_layout: compact`;
+`vision_pipeline.json` keeps schema version 3 and its mask-free attention
+contract. Split encoder inputs remain `hidden_states`,
+`position_embeddings_cos`, `position_embeddings_sin`, in that order.
+`vision_context.pt` contains only the two RoPE tensors. All five granularities
+(`monolithic`, `encoder`, `encoder_with_post`, `layer`, `both`) retain their stage
+boundary shapes, dtypes and producer-owned qparams.
 
-Old padded artifacts and schema-v2 masked compact artifacts are incompatible
-with the new mask-free vision context and stages. Regenerate the complete
-vision artifact set in a clean output directory. Export rejects conflicting
-existing vision-profile or pipeline metadata instead of silently reinterpreting
-it. A matching profile name alone does not establish compatibility: consumers
-must match layout/version, graph geometry, position hashes, context shapes and
-dtypes, and actual serialized stage boundaries and qparams. The debug runtime
-builds its static vision adapter directly; it does not provide a saved split
-vision pipeline loader.
+The profile records `graph_num_patches`, `graph_image_position_ids_shape`, and
+`graph_image_position_ids_sha256` separately from processor capacity and
+coordinates. Legacy `num_patches` and `image_position_ids_*` profile fields still
+describe processor-facing padded tensors. Checkpoint quantization-contract
+versioning is separate from artifact ABI versioning: changed observer ownership
+does not require a new manifest schema or Circle binary schema.
+
+Old padded artifacts and #1191 schema-v2 masked compact pipelines are
+incompatible. Regenerate the complete vision artifact set in a clean output
+directory. Export rejects conflicting metadata. Matching names alone do not
+establish compatibility: consumers must check graph geometry, coordinate hashes,
+context shapes/dtypes, stage boundaries and qparams. The debug runtime builds
+its adapter directly; it is not a saved split-pipeline loader.
 
 ### Calibration and frozen checkpoints
 
-Explicit static-profile calibration uses the same validated host compaction as
-static execution, before collecting patch, encoder, attention-logit/softmax, and
-pooler activation statistics. Both raw GPTQ replay and the PTQ calibration runner
-receive compact inputs at their callbacks. Generic eager calibration retains
-padded, variable-geometry inputs. Mixing generic and compact vision statistics
-within one calibration cycle is rejected; call `enable_calibration()` to reset
-the observers and execution provenance before switching paths. A generic cycle
-cannot produce a compact deployment marker. Split graph boundaries continue to
-replay their source
-observers' frozen grids; export neither reenables observers nor edits source
-qparams. Profile-generated constants retain their separate observer ownership
-as described below.
+Static calibration inputs are fixed-geometry compact tensors. GPTQ input
+collection, layer/stage replay, sensitivity calculation, PTQ activation
+calibration and multimodal prefill therefore share the same patch and visual
+counts. External calibration inputs are validated before device transfer;
+wrapped vision forward independently enforces the model contract. Text-only
+calibration and cached decode retain their existing behavior. GPTQ's feature
+caches are in-memory and cleared on conversion. Persisted sensitivity caches
+require a matching `.manifest.json` sidecar identifying model, execution,
+preprocessing, profile, dataset and seed; missing or stale provenance requires
+recomputation rather than silent cache reuse. Generic Gemma4 sensitivity caches
+also identify their native preprocessing contract; other adapters retain their
+existing cache behavior unless they opt into the provenance hook.
 
-Padding can affect activation statistics even though padded keys are masked.
-Removing padded query rows and pooled slots changes the samples seen by
-percentile, histogram, MSE, and MX policies as well as range estimators. Prepare
-the original floating model, calibrate with the compact static profile, convert,
-and export that newly frozen checkpoint. The vision wrapper persists compact
-calibration provenance with the profile geometry in state dictionaries and
-whole-module checkpoints. Static quantized export requires matching provenance.
-Old padded or unmarked checkpoints are rejected with a recalibration diagnostic;
-there is no automatic qparam migration or export bypass for frozen padded grids.
+The vision wrapper records version 1 of its `compact_mask_free` quantization
+contract, including profile geometry, plus compact calibration readiness in
+state dictionaries and whole-module checkpoints. Static quantized vision
+execution and export require readiness from the active compact observers.
+Text-only calibration can still produce a checkpoint with vision unavailable;
+it cannot authorize vision export.
 
-Generic eager benchmarks may execute a checkpoint calibrated for compact static
-deployment when its observer grids support those tensors. That executability
-does not establish benchmark accuracy for different image geometries or
-calibration distributions. Keep generic benchmark quality and fixed-profile
-deployment quality as separate measurements; neither route silently recalibrates
-the checkpoint.
-
-Reusing frozen padded qparams would be a separate Q1 experiment, not evidence of
-compact calibration. It is not supported by the production static export
-contract. Compare the original padded graph/calibration (Q0) with a fresh compact
-graph/calibration (Q2), keeping floating graph equivalence and quantized quality
-validation separate. A successful Circle export alone does not establish
-accuracy or target integer-backend equivalence.
+Static checkpoints from #1191 or the earlier #1193 implementation are
+incompatible. Start from the original floating model, prepare with the desired
+profile, recalibrate GPTQ/PTQ and regenerate the checkpoint and artifacts.
+Loading rejects missing or incompatible static provenance with these migration
+instructions. Generic checkpoints retain compatibility wherever their original
+observer/execution contract is unchanged. No old qparams are copied, synthesized
+or silently discarded to repair a checkpoint.
 
 ### Mask-free attention and frozen grids
 
-Before this follow-up to #1191, compact unrolled attention executed
-`QK -> Scale -> FQ(logits) -> Add(zero_mask) -> FQ(mask_add) -> Softmax -> PV`.
-It now executes `QK -> Scale -> FQ(logits) -> FQ(mask_add) -> Softmax -> PV`.
-`None` means absent attention mask; it never requests a generated zero mask.
-Static geometry is validated on the host before choosing this path. No tensor
-reduction or data-dependent mask test is exported.
+The previous #1193 static unrolled path was
+`QK -> FQ(logits_raw) -> Scale -> FQ(logits) -> FQ(mask_add) -> Softmax -> FQ(softmax) -> PV`.
+The static path now is
+`QK -> FQ(logits_raw) -> Scale -> FQ(logits) -> Softmax -> FQ(softmax) -> PV`.
+`obs_logits` owns the softmax input grid. Static encoder `obs_attention_mask`,
+attention `obs_attn_mask` and `obs_mask_add` are dormant attributes, excluded
+from active observation, readiness, freeze, quantized forward and export.
+Synthetic calibration-only zero-mask observations are removed. Explicit static
+mask-site overrides raise an actionable error; migrate a desired softmax-input
+policy to `logits` and recalibrate, rather than copying old qparams.
 
-Removing addition and merging quantization boundaries are separate changes.
-Both logits grids remain: equal activation samples do not prove equal dtype,
-scale, zero point, range, granularity, axis, policy, enabled state or frozen
-provenance. Explicit overrides and MX/shape-dependent policies keep their
-original observer shapes and application order. This change implements Q1
-(mask removed, softmax-input grid preserved); it does not introduce a Q2
-observer-elision policy. Existing converter optimizations may remove a provably
-identity requantization using their existing rules.
+Generic models retain their mask observers and `obs_mask_add`, padded attention,
+variable geometry, multi-image and video behavior. SDPA retains its logits-absmax
+calibration, output grid, export preparation and Circle semantics. Static SDPA
+has no `key_valid`; generic SDPA retains its keep-mask behavior.
 
-Compact-calibrated checkpoints from #1191 can be re-exported without GPTQ or
-PTQ recalibration. Export neither changes qparams nor reactivates observers.
-`_static_vision_calibration_contract` and `_vision_calibration_kind` retain
-their meanings; padded calibration still cannot authorize compact export.
-Mask observers remain owned by their original wrappers. During compact
-calibration only, zero-valued views visit their established sites to preserve
-readiness, freezing, and prior calibration statistics. They do not participate
-in compact attention computation. Inference/export create no mask tensor.
-`obs_logits`, `obs_mask_add` and `obs_softmax` still observe their actual
-activation boundaries.
+### Evaluation and reproducible accuracy comparisons
 
-Generic padded eager attention still builds, quantizes and applies its mask,
-including variable image geometry, multiple images and video frames. One
-pre-existing quality limitation remains: a mask grid calibrated on compact
-zero masks alone can clamp negative padding fill to nearly zero. Executability
-of that checkpoint on padded geometry does not guarantee effective masking or
-accuracy. This follow-up preserves that state rather than silently replacing
-frozen grids. Improving generic mask calibration coverage is separate work.
+Static checkpoints use the common static processor for VQAv2, LLaVA-Bench,
+MMMU, COCO and supported image-text builders. Ordered multiple PIL images retain
+their placeholders, visual-token order and per-image count. Placeholder
+truncation is rejected. The existing MMMU input builder renders one image;
+static MMMU samples containing additional images are rejected explicitly rather
+than silently skipped. Generic MMMU retains its existing filtering behavior.
+MMLU, HellaSwag, PPL and cached NLL remain text-only.
+
+Static Video-MME/native video preprocessing is explicitly unsupported. HF's
+video processor uses a separate per-frame resize and patch budget (normally 70
+soft tokens / 630 patches), while this profile needs 264 tokens / 2376 patches
+per frame. The current Video-MME input builder cannot faithfully implement that
+contract using the common PIL preprocessing; the static combination raises
+before benchmark execution, without truncating placeholders or skipping samples.
+Use a generic model for video benchmarks. Already canonical frames may be
+supplied through ordered eager multi-image inputs with matching image
+placeholders; that is not the Video-MME protocol.
+
+Report three distinct comparisons with identical weights, seed, samples and
+prompt settings:
+
+| Variant | Preprocessing | Quantization | Comparison |
+|---|---|---|---|
+| FP-native | Native HF, no profile | None | Native model baseline |
+| FP-static | Fixed profile | None | Versus FP-native isolates preprocessing |
+| Quant-static | Same fixed profile | Fresh GPTQ/PTQ | Versus FP-static isolates quantization |
+
+To study this change, compare previous compact observer structure Q0 with new
+static structure Q1 using the same GPTQ weight state where valid and fresh
+activation calibration. Quantized bit-exact equivalence is not required.
+A successful export is not an accuracy result or target-backend validation.
+
+The CPU-only synthetic regression uses tiny random weights, fixed seed 1193,
+three calibration inputs and four-bit linear/patch weights with 16-bit
+activations. FP32 and BF16 patch, layer, logits, softmax, PV, pooled, projected
+and prefill tensors are exactly equal between restored Q0 compact attention and
+Q1. Default freshly calibrated MinMax grids make the old second quantization
+idempotent in this fixture; Q0 and Q1 both give projected-visual cosine
+0.99776869, relative L2 0.06691815, and prefill-logit max error 0.04869753
+(relative L2 0.15597267, cosine 0.98803066) against FP-static. Both generate token
+IDs `[96, 112, 138]`. These are regression measurements, not pretrained E2B/E4B
+benchmark or GPTQ accuracy claims.
+
+Reproduce the synthetic check without downloads:
+
+```bash
+OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 python -m unittest \
+  test.quantization.wrapq.wrappers.gemma4.test_static_vision_numerical -v
+```
+
+With the pretrained checkpoint, datasets and GPU available, use the shipped
+W4A16 preset (GPTQ then PTQ) and separate output directories. These real-model
+commands are provided for reproduction; they were not run for the CPU synthetic
+validation above:
+
+```bash
+python -m tico.quantization.examples.quantize \
+  --config tico/quantization/examples/configs/gemma4_quantize.yaml \
+  --output-dir ./out/gemma4_static_w4a16
+
+# FP-native: remove the profile for this independent floating baseline.
+python -m tico.quantization.examples.evaluate \
+  --config tico/quantization/examples/configs/gemma4_quantize.yaml \
+  --tasks vqa --set 'evaluation.vlm_tasks=[vqav2]' \
+  --set 'model_args.vision={}' \
+  --output-dir ./out/gemma4_accuracy/fp_native
+
+# FP-static: same model weights and evaluation samples, fixed preprocessing.
+python -m tico.quantization.examples.evaluate \
+  --config tico/quantization/examples/configs/gemma4_quantize.yaml \
+  --tasks vqa --set 'evaluation.vlm_tasks=[vqav2]' \
+  --output-dir ./out/gemma4_accuracy/fp_static
+
+python -m tico.quantization.examples.evaluate \
+  --config tico/quantization/examples/configs/gemma4_quantize.yaml \
+  --checkpoint ./out/gemma4_static_w4a16/quantized_model.pt \
+  --tasks vqa --set 'evaluation.vlm_tasks=[vqav2]' \
+  --output-dir ./out/gemma4_accuracy/quant_static
+
+python -m tico.quantization.examples.export \
+  --config tico/quantization/examples/configs/gemma4_export.yaml \
+  --checkpoint ./out/gemma4_static_w4a16/quantized_model.pt \
+  --set export.vision.granularity=both \
+  --output-dir ./out/gemma4_static_w4a16/circle
+```
+
+Replace the E2B presets with `gemma4_e4b_quantize.yaml` and
+`gemma4_e4b_export.yaml` for E4B. Use the same selected evaluation config and
+sample indices for all variants. Enable other image benchmarks through their
+existing evaluation settings; do not enable static Video-MME.
 
 ### Expected operation and memory reduction
 
@@ -646,7 +698,38 @@ granularity, frozen grids and optimizer settings, rather than always equaling
 the source operation count. This observation says nothing about an NPU
 compiler's independent optimization.
 
-These are theoretical reductions, not measured NPU latency or peak memory.
+Actual serialized before/after counts for the tiny regression fixture (one
+layer, one head, hidden size 8, eight valid patches / processor capacity 12,
+spatial pooling, INT16 weights/activations, default O1) are below. A separate
+W4A16 serialized export regression covers four-bit weights. Each row sums all
+vision artifact files
+written for that granularity; `both` writes alternate complete pipelines and is
+not one runtime execution. Baseline is #1193 head `8acd3be`.
+
+| Granularity | FP operators before → after | Quant operators before → after | Quant `QUANTIZE` before → after |
+|---|---|---|---|
+| monolithic | 74 → 74 | 89 → 89 | 8 → 8 |
+| encoder | 83 → 83 | 94 → 94 | 8 → 8 |
+| encoder_with_post | 82 → 82 | 93 → 93 | 8 → 8 |
+| layer | 83 → 83 | 94 → 94 | 8 → 8 |
+| both | 157 → 157 | 183 → 183 | 16 → 16 |
+
+`ADD` totals stay seven per complete pipeline (14 for `both`); residual and RoPE
+additions are preserved. This fixture's MinMax `logits`/`mask_add` grids were
+equal, so O1 already folded the redundant quantization. Equal counts do not
+imply that the inactive boundary remains: the serialized regressions check
+softmax input qparams against `obs_logits`, prohibit mask operands/constants
+and rank-four mask additions, and make dormant mask observer use fail.
+
+Reproduce serialized inspection and reference execution with:
+
+```bash
+python -m unittest \
+  test.quantization.recipes.export.test_gemma4_vision_patch_compaction.TestGemma4VisionPatchCompaction.test_serialized_circle_all_granularities -v
+```
+
+The sequence and mask-arithmetic savings above are theoretical reductions,
+not measured NPU latency or peak memory.
 Serialized Circle inspection establishes the exported dimensions and operators;
 PyTorch/reference timing cannot establish target NPU performance. Measure patch
 embedding, encoder, pooling, post projection, total vision latency, transfer,

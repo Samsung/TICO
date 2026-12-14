@@ -45,7 +45,6 @@ from tico.quantization.wrapq.wrappers.gemma4.quant_for_conditional_generation im
 )
 from tico.quantization.wrapq.wrappers.gemma4.quant_model import QuantGemma4Model
 from tico.quantization.wrapq.wrappers.gemma4.quant_vision_model import (
-    _static_execution,
     QuantGemma4VisionModel,
 )
 from tico.quantization.wrapq.wrappers.gemma4.static_vision_profile import (
@@ -167,14 +166,13 @@ class TestGemma4DecodeCalibrationIntegration(unittest.TestCase):
             artifacts={"gemma4_static_vision_profile": profile},
         )
         lengths: list[int] = []
-        calls: list[tuple[int, bool, bool, int]] = []
+        calls: list[tuple[int, bool, int]] = []
 
         def before_forward(_module, _args, kwargs):
             calls.append(
                 (
                     kwargs["input_ids"].shape[1],
                     kwargs.get("pixel_values") is not None,
-                    _static_execution.get() is not None,
                     (
                         0
                         if kwargs.get("past_key_values") is None
@@ -207,23 +205,26 @@ class TestGemma4DecodeCalibrationIntegration(unittest.TestCase):
         self.assertEqual(
             calls,
             [
-                (7, True, True, 0),
-                (1, False, True, 7),
-                (1, False, True, 8),
-                (5, False, False, 0),
-                (1, False, False, 5),
-                (1, False, False, 6),
+                (7, True, 0),
+                (1, False, 7),
+                (1, False, 8),
+                (5, False, 0),
+                (1, False, 5),
+                (1, False, 6),
             ],
         )
-        self.assertIsNone(_static_execution.get())
-        self.assertEqual(
-            vision._static_vision_calibration_contract, profile.to_manifest()
-        )
-        self.assertEqual(vision._vision_calibration_kind, "compact")
         self.assertEqual(image["pixel_values"].shape[1], profile.num_patches)
         self.assertEqual(text["input_ids"].shape[1], 5)
         convert(prepared)
         vision.require_static_compact_calibration(profile)
+        # Checkpoint evaluation derives preprocessing from the persisted model
+        # even when the evaluation recipe omits the static profile.
+        ctx.model = prepared
+        ctx.artifacts.pop("gemma4_static_vision_profile")
+        self.assertEqual(adapter._calibration_vision_profile(ctx), profile)
+        ctx.cfg["model_args"] = {"vision": {"profile": "e2b_66x36_264"}}
+        with self.assertRaisesRegex(ValueError, "checkpoint vision execution contract"):
+            adapter._calibration_vision_profile(ctx)
 
     def _calibrate_and_record(self, *, with_image, padded=False):
         model, prepared = self._make_prepared_model()

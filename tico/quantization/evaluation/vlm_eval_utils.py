@@ -1133,6 +1133,8 @@ def get_coco_scores_on_dataset(
                 max_seq_len=max_seq_len,
             )
         except (ValueError, RuntimeError) as error:
+            if getattr(processor, "static_vision_profile", None) is not None:
+                raise
             message = str(error).lower()
             if not any(
                 marker in message

@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Scoped static vision execution leaves generic calls and checkpoint state intact."""
+"""Static profiles declare compact computation for the model lifecycle."""
 
 import io
 import unittest
@@ -23,6 +23,7 @@ from unittest import mock
 import torch
 
 from tico.quantization.config.ptq import PTQConfig
+from tico.quantization.config.specs import no_quant
 from tico.quantization.wrapq.observers.base import ObserverBase
 from tico.quantization.wrapq.wrappers.gemma4.quant_vision_model import (
     QuantGemma4VisionModel,
@@ -43,7 +44,7 @@ from test.quantization.wrapq.wrappers.gemma4.test_quant_vision_model import (
 
 @unittest.skipUnless(_has_gemma4_vision(), _SKIP_MSG)
 class TestStaticVisionExecution(unittest.TestCase):
-    """Protect validation, scope lifetime, and calibration path provenance."""
+    """Protect geometry validation, image ordering, and checkpoint provenance."""
 
     def setUp(self):
         torch.manual_seed(1191)
@@ -108,170 +109,146 @@ class TestStaticVisionExecution(unittest.TestCase):
             for collector in collectors:
                 collector.assert_not_called()
 
-    def test_static_scope_compacts_encoder_and_validates_only_once(self):
-        """A configured profile affects only scoped calls, including repeated forwards."""
-        baseline = self._assert_encoder_length(
-            self.model, self.pixels, self.positions, 8
+    def test_ordinary_forward_always_compacts_and_accepts_canonical_compact(self):
+        """Both public input forms select the same profile-defined computation."""
+        expected = self._assert_encoder_length(
+            self.model, self.pixels, self.positions, 4
         )
-        original = Gemma4StaticVisionProfile.validate_image_position_ids
-        with mock.patch.object(
-            Gemma4StaticVisionProfile,
-            "validate_image_position_ids",
-            autospec=True,
-            side_effect=original,
-        ) as validator:
-            with self.model.static_execution(
-                self.pixels, self.positions, device="cpu"
-            ) as compact:
-                for _ in range(2):
-                    actual = self._assert_encoder_length(
-                        self.model, compact[0], compact[1], 4
-                    )
-                    torch.testing.assert_close(actual, baseline, atol=1e-5, rtol=1e-5)
-            self.assertEqual(validator.call_count, 1)
-        self._assert_encoder_length(self.model, self.pixels, self.positions, 8)
+        pixels, positions = self.profile.compact_inputs(self.pixels, self.positions)
+        actual = self._assert_encoder_length(self.model, pixels, positions, 4)
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+        self.assertFalse(hasattr(self.model, "static_execution"))
 
-    def test_invalid_external_compact_positions_fail_before_observers(self):
-        """A compact shape alone cannot prove the coordinate grid."""
+    def test_invalid_external_positions_fail_before_observers(self):
         self.model.enable_calibration()
-        positions = self.profile.build_image_position_ids(compact=True)
-        positions[:, 0] = positions[:, 1]
+        for compact in (False, True):
+            positions = self.profile.build_image_position_ids(compact=compact)
+            positions[:, 0] = positions[:, 1]
+            pixels = self.pixels[:, : positions.shape[1]]
+            self._assert_no_observation(
+                lambda: self.model(pixels, positions), ValueError, "does not match"
+            )
+        self.assertFalse(self.model._static_vision_calibrated)
 
-        def invalid_call():
-            with self.model.static_execution(self.pixels[:, :4], positions):
-                self.fail("Invalid coordinates entered the scope.")
-
-        self._assert_no_observation(invalid_call, ValueError, "does not match")
-        self.assertIsNone(self.model._vision_calibration_kind)
-        self.assertIsNone(self.model._static_vision_calibration_contract)
-
-    def test_replaced_or_mutated_scoped_inputs_fail_before_observers(self):
-        """Identity and mutation metadata reject a substituted or modified input."""
+    def test_all_images_validate_before_any_observation(self):
         self.model.enable_calibration()
-        for change in ("positions", "pixels", "mutate"):
-            with self.subTest(change=change):
-                with self.model.static_execution(
-                    self.pixels, self.positions
-                ) as compact:
-                    pixels, positions = compact
-                    if change == "positions":
-                        positions = positions.clone()
-                    elif change == "pixels":
-                        pixels = pixels.clone()
-                    else:
-                        positions[:, 0] = -1
-                    self._assert_no_observation(
-                        lambda: self.model(pixels, positions),
-                        ValueError,
-                        "changed after host validation",
-                    )
-                if change == "mutate":
-                    self.positions = self.profile.build_image_position_ids()
-        self.assertIsNone(self.model._vision_calibration_kind)
-        self.assertIsNone(self.model._static_vision_calibration_contract)
+        pixels = self.pixels.expand(2, -1, -1)
+        positions = self.positions.expand(2, -1, -1).clone()
+        positions[1, 0] = -1
+        self._assert_no_observation(
+            lambda: self.model(pixels, positions), ValueError, "does not match"
+        )
 
-    def test_exception_resets_scope_before_next_generic_call(self):
-        """A failed scope cannot change the following ordinary call's sequence."""
-        with self.assertRaisesRegex(RuntimeError, "intentional scope failure"):
-            with self.model.static_execution(self.pixels, self.positions) as compact:
-                self._assert_encoder_length(self.model, compact[0], compact[1], 4)
-                raise RuntimeError("intentional scope failure")
-        self._assert_encoder_length(self.model, self.pixels, self.positions, 8)
+    def test_multi_image_execution_preserves_order_and_batch_one(self):
+        pixels = torch.cat((self.pixels, self.pixels + 1), dim=0)
+        positions = self.positions.expand(2, -1, -1)
+        with (
+            torch.no_grad(),
+            mock.patch.object(
+                self.model.encoder, "forward", wraps=self.model.encoder.forward
+            ) as encoder,
+        ):
+            actual = self.model(pixels, positions).last_hidden_state
+        self.assertEqual(
+            [call.kwargs["inputs_embeds"].shape[:2] for call in encoder.call_args_list],
+            [(1, 4), (1, 4)],
+        )
+        with torch.no_grad():
+            expected = torch.cat(
+                [
+                    self.model(pixels[i : i + 1], self.positions).last_hidden_state
+                    for i in range(2)
+                ],
+                dim=0,
+            )
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
-    def test_scope_binding_is_not_serialized_even_when_saved_inside_scope(self):
-        """State-dict and whole-module snapshots reload with generic execution."""
-        with self.model.static_execution(self.pixels, self.positions) as compact:
-            self._assert_encoder_length(self.model, compact[0], compact[1], 4)
-            state = deepcopy(self.model.state_dict())
-            buffer = io.BytesIO()
-            torch.save(self.model, buffer)
-            buffer.seek(0)
-            pickled = torch.load(buffer, weights_only=False)
-            from_state = self._make_model()
-            from_state.load_state_dict(state)
-            for model in (pickled, from_state):
-                self._assert_encoder_length(model, self.pixels, self.positions, 8)
-        for model in (pickled, from_state, self.model):
-            self._assert_encoder_length(model, self.pixels, self.positions, 8)
+    def test_roundtrip_retains_static_execution(self):
+        state = deepcopy(self.model.state_dict())
+        buffer = io.BytesIO()
+        torch.save(self.model, buffer)
+        buffer.seek(0)
+        pickled = torch.load(buffer, weights_only=False)
+        from_state = self._make_model()
+        from_state.load_state_dict(state)
+        for model in (pickled, from_state):
+            self._assert_encoder_length(model, self.pixels, self.positions, 4)
         self.assertFalse(any("static_execution" in key for key in state))
 
-    def test_mixed_calibration_paths_reject_both_orders_before_observation(self):
-        """Generic and compact statistics cannot populate the same calibration cycle."""
-        for first in ("generic", "compact"):
-            with self.subTest(first=first):
-                self.model.enable_calibration()
-                with torch.no_grad():
-                    if first == "generic":
-                        self.model(self.pixels, self.positions)
-                    else:
-                        with self.model.static_execution(
-                            self.pixels, self.positions
-                        ) as compact:
-                            self.model(*compact)
-                marker = deepcopy(self.model._static_vision_calibration_contract)
-
-                def opposite_call():
-                    if first == "generic":
-                        with self.model.static_execution(
-                            self.pixels, self.positions
-                        ) as compact:
-                            self.model(*compact)
-                    else:
-                        self.model(self.pixels, self.positions)
-
-                self._assert_no_observation(
-                    opposite_call, RuntimeError, "Cannot mix generic and compact"
-                )
-                self.assertEqual(self.model._vision_calibration_kind, first)
-                self.assertEqual(self.model._static_vision_calibration_contract, marker)
-
-    def test_generic_calibration_has_no_compact_marker_and_reset_clears_kind(self):
-        """Only successful explicit static calibration produces compact provenance."""
+    def test_calibration_uses_one_contract_and_reset_clears_readiness(self):
         self.model.enable_calibration()
         with torch.no_grad():
             self.model(self.pixels, self.positions)
-        self.assertEqual(self.model._vision_calibration_kind, "generic")
-        self.assertIsNone(self.model._static_vision_calibration_contract)
+            self.model(*self.profile.compact_inputs(self.pixels, self.positions))
+        self.assertTrue(self.model._static_vision_calibrated)
+        self.assertFalse(hasattr(self.model, "_vision_calibration_kind"))
         self.model.enable_calibration()
-        self.assertIsNone(self.model._vision_calibration_kind)
-        with (
-            torch.no_grad(),
-            self.model.static_execution(self.pixels, self.positions) as compact,
-        ):
-            self.model(*compact)
-        self.assertEqual(self.model._vision_calibration_kind, "compact")
-        self.assertEqual(
-            self.model._static_vision_calibration_contract, self.profile.to_manifest()
-        )
-        self.model.enable_calibration()
-        self.assertIsNone(self.model._vision_calibration_kind)
-        self.assertIsNone(self.model._static_vision_calibration_contract)
+        self.assertFalse(self.model._static_vision_calibrated)
 
-    def test_failed_static_encoder_does_not_create_compact_provenance(self):
-        """Entering a scope or reaching the encoder cannot attest a completed sample."""
+    def test_no_quant_vision_does_not_require_runtime_statistics(self):
+        model = QuantGemma4VisionModel(
+            vision_fixture.TestQuantGemma4VisionModel._make_vision_model(self.config),
+            qcfg=PTQConfig(
+                activation=no_quant(),
+                weight=no_quant(),
+                model_args=self.qcfg.model_args,
+            ),
+        ).eval()
+        model.enable_calibration()
+        model.freeze_qparams()
+        model.require_static_compact_calibration(self.profile)
+        self._assert_encoder_length(model, self.pixels, self.positions, 4)
+
+    def test_failed_encoder_does_not_create_readiness(self):
         self.model.enable_calibration()
-        with self.model.static_execution(self.pixels, self.positions) as compact:
-            with mock.patch.object(
-                self.model.encoder,
-                "forward",
-                side_effect=RuntimeError("encoder failed"),
+        with mock.patch.object(
+            self.model.encoder, "forward", side_effect=RuntimeError("encoder failed")
+        ):
+            with self.assertRaisesRegex(RuntimeError, "encoder failed"):
+                self.model(self.pixels, self.positions)
+        self.assertFalse(self.model._static_vision_calibrated)
+
+    def test_checkpoint_rejects_legacy_or_changed_contract(self):
+        for change in ("legacy", "version", "geometry"):
+            state = deepcopy(self.model.state_dict())
+            if change == "legacy":
+                state["_extra_state"].pop("vision_execution_contract")
+            elif change == "version":
+                state["_extra_state"]["vision_execution_contract"]["version"] = 0
+            else:
+                state["_extra_state"]["vision_execution_contract"]["profile"][
+                    "patch_grid_width"
+                ] = 99
+            with (
+                self.subTest(change=change),
+                self.assertRaisesRegex(
+                    RuntimeError, "Reprepare, recalibrate and regenerate"
+                ),
             ):
-                with self.assertRaisesRegex(RuntimeError, "encoder failed"):
-                    self.model(*compact)
-        self.assertIsNone(self.model._static_vision_calibration_contract)
+                self._make_model().load_state_dict(state)
 
-    def test_checkpoint_rejects_unknown_or_inconsistent_calibration_kind(self):
-        """Corrupted calibration-kind discriminators are rejected on state load."""
-        for kind, marker in (
-            ("unknown", None),
-            ("generic", self.profile.to_manifest()),
+    def test_legacy_whole_module_checkpoint_is_rejected_on_load(self):
+        del self.model._vision_execution_contract
+        checkpoint = io.BytesIO()
+        torch.save(self.model, checkpoint)
+        checkpoint.seek(0)
+        with self.assertRaisesRegex(
+            RuntimeError, "Reprepare, recalibrate and regenerate"
         ):
-            with self.subTest(kind=kind):
-                state = deepcopy(self.model.state_dict())
-                state["_extra_state"]["vision_calibration_kind"] = kind
-                state["_extra_state"]["static_vision_calibration_contract"] = marker
-                with self.assertRaisesRegex(RuntimeError, "calibration"):
-                    self._make_model().load_state_dict(state)
+            torch.load(checkpoint, weights_only=False)
+
+    def test_missing_static_wrapper_state_is_rejected(self):
+        state = deepcopy(self.model.state_dict())
+        state.pop("_extra_state")
+        with self.assertRaisesRegex(
+            RuntimeError, "Missing Gemma4 static vision quantization contract"
+        ):
+            self._make_model().load_state_dict(state, strict=False)
+
+    def test_model_contract_cannot_be_changed_after_preparation(self):
+        self.model.static_vision_profile = None
+        with self.assertRaisesRegex(RuntimeError, "Incompatible.*contract"):
+            self.model(self.pixels, self.positions)
 
 
 if __name__ == "__main__":

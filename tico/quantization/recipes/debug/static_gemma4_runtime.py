@@ -521,7 +521,6 @@ class StaticGemma4Runtime:
 
         model = cast("Gemma4ForConditionalGeneration", model)
         self.model = model.eval().to(device)
-        self.processor = processor
 
         self.layout = layout
         self.device = torch.device(device)
@@ -536,6 +535,9 @@ class StaticGemma4Runtime:
             vision_config=model.config.vision_config,
         )
         vision_profile.validate_processor(processor)
+        from tico.quantization.recipes.data.gemma4 import Gemma4StaticProcessor
+
+        self.processor = Gemma4StaticProcessor(processor, vision_profile, compact=False)
         if layout.visual_start_idx != vision_profile.visual_start_idx:
             raise ValueError(
                 "StaticGemma4Layout.visual_start_idx does not match the vision "

@@ -136,11 +136,17 @@ class TestGemma4ImageCalibration(unittest.TestCase):
             return [{"text": "Synthetic training corpus."}], lambda row: row
         return self.rows, vlm.DATASETS[dataset]["adapter"]
 
-    def _assert_profile(self, outputs):
-        self.profile.validate_image_position_ids(outputs["image_position_ids"])
+    def _assert_profile(self, outputs, *, compact=False):
+        self.profile.validate_image_position_ids(
+            outputs["image_position_ids"], compact=compact
+        )
         self.assertEqual(
             outputs["pixel_values"].shape,
-            (1, self.profile.num_patches, self.profile.patch_vector_size),
+            (
+                1,
+                self.profile.graph_num_patches if compact else self.profile.num_patches,
+                self.profile.patch_vector_size,
+            ),
         )
         if "num_soft_tokens_per_image" in outputs:
             self.assertEqual(
@@ -206,7 +212,7 @@ class TestGemma4ImageCalibration(unittest.TestCase):
                 image_outputs = [batch for batch in outputs if "pixel_values" in batch]
                 self.assertEqual(len(image_outputs), expected_images)
                 for batch in image_outputs:
-                    self._assert_profile(batch)
+                    self._assert_profile(batch, compact=True)
                 self.assertTrue(image_processor.do_resize)
                 self.assertIs(image_processor.size, original_size)
                 self.assertEqual(image_processor.resample, original_resample)

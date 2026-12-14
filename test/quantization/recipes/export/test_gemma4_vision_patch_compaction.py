@@ -17,7 +17,9 @@
 import json
 import tempfile
 import unittest
+from collections import Counter
 from contextlib import ExitStack
+from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, cast
@@ -171,9 +173,20 @@ class TestGemma4VisionPatchCompaction(unittest.TestCase):
         self.metrics = {}
         for layout in ("unrolled", "sdpa"):
             config = PTQConfig(model_args={"vision": {"attention": {"layout": layout}}})
-            model = TinyVisionOwner(qcfg=config).eval()
+            rng = torch.get_rng_state()
+            generic = TinyVisionOwner(qcfg=config).eval()
+            torch.set_rng_state(rng)
+            vision_args = {
+                key: value
+                for key, value in self.profile.to_vision_model_args().items()
+                if key != "profile"
+            }
+            vision_args["attention"] = {"layout": layout}
+            model = TinyVisionOwner(
+                qcfg=PTQConfig(model_args={"vision": vision_args})
+            ).eval()
             with torch.no_grad():
-                baseline = _stages(model, self.pixels, self.positions)
+                baseline = _stages(generic, self.pixels, self.positions)
                 pixels, positions = self.profile.compact_inputs(
                     self.pixels, self.positions
                 )
@@ -210,9 +223,17 @@ class TestGemma4VisionPatchCompaction(unittest.TestCase):
                         tuple(bundle.position_embeddings_cos.shape), (1, 8, 4)
                     )
 
-    def test_w4a16_fresh_compact_calibration_and_frozen_reuse(self):
+    def test_static_forms_share_fresh_w4a16_calibration(self):
         config = PTQConfig(
-            activation=affine(DType.int(16)), weight=affine(DType.uint(4))
+            activation=affine(DType.int(16)),
+            weight=affine(DType.uint(4)),
+            model_args={
+                "vision": {
+                    key: value
+                    for key, value in self.profile.to_vision_model_args().items()
+                    if key != "profile"
+                }
+            },
         )
         initial_rng = torch.get_rng_state()
         q0 = TinyVisionOwner(qcfg=config).eval()
@@ -232,14 +253,13 @@ class TestGemma4VisionPatchCompaction(unittest.TestCase):
             reused = q0(pixels, positions)
             fresh = q2(pixels, positions)
             self.quant_metrics = {
-                "Q0_vs_float": _error_metrics(fp, baseline),
-                "Q1_vs_Q0": _error_metrics(baseline, reused),
-                "Q2_vs_float": _error_metrics(fp, fresh),
+                "padded_vs_float": _error_metrics(fp, baseline),
+                "compact_vs_padded": _error_metrics(baseline, reused),
+                "fresh_compact_vs_float": _error_metrics(fp, fresh),
             }
-            # Frozen per-tensor affine grids support this controlled eager
-            # experiment. It does not establish quality for old histogram,
-            # percentile, MSE or MX calibration, or permit production reuse.
-            self.assertEqual(baseline.shape, fresh.shape)
+            # Canonical padded and compact inputs collect identical compact
+            # statistics and execute the same graph with fresh calibration.
+            torch.testing.assert_close(fresh, baseline, atol=0, rtol=0)
             torch.testing.assert_close(reused, baseline, atol=0, rtol=0)
             self.assertTrue(torch.isfinite(reused).all())
             self.assertTrue(torch.isfinite(fresh).all())
@@ -298,42 +318,55 @@ class TestGemma4VisionPatchCompaction(unittest.TestCase):
             torch.testing.assert_close(compact_tokens, padded_tokens, atol=0, rtol=0)
             self.generated_tokens = compact_tokens.tolist()
 
-    def test_zero_mask_and_absence_preserve_all_vision_boundaries(self):
-        """Q0/Q1 reuse one model and identical frozen W4A16 grids."""
+    def test_static_and_previous_compact_vision_boundaries(self):
+        """Compare old masked compact math with the model-level static contract."""
         self.mask_metrics = {}
         for dtype, quantized in (
             (torch.float32, False),
             (torch.bfloat16, False),
             (torch.float32, True),
         ):
-            config = PTQConfig(
-                activation=affine(DType.int(16)),
-                weight=affine(DType.uint(4)),
-                model_args={
-                    "vision": {
-                        key: value
-                        for key, value in self.profile.to_vision_model_args().items()
-                        if key != "profile"
-                    }
-                },
+            rng = torch.get_rng_state()
+            generic = (
+                TinyVisionOwner(
+                    qcfg=PTQConfig(
+                        activation=affine(DType.int(16)),
+                        weight=affine(DType.uint(4)),
+                    )
+                )
+                .eval()
+                .to(dtype)
             )
-            model = TinyVisionOwner(qcfg=config).eval()
-            if dtype == torch.bfloat16:
-                model = model.bfloat16()
+            torch.set_rng_state(rng)
+            static = (
+                TinyVisionOwner(
+                    qcfg=PTQConfig(
+                        activation=affine(DType.int(16)),
+                        weight=affine(DType.uint(4)),
+                        model_args={
+                            "vision": {
+                                key: value
+                                for key, value in self.profile.to_vision_model_args().items()
+                                if key != "profile"
+                            }
+                        },
+                    )
+                )
+                .eval()
+                .to(dtype)
+            )
             pixels, positions = self.profile.compact_inputs(
                 self.pixels.to(dtype), self.positions
             )
             if quantized:
-                model.enable_calibration()
-                with (
-                    torch.no_grad(),
-                    model.vision_tower.static_execution(pixels, positions) as compact,
-                ):
-                    model(*compact)
-                model.freeze_qparams()
-            before = _observer_state(model)
+                for model in (generic, static):
+                    model.enable_calibration()
+                    with torch.no_grad():
+                        model(pixels, positions)
+                    model.freeze_qparams()
+            before = [_observer_state(model) for model in (generic, static)]
 
-            def capture():
+            def capture(model):
                 values: dict[str, list[torch.Tensor]] = {}
                 with ExitStack() as stack:
                     for layer_idx, layer in enumerate(
@@ -341,8 +374,8 @@ class TestGemma4VisionPatchCompaction(unittest.TestCase):
                     ):
                         attention = layer.wrapped.self_attn.wrapped
                         observers = {
+                            id(attention.obs_logits_raw): "logits_raw",
                             id(attention.obs_logits): "scaled_logits",
-                            id(attention.obs_mask_add): "softmax_input",
                             id(attention.obs_softmax): "softmax",
                             id(attention.obs_attn_out): "pv",
                         }
@@ -373,22 +406,22 @@ class TestGemma4VisionPatchCompaction(unittest.TestCase):
                 return values
 
             with torch.no_grad():
-                # Ordinary eager execution keeps the zero-mask operation;
-                # the explicit host-validated compact scope omits the mask.
-                baseline = capture()
-                with model.vision_tower.static_execution(pixels, positions):
-                    candidate = capture()
+                baseline, candidate = capture(generic), capture(static)
             self.assertEqual(baseline.keys(), candidate.keys())
             for name, expected_list in baseline.items():
                 actual_list = candidate[name]
                 self.assertEqual(len(expected_list), len(actual_list))
                 for expected, actual in zip(expected_list, actual_list):
                     with self.subTest(dtype=dtype, quantized=quantized, boundary=name):
-                        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+                        self.assertEqual(actual.shape, expected.shape)
+                        self.assertTrue(torch.isfinite(actual).all())
+                        if not quantized:
+                            torch.testing.assert_close(actual, expected, atol=0, rtol=0)
                         self.mask_metrics[f"{dtype}/{quantized}/{name}"] = (
                             _error_metrics(expected, actual)
                         )
-            self._assert_state_equal(before, model)
+            for state, model in zip(before, (generic, static)):
+                self._assert_state_equal(state, model)
 
     def test_mask_free_multimodal_prefill_preserves_logits(self):
         """The real text model receives identical compact visual embeddings."""
@@ -421,6 +454,14 @@ class TestGemma4VisionPatchCompaction(unittest.TestCase):
                     }
                 },
             )
+            baseline_model = deepcopy(model)
+            baseline_vision = QuantGemma4VisionModel(
+                baseline_model.model.vision_tower,
+                qcfg=PTQConfig(
+                    activation=affine(DType.int(16)), weight=affine(DType.uint(4))
+                ),
+            ).eval()
+            baseline_model.model.vision_tower = baseline_vision
             vision = QuantGemma4VisionModel(model.model.vision_tower, qcfg=qcfg).eval()
             model.model.vision_tower = vision
             pixels = torch.rand(1, profile.num_valid_patches, profile.patch_vector_size)
@@ -435,14 +476,31 @@ class TestGemma4VisionPatchCompaction(unittest.TestCase):
             }
             with torch.no_grad():
                 if quantized:
-                    vision.enable_calibration()
-                    with vision.static_execution(pixels, positions):
-                        model(**args)
-                    vision.freeze_qparams()
-                baseline = model(**args).logits
-                with vision.static_execution(pixels, positions):
-                    actual = model(**args).logits
-                torch.testing.assert_close(actual, baseline, atol=0, rtol=0)
+                    for owner, tower in (
+                        (baseline_model, baseline_vision),
+                        (model, vision),
+                    ):
+                        tower.enable_calibration()
+                        owner(**args)
+                        tower.freeze_qparams()
+                baseline = baseline_model(**args).logits
+                actual = model(**args).logits
+                self.assertEqual(actual.shape, baseline.shape)
+                self.assertTrue(torch.isfinite(actual).all())
+                if not quantized:
+                    torch.testing.assert_close(actual, baseline, atol=0, rtol=0)
+                self.prefill_contract_metrics = _error_metrics(baseline, actual)
+                if quantized:
+                    expected_tokens = baseline_model.generate(
+                        **args, max_new_tokens=3, do_sample=False
+                    )
+                    actual_tokens = model.generate(
+                        **args, max_new_tokens=3, do_sample=False
+                    )
+                    torch.testing.assert_close(
+                        actual_tokens, expected_tokens, atol=0, rtol=0
+                    )
+                    self.quantized_generated_tokens = actual_tokens.tolist()
 
     def test_default_w4a16_serialized_circle(self):
         """Default unsigned W4 weights retain a valid mask-free A16 graph."""
@@ -450,11 +508,8 @@ class TestGemma4VisionPatchCompaction(unittest.TestCase):
 
         model = _serialized_owner(self.profile, weight_dtype=DType.uint(4))
         model.enable_calibration()
-        with (
-            torch.no_grad(),
-            model.vision_tower.static_execution(self.pixels, self.positions) as compact,
-        ):
-            model(*compact)
+        with torch.no_grad():
+            model(self.pixels, self.positions)
         model.freeze_qparams()
         before = _observer_state(model)
         pixels, positions = self.profile.compact_inputs(self.pixels, self.positions)
@@ -496,18 +551,14 @@ class TestGemma4VisionPatchCompaction(unittest.TestCase):
     def test_serialized_circle_all_granularities(self):
         """Inspect actual tensor/operator contracts and execute saved pipelines."""
         self.circle_metrics = {}
+        self.circle_operator_counts = {}
         for quantized in (False, True):
             model = _serialized_owner(self.profile)
             pixels, positions = self.profile.compact_inputs(self.pixels, self.positions)
             if quantized:
                 model.enable_calibration()
-                with (
-                    torch.no_grad(),
-                    model.vision_tower.static_execution(
-                        pixels, positions
-                    ) as compact_inputs,
-                ):
-                    model(*compact_inputs)
+                with torch.no_grad():
+                    model(pixels, positions)
                 model.freeze_qparams()
             before = _observer_state(model)
             for spatial in (False, True):
@@ -527,7 +578,26 @@ class TestGemma4VisionPatchCompaction(unittest.TestCase):
                         ),
                         tempfile.TemporaryDirectory() as tmpdir,
                         torch.no_grad(),
+                        ExitStack() as dormant_sites,
                     ):
+                        encoder = model.vision_tower.encoder.wrapped
+                        inactive = [encoder.obs_attention_mask]
+                        for layer in encoder.layers:
+                            attention = layer.wrapped.self_attn.wrapped
+                            inactive.extend(
+                                (attention.obs_attn_mask, attention.obs_mask_add)
+                            )
+                        for observer in inactive:
+                            for method in ("fake_quant", "require_frozen"):
+                                dormant_sites.enter_context(
+                                    patch.object(
+                                        observer,
+                                        method,
+                                        side_effect=AssertionError(
+                                            "inactive static mask observer"
+                                        ),
+                                    )
+                                )
                         output = Path(tmpdir)
                         _export_gemma4_vision_stages(
                             gemma_model=model,
@@ -554,6 +624,9 @@ class TestGemma4VisionPatchCompaction(unittest.TestCase):
                             for tensor in prog.tensors:
                                 self.assertNotIn(self.profile.num_patches, tensor.shape)
                             names = [op.name for op in prog.operators]
+                            self.circle_operator_counts[
+                                f"{quantized}/{spatial}/{granularity}/{path.name}"
+                            ] = dict(Counter(names))
                             # Mask add is the only attention-core ADD with a
                             # rank-4 score result. Residual/RoPE ADDs must stay.
                             mask_shape = (1, 1, 8, 8)
@@ -588,7 +661,7 @@ class TestGemma4VisionPatchCompaction(unittest.TestCase):
                                         observer = (
                                             model.vision_tower.encoder.wrapped.layers[
                                                 0
-                                            ].wrapped.self_attn.wrapped.obs_mask_add
+                                            ].wrapped.self_attn.wrapped.obs_logits
                                         )
                                         self.assertEqual(
                                             tensor.dtype, np.dtype("int16")

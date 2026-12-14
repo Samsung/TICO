@@ -29,6 +29,21 @@ import torch
 DEFAULT_GEMMA4_STATIC_VISION_PROFILE = "e2b_66x36_264"
 
 
+def has_gemma4_static_vision_profile(model_args: Mapping[str, Any]) -> bool:
+    """Return whether preparation declares fixed compact vision execution."""
+    vision = model_args.get("vision", {})
+    return vision.get("profile") is not None or all(
+        key in vision
+        for key in (
+            "visual_start_idx",
+            "num_visual_tokens",
+            "max_soft_tokens",
+            "patch_grid_height",
+            "patch_grid_width",
+        )
+    )
+
+
 @dataclass(frozen=True)
 class Gemma4StaticVisionProfile:
     """Describe one fixed Gemma4 image-to-text deployment profile.

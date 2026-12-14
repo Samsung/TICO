@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from typing import cast, Iterable, Optional, Tuple, TYPE_CHECKING
+from typing import cast, Optional, Tuple, TYPE_CHECKING
 
 import torch
 import torch.nn as nn
@@ -26,7 +26,11 @@ from tico.quantization.config.gemma4_attention import (
 )
 from tico.quantization.config.ptq import PTQConfig
 from tico.quantization.wrapq.mode import Mode
+from tico.quantization.wrapq.observers.base import ObserverBase
 from tico.quantization.wrapq.utils.utils import join_name
+from tico.quantization.wrapq.wrappers.gemma4.static_vision_profile import (
+    has_gemma4_static_vision_profile,
+)
 from tico.quantization.wrapq.wrappers.gemma4.utils import sdpa_logits_absmax
 from tico.quantization.wrapq.wrappers.ptq_wrapper import PTQWrapper
 from tico.quantization.wrapq.wrappers.quant_module_base import QuantModuleBase
@@ -44,6 +48,8 @@ class QuantGemma4VisionAttention(QuantModuleBase):
     projection, RMSNorm, multidimensional RoPE, mask addition, softmax, and the
     output projection explicit. This makes the module suitable for activation
     observation, fake-quantized PTQ simulation, and later static-shape export.
+    A configured static vision profile removes mask observers and the mask-add
+    grid; its softmax input uses the logits observer directly.
 
     Dynamic image preprocessing and mask construction should stay outside this
     wrapper. The wrapper expects already static tensors, especially a fixed patch
@@ -68,6 +74,20 @@ class QuantGemma4VisionAttention(QuantModuleBase):
         fp_attn = cast("Gemma4VisionAttention", fp_attn)
         super().__init__(qcfg, fp_name=fp_name)
         self.attn_options = get_gemma4_vision_attention_options(self.qcfg)
+        self._static_vision = has_gemma4_static_vision_profile(self.qcfg.model_args)
+        if self._static_vision:
+            for site in ("attn_mask", "mask_add"):
+                if site in self.qcfg.overrides:
+                    migration = (
+                        " Configure logits to control the softmax input grid."
+                        if site == "mask_add"
+                        else " Remove the mask override."
+                    )
+                    raise ValueError(
+                        f"Static Gemma4 vision has no active {site} observer."
+                        + migration
+                        + " Reprepare and recalibrate the static model."
+                    )
         # Both implementations use the established explicit observer layout.
         # Keep provenance separate from select_layout(), including on restore.
         self._attn_out_h_token_major = False
@@ -170,6 +190,12 @@ class QuantGemma4VisionAttention(QuantModuleBase):
 
     def __setstate__(self, state):
         super().__setstate__(state)
+        if "_static_vision" not in state:
+            if has_gemma4_static_vision_profile(self.qcfg.model_args):
+                raise RuntimeError(
+                    "Legacy static Gemma4 vision checkpoint: reprepare, recalibrate and regenerate the checkpoint."
+                )
+            self._static_vision = False
         # Full-module checkpoints pickled before the layout option existed
         # always ran the explicit graph.
         if "attn_options" not in state:
@@ -194,9 +220,17 @@ class QuantGemma4VisionAttention(QuantModuleBase):
     def get_extra_state(self):
         state = super().get_extra_state()
         state["attn_out_h_token_major"] = self._attn_out_h_token_major
+        state["vision_execution_contract"] = (
+            "static-mask-free-v1" if self._static_vision else "generic"
+        )
         return state
 
     def set_extra_state(self, state):
+        expected = "static-mask-free-v1" if self._static_vision else "generic"
+        if state.get("vision_execution_contract", "generic") != expected:
+            raise RuntimeError(
+                "Incompatible Gemma4 vision execution contract: reprepare, recalibrate and regenerate the checkpoint."
+            )
         super().set_extra_state(state)
         layout = (
             state["attn_out_h_token_major"]
@@ -417,13 +451,14 @@ class QuantGemma4VisionAttention(QuantModuleBase):
     ) -> Optional[torch.Tensor]:
         """Normalize an additive mask, with ``None`` meaning no masking.
 
-        Compact calibration retains the legacy zero-mask observation without
+        Generic calibration retains the zero-mask observation without
         applying or quantizing a mask. The expanded scalar preserves rank and
-        channel extents without allocating a quadratic tensor. Frozen deployment
+        channel extents without allocating a quadratic tensor. Static models
+        never observe masks. Frozen deployment
         never creates this calibration-only view.
         """
         if attention_mask is None:
-            if self._mode is Mode.CALIB:
+            if self._mode is Mode.CALIB and not self._static_vision:
                 self._fq(
                     torch.zeros((), device=device, dtype=dtype).expand(
                         batch_size, 1, q_len, k_len
@@ -510,9 +545,10 @@ class QuantGemma4VisionAttention(QuantModuleBase):
             logits_i = self._fq(logits_i * scale, self.obs_logits)
             if attention_mask is not None:
                 logits_i = logits_i + attention_mask
-            # Keep the established softmax-input grid: frozen logits and
-            # mask_add observers may have independent policies or overrides.
-            logits_i = self._fq(logits_i, self.obs_mask_add)
+            if not self._static_vision:
+                # Generic padded attention owns the mask-add grid. Static
+                # attention feeds the logits grid directly into softmax.
+                logits_i = self._fq(logits_i, self.obs_mask_add)
 
             attn_i = torch.softmax(logits_i, dim=-1, dtype=torch.float32).to(
                 query_states.dtype
@@ -666,6 +702,10 @@ class QuantGemma4VisionAttention(QuantModuleBase):
             Tuple ``(attn_output, attn_weights)`` following the Hugging Face
             vision attention contract.
         """
+        if self._static_vision and attention_mask is not None:
+            raise ValueError(
+                "Static Gemma4 vision attention is mask-free; compact processor padding at the vision model boundary."
+            )
         if position_embeddings is None:
             raise RuntimeError(
                 "Gemma4 vision attention requires ``position_embeddings=(cos, sin)``."
@@ -745,7 +785,7 @@ class QuantGemma4VisionAttention(QuantModuleBase):
         """Declare local observations delivered by this wrapper during forward."""
         return self._runtime_observation_sources()
 
-    def _all_observers(self) -> Iterable:
+    def _all_observers(self) -> tuple[ObserverBase, ...]:
         """Return only active observers, retaining dormant module attributes."""
         common = (
             self.obs_hidden,
@@ -770,7 +810,7 @@ class QuantGemma4VisionAttention(QuantModuleBase):
             # Scores and weights are internal to the SDPA operator: only the
             # logit range and the output grid are quantization state.
             return common + (self.obs_logits, self.obs_attn_out_h)
-        return common + (
+        unrolled: tuple[ObserverBase, ...] = (
             self.obs_attn_mask,
             self.obs_logits_raw,
             self.obs_scale,
@@ -781,3 +821,10 @@ class QuantGemma4VisionAttention(QuantModuleBase):
             self.obs_attn_weights,
             self.obs_attn_out_h,
         )
+        if self._static_vision:
+            unrolled = tuple(
+                obs
+                for obs in unrolled
+                if obs not in (self.obs_attn_mask, self.obs_mask_add)
+            )
+        return common + unrolled

@@ -12,10 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from contextlib import contextmanager
-from contextvars import ContextVar
 from copy import deepcopy
-from typing import Any, cast, Iterable, Iterator, Optional, TYPE_CHECKING
+from typing import cast, Iterable, Optional, TYPE_CHECKING
 
 import torch
 import torch.nn as nn
@@ -23,12 +21,16 @@ import torch.nn as nn
 from tico.quantization.config.ptq import PTQConfig
 from tico.quantization.wrapq.mode import Mode
 from tico.quantization.wrapq.utils.utils import join_name
+from tico.quantization.wrapq.wrappers.gemma4.static_vision_profile import (
+    has_gemma4_static_vision_profile,
+)
 from tico.quantization.wrapq.wrappers.llama.export_adapters import (
     register_fake_quant_meta_kernels_for_dynamic_export,
 )
 from tico.quantization.wrapq.wrappers.ptq_wrapper import PTQWrapper
 from tico.quantization.wrapq.wrappers.quant_module_base import (
     QuantModuleBase,
+    RuntimeObservationSource,
     StaticObservationSource,
 )
 from tico.quantization.wrapq.wrappers.registry import try_register
@@ -41,22 +43,13 @@ if TYPE_CHECKING:
     )
 
 
-# A call-scoped binding never becomes module/checkpoint state. The boundary
-# validates coordinates once; forward checks identity and mutation metadata.
-_static_execution: ContextVar[
-    Optional[tuple[object, torch.Tensor, torch.Tensor, int]]
-] = ContextVar("gemma4_static_vision_execution", default=None)
-
-
 @try_register("transformers.models.gemma4.modeling_gemma4.Gemma4VisionModel")
 class QuantGemma4VisionModel(QuantModuleBase):
     """PTQ wrapper for the Gemma4 vision model.
 
-    This wrapper supports two modes:
-    1. Runtime mode (forward): Supports dynamic tensor shapes and conditional branching
-       (config.standardize can be True or False). Not exportable.
-    2. Export mode (forward_export): Static tensor shapes with configuration-time
-       standardization selection. Exportable via torch.export.
+    Preparation declares either generic padded vision or fixed compact vision.
+    Eager forward preserves that declaration during calibration and inference;
+    forward_export specializes position-dependent tensors for torch.export.
 
     The vision model encodes image pixels into visual soft tokens through:
     - Patch embedder: Projects pixels to patch embeddings with position encoding
@@ -80,17 +73,7 @@ class QuantGemma4VisionModel(QuantModuleBase):
         self.module = fp_model
         self.config = fp_model.config
         self.static_vision_profile: Optional["Gemma4StaticVisionProfile"] = None
-        vision_args = self.qcfg.model_args.get("vision", {})
-        if vision_args.get("profile") is not None or all(
-            key in vision_args
-            for key in (
-                "visual_start_idx",
-                "num_visual_tokens",
-                "max_soft_tokens",
-                "patch_grid_height",
-                "patch_grid_width",
-            )
-        ):
+        if has_gemma4_static_vision_profile(self.qcfg.model_args):
             from tico.quantization.wrapq.wrappers.gemma4.static_vision_profile import (
                 build_gemma4_static_vision_profile,
                 canonicalize_gemma4_static_vision_model_args,
@@ -106,8 +89,10 @@ class QuantGemma4VisionModel(QuantModuleBase):
                 max_seq_len=int(static_vision_args["visual_start_idx"])
                 + int(static_vision_args["num_visual_tokens"]),
             )
-        self._static_vision_calibration_contract: Optional[dict[str, Any]] = None
-        self._vision_calibration_kind: Optional[str] = None
+        # This declaration is fixed at preparation time, independent of the
+        # calibration samples and text fusion layout used by an eager caller.
+        self._vision_execution_contract = self._configured_execution_contract()
+        self._static_vision_calibrated = False
 
         # Wrap submodules with PTQWrapper
         # Note: These will use specialized wrappers (QuantGemma4VisionPatchEmbedder,
@@ -160,84 +145,152 @@ class QuantGemma4VisionModel(QuantModuleBase):
             self._make_obs("std_scale") if self.config.standardize else None
         )
 
+    def _configured_execution_contract(self):
+        profile = getattr(self, "static_vision_profile", None)
+        if profile is None:
+            return None
+        return {
+            "version": 1,
+            "execution": "compact_mask_free",
+            "profile": profile.to_manifest(),
+        }
+
+    def _validate_execution_contract(self) -> None:
+        if (
+            getattr(self, "_vision_execution_contract", None)
+            != self._configured_execution_contract()
+        ):
+            raise RuntimeError(
+                "Incompatible Gemma4 static vision quantization contract. "
+                "Reprepare, recalibrate and regenerate the checkpoint with the configured "
+                "static profile; legacy static checkpoints cannot be reused."
+            )
+        if self.static_vision_profile is not None and not isinstance(
+            getattr(self, "_static_vision_calibrated", None), bool
+        ):
+            raise RuntimeError(
+                "Corrupt Gemma4 static vision calibration readiness; reprepare and recalibrate."
+            )
+
     def get_extra_state(self):
+        self._validate_execution_contract()
         state = super().get_extra_state()
-        state["static_vision_calibration_contract"] = deepcopy(
-            getattr(self, "_static_vision_calibration_contract", None)
-        )
-        state["vision_calibration_kind"] = getattr(
-            self, "_vision_calibration_kind", None
-        )
+        if self.static_vision_profile is not None:
+            state["vision_execution_contract"] = deepcopy(
+                self._vision_execution_contract
+            )
+            state["static_vision_calibrated"] = self._static_vision_calibrated
         return state
 
     def set_extra_state(self, state):
-        super().set_extra_state(state)
-        self._static_vision_calibration_contract = deepcopy(
-            state.get("static_vision_calibration_contract")
+        if not isinstance(state, dict):
+            raise RuntimeError(
+                "Corrupt Gemma4 vision checkpoint state; reprepare and recalibrate."
+            )
+        expected = self._configured_execution_contract()
+        contract = state.get("vision_execution_contract")
+        # Existing generic checkpoints retain their original observer contract.
+        # Old static checkpoints must never be interpreted as a generic model.
+        legacy_static = (
+            state.get("static_vision_calibration_contract") is not None
+            or state.get("vision_calibration_kind") == "compact"
         )
-        self._vision_calibration_kind = state.get(
-            "vision_calibration_kind",
-            "compact" if self._static_vision_calibration_contract else "generic",
-        )
-        if self._vision_calibration_kind is not None and (
-            not isinstance(self._vision_calibration_kind, str)
-            or self._vision_calibration_kind not in ("generic", "compact")
-        ):
-            raise RuntimeError("Corrupt Gemma4 vision calibration execution kind.")
-        if (
-            self._vision_calibration_kind == "generic"
-            and self._static_vision_calibration_contract is not None
+        if contract != expected or legacy_static:
+            raise RuntimeError(
+                "Incompatible Gemma4 static vision quantization contract. "
+                "Reprepare, recalibrate and regenerate the checkpoint; legacy static "
+                "checkpoints and generic/static contract switching are unsupported."
+            )
+        if expected is not None and not isinstance(
+            state.get("static_vision_calibrated"), bool
         ):
             raise RuntimeError(
-                "Generic vision calibration cannot have compact provenance."
+                "Corrupt Gemma4 static vision calibration readiness; reprepare and recalibrate."
             )
+        super().set_extra_state(state)
+        self._vision_execution_contract = deepcopy(contract)
+        self._static_vision_calibrated = state.get("static_vision_calibrated", False)
 
-    @contextmanager
-    def static_execution(
+    def __setstate__(self, state):
+        super().__setstate__(state)
+        if "static_vision_profile" not in state:
+            if has_gemma4_static_vision_profile(self.qcfg.model_args):
+                raise RuntimeError(
+                    "Legacy Gemma4 static vision checkpoint. Reprepare, recalibrate "
+                    "and regenerate the checkpoint with the configured static profile."
+                )
+            # Generic whole-module checkpoints predate static profile metadata.
+            # Their padded execution and frozen observer grids are unchanged.
+            self.static_vision_profile = None
+        self._validate_execution_contract()
+
+    def _load_from_state_dict(
         self,
-        pixel_values: torch.Tensor,
-        pixel_position_ids: torch.Tensor,
-        *,
-        device: Optional[torch.device | str] = None,
-    ) -> Iterator[tuple[torch.Tensor, torch.Tensor]]:
-        """Validate once before transfer and bind an explicit static call.
+        state_dict,
+        prefix,
+        local_metadata,
+        strict,
+        missing_keys,
+        unexpected_keys,
+        error_msgs,
+    ):
+        if (
+            self.static_vision_profile is not None
+            and prefix + "_extra_state" not in state_dict
+        ):
+            raise RuntimeError(
+                "Missing Gemma4 static vision quantization contract; reprepare, recalibrate and regenerate the checkpoint."
+            )
+        super()._load_from_state_dict(
+            state_dict,
+            prefix,
+            local_metadata,
+            strict,
+            missing_keys,
+            unexpected_keys,
+            error_msgs,
+        )
 
-        Generic eager image/video calls do not enter this scope and retain
-        HF's variable-geometry padded behavior with any configured profile.
-        """
-        profile = getattr(self, "static_vision_profile", None)
-        if profile is None:
-            raise ValueError("Static vision execution requires a configured profile.")
-        self.require_static_compact_calibration(profile)
-        pixels, positions = profile.compact_inputs(pixel_values, pixel_position_ids)
-        if device is not None:
-            pixels, positions = pixels.to(device), positions.to(device)
-        try:
-            version = positions._version
-        except RuntimeError:
-            # Inference tensors lack mutation counters; own a normal tensor.
-            with torch.inference_mode(False):
-                positions = positions.clone()
-            version = positions._version
-        token = _static_execution.set((self, pixels, positions, version))
-        try:
-            yield pixels, positions
-        finally:
-            _static_execution.reset(token)
+    def _validate_loaded_state(self) -> None:
+        self._validate_execution_contract()
+
+    def _requires_runtime_vision_statistics(self) -> bool:
+        return any(
+            isinstance(source, RuntimeObservationSource)
+            and source.observer.collection_required
+            for module in self.modules()
+            if isinstance(module, QuantModuleBase)
+            for source in module.observation_sources()
+        )
+
+    def _validate_freeze(self, plan, available: set[str]) -> None:
+        self._validate_execution_contract()
+        if (
+            self.static_vision_profile is not None
+            and "required" in available
+            and not self._static_vision_calibrated
+            and self._requires_runtime_vision_statistics()
+        ):
+            raise RuntimeError(
+                "Static Gemma4 vision requires a completed compact calibration sample; reprepare and recalibrate."
+            )
 
     def require_static_compact_calibration(
         self, profile: "Gemma4StaticVisionProfile"
     ) -> None:
-        """Reject frozen grids collected with a different vision graph contract."""
+        """Validate the model declaration and readiness before static export."""
+        self._validate_execution_contract()
+        if self.static_vision_profile != profile:
+            raise RuntimeError(
+                "Static vision export requires the profile configured at model preparation; reprepare and recalibrate for this profile."
+            )
         if (
             self._mode is Mode.QUANT
-            and getattr(self, "_static_vision_calibration_contract", None)
-            != profile.to_manifest()
+            and not self._static_vision_calibrated
+            and self._requires_runtime_vision_statistics()
         ):
             raise RuntimeError(
-                "Gemma4 compact static vision export requires fresh compact "
-                "calibration for this profile; legacy padded checkpoint qparams "
-                "cannot be reused. Reprepare and recalibrate the float model."
+                "Gemma4 static vision requires fresh compact calibration; reprepare, recalibrate and regenerate the checkpoint."
             )
 
     def observation_sources(self):
@@ -262,8 +315,8 @@ class QuantGemma4VisionModel(QuantModuleBase):
 
     def _prepare_calibration(self) -> None:
         """Capture standardization constants after the common observer reset."""
-        self._static_vision_calibration_contract = None
-        self._vision_calibration_kind = None
+        self._validate_execution_contract()
+        self._static_vision_calibrated = False
         # Collect std_bias and std_scale statistics if standardize is enabled
         if (
             self.config.standardize
@@ -285,16 +338,15 @@ class QuantGemma4VisionModel(QuantModuleBase):
         - Dynamic output_length computation from pixel_values shape
         - Conditional standardization based on config.standardize
 
-        Generic eager calls preserve HF's padded variable-geometry behavior.
-        Explicit ``static_execution`` calls consume inputs already validated
-        and compacted at their host boundary.
+        A configured static profile validates and compacts every image/frame at
+        this external eager boundary. Models without a profile retain HF's
+        padded variable-geometry computation.
 
         This method is NOT exportable via torch.export due to dynamic operations.
         Use forward_export() for export.
 
         Args:
-            pixel_values: Image pixels with shape (batch, channels, height, width)
-                or list of (1, channels, height, width) for variable sizes.
+            pixel_values: Patch values with shape (images, patches, patch_vector_size).
             pixel_position_ids: Patch positions with shape (batch_size, max_patches, 2).
                 Padding patches are indicated by (-1, -1).
             **kwargs: Additional arguments passed to encoder.
@@ -304,37 +356,56 @@ class QuantGemma4VisionModel(QuantModuleBase):
         """
         from transformers.models.gemma4.modeling_gemma4 import BaseModelOutputWithPast
 
-        binding = _static_execution.get()
-        calibration_profile = None
-        if binding is not None and binding[0] is self:
+        self._validate_execution_contract()
+        profile = self.static_vision_profile
+        if profile is not None:
+            self.require_static_compact_calibration(profile)
+            self.require_entry_available()
+            if self._mode is Mode.QUANT:
+                self.require_capability("required")
             if (
-                pixel_values is not binding[1]
-                or pixel_position_ids is not binding[2]
-                or pixel_position_ids._version != binding[3]
-            ):
-                raise ValueError("Static vision inputs changed after host validation.")
-            calibration_profile = self.static_vision_profile
-            assert calibration_profile is not None
-            if tuple(pixel_values.shape) != (
-                1,
-                calibration_profile.graph_num_patches,
-                calibration_profile.patch_vector_size,
+                not isinstance(pixel_values, torch.Tensor)
+                or pixel_values.ndim != 3
+                or pixel_values.shape[0] < 1
             ):
                 raise ValueError(
-                    "Static vision pixel_values shape changed after validation."
+                    "Static Gemma4 vision expects pixel_values with shape (images, patches, patch_vector_size). Use static preprocessing for each image/frame."
                 )
+            if (
+                not isinstance(pixel_position_ids, torch.Tensor)
+                or pixel_position_ids.ndim != 3
+                or pixel_position_ids.shape[0] != pixel_values.shape[0]
+            ):
+                raise ValueError(
+                    "Static Gemma4 vision requires canonical pixel_position_ids for every image/frame."
+                )
+            # Validate the entire external batch before any observer collects.
+            # Each image/frame then uses the same batch-size-one compact graph.
+            compact_inputs = [
+                profile.compact_inputs(
+                    pixel_values[i : i + 1], pixel_position_ids[i : i + 1]
+                )
+                for i in range(pixel_values.shape[0])
+            ]
+            outputs = [
+                self._forward_vision(
+                    pixels, positions, compact=True, **kwargs
+                ).last_hidden_state
+                for pixels, positions in compact_inputs
+            ]
+            if self._mode is Mode.CALIB:
+                self._static_vision_calibrated = True
+            return BaseModelOutputWithPast(
+                last_hidden_state=cast(torch.FloatTensor, torch.cat(outputs, dim=0))
+            )
+        return self._forward_vision(
+            pixel_values, pixel_position_ids, compact=False, **kwargs
+        )
 
-        if self._mode is Mode.CALIB:
-            kind = "compact" if calibration_profile is not None else "generic"
-            previous = getattr(self, "_vision_calibration_kind", "generic")
-            if previous is not None and previous != kind:
-                raise RuntimeError(
-                    "Cannot mix generic and compact vision calibration statistics; "
-                    "enable_calibration() before starting a different execution path."
-                )
-            self._vision_calibration_kind = kind
-            if kind == "generic":
-                self._static_vision_calibration_contract = None
+    def _forward_vision(
+        self, pixel_values, pixel_position_ids, *, compact: bool, **kwargs
+    ):
+        from transformers.models.gemma4.modeling_gemma4 import BaseModelOutputWithPast
 
         # Compute output_length dynamically
         pooling_kernel_size = self.config.pooling_kernel_size
@@ -354,7 +425,7 @@ class QuantGemma4VisionModel(QuantModuleBase):
         output = self.encoder(
             inputs_embeds=inputs_embeds,
             attention_mask=(
-                None if calibration_profile is not None else ~padding_positions
+                None if compact else ~padding_positions
             ),  # None is established by the static host geometry contract.
             pixel_position_ids=pixel_position_ids,
             **kwargs,
@@ -398,8 +469,6 @@ class QuantGemma4VisionModel(QuantModuleBase):
         # Quantize output
         hidden_states = self._fq(hidden_states, self.obs_last_hidden_state)
 
-        if self._mode is Mode.CALIB and calibration_profile is not None:
-            self._static_vision_calibration_contract = calibration_profile.to_manifest()
         return BaseModelOutputWithPast(
             last_hidden_state=cast(torch.FloatTensor, hidden_states)
         )

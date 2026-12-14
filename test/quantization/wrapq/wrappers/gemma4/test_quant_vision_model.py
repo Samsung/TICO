@@ -152,8 +152,8 @@ class TestQuantGemma4VisionModel(unittest.TestCase):
         pixels = torch.rand(1, profile.graph_num_patches, profile.patch_vector_size)
         positions = profile.build_image_position_ids(compact=True)
         model.enable_calibration()
-        with torch.no_grad(), model.static_execution(pixels, positions) as compact:
-            model(*compact)
+        with torch.no_grad():
+            model(pixels, positions)
         model.freeze_qparams()
         model.require_static_compact_calibration(profile)
         checkpoint = io.BytesIO()
@@ -168,44 +168,24 @@ class TestQuantGemma4VisionModel(unittest.TestCase):
         self.assertEqual(loaded._mode, Mode.QUANT)
 
         legacy = deepcopy(state)
-        legacy["_extra_state"].pop("static_vision_calibration_contract")
-        loaded.load_state_dict(legacy)
-        with self.assertRaisesRegex(RuntimeError, "fresh compact calibration"):
-            loaded.require_static_compact_calibration(profile)
-        with torch.no_grad():
-            self.assertTrue(
-                torch.isfinite(loaded(pixels, positions).last_hidden_state).all()
-            )
-        with self.assertRaisesRegex(RuntimeError, "fresh compact calibration"):
-            with loaded.static_execution(pixels, positions):
-                pass
-        with self.assertRaisesRegex(RuntimeError, "fresh compact calibration"):
-            loaded.as_export_module(
-                pixel_position_ids=positions, static_profile=profile
-            )
-        with self.assertRaisesRegex(RuntimeError, "fresh compact calibration"):
-            loaded.as_export_module(pixel_position_ids=positions)
+        legacy["_extra_state"].pop("vision_execution_contract")
+        with self.assertRaisesRegex(
+            RuntimeError, "Reprepare, recalibrate and regenerate"
+        ):
+            loaded.load_state_dict(legacy)
         loaded.load_state_dict(state)
         loaded.enable_calibration()
-        self.assertIsNone(loaded._static_vision_calibration_contract)
+        self.assertFalse(loaded._static_vision_calibrated)
         padded_pixels = torch.cat((pixels, torch.zeros_like(pixels)), dim=1)
-        with (
-            torch.no_grad(),
-            loaded.static_execution(
-                padded_pixels, profile.build_image_position_ids()
-            ) as compact,
-        ):
-            loaded(*compact)
-        self.assertEqual(
-            loaded._static_vision_calibration_contract, profile.to_manifest()
-        )
+        with torch.no_grad():
+            loaded(padded_pixels, profile.build_image_position_ids())
+        self.assertTrue(loaded._static_vision_calibrated)
         loaded.enable_calibration()
         invalid_positions = profile.build_image_position_ids()
         invalid_positions[:, 0] = -1
         with self.assertRaisesRegex(ValueError, "does not match"):
-            with loaded.static_execution(padded_pixels, invalid_positions):
-                self.fail("Invalid coordinates entered static execution.")
-        self.assertIsNone(loaded._static_vision_calibration_contract)
+            loaded(padded_pixels, invalid_positions)
+        self.assertFalse(loaded._static_vision_calibrated)
 
     def test_00_prepare_wraps_vision_model_when_registered(self):
         """Check that registry-based prepare wraps Gemma4VisionModel."""

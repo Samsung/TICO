@@ -12,9 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""A configured deployment profile must not specialize ordinary eager calls."""
+"""Generic and static models preserve independent vision and text contracts."""
 
 import copy
+import io
 import unittest
 from typing import cast
 
@@ -69,7 +70,7 @@ def _positions(profile, height, width, batch=1):
 
 @unittest.skipUnless(_has_gemma4(), "transformers Gemma4 is unavailable")
 class TestStaticProfileGenericForward(unittest.TestCase):
-    """Use one configured static profile for every generic regression case."""
+    """Compare generic padded vision with fixed compact model execution."""
 
     def setUp(self):
         rng = torch.get_rng_state()
@@ -101,7 +102,7 @@ class TestStaticProfileGenericForward(unittest.TestCase):
         self.addCleanup(handle.remove)
         return captured
 
-    def test_canonical_padded_geometry_stays_padded(self):
+    def test_canonical_padded_geometry_is_compacted(self):
         baseline, configured = self._vision()
         observed = self._capture_encoder_inputs(configured)
         pixels = torch.rand(1, self.profile.num_patches, self.profile.patch_vector_size)
@@ -109,22 +110,22 @@ class TestStaticProfileGenericForward(unittest.TestCase):
         with torch.no_grad():
             expected = baseline(pixels, positions).last_hidden_state
             actual = configured(pixels, positions).last_hidden_state
-        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
-        self.assertEqual(observed, [(1, self.profile.num_patches, 32)])
+        torch.testing.assert_close(actual, expected, atol=2e-5, rtol=2e-5)
+        self.assertEqual(observed, [(1, self.profile.graph_num_patches, 32)])
 
-    def test_different_geometry_with_same_patch_count_remains_generic(self):
+    def test_only_generic_model_accepts_variable_geometry(self):
         baseline, configured = self._vision()
-        observed = self._capture_encoder_inputs(configured)
         pixels = torch.rand(1, self.profile.num_patches, self.profile.patch_vector_size)
-        # Same valid count as the profile, but a different aspect ratio.
         positions = _positions(self.profile, 2, 8)
         with torch.no_grad():
             expected = baseline(pixels, positions).last_hidden_state
-            actual = configured(pixels, positions).last_hidden_state
-        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
-        self.assertEqual(observed, [(1, self.profile.num_patches, 32)])
+        self.assertTrue(torch.isfinite(expected).all())
+        with self.assertRaisesRegex(
+            ValueError, "does not match Gemma4 static vision profile"
+        ):
+            configured(pixels, positions)
 
-    def test_batch_two_keeps_generic_vision_batch(self):
+    def test_multiple_images_use_independent_compact_batches(self):
         baseline, configured = self._vision()
         observed = self._capture_encoder_inputs(configured)
         pixels = torch.rand(2, self.profile.num_patches, self.profile.patch_vector_size)
@@ -132,38 +133,114 @@ class TestStaticProfileGenericForward(unittest.TestCase):
         with torch.no_grad():
             expected = baseline(pixels, positions).last_hidden_state
             actual = configured(pixels, positions).last_hidden_state
-        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
-        self.assertEqual(observed, [(2, self.profile.num_patches, 32)])
+        torch.testing.assert_close(actual, expected, atol=2e-5, rtol=2e-5)
+        self.assertEqual(observed, [(1, self.profile.graph_num_patches, 32)] * 2)
         self.assertEqual(actual.shape, (2 * self.profile.num_visual_tokens, 32))
 
-    def test_legacy_qparams_allow_generic_forward_and_reject_static_export(self):
-        _, configured = self._vision()
+    def test_generic_checkpoint_compatibility_and_static_rejection(self):
+        baseline, configured = self._vision()
         pixels = torch.rand(1, self.profile.num_patches, self.profile.patch_vector_size)
         positions = self.profile.build_image_position_ids()
-        configured.enable_calibration()
+        baseline.enable_calibration()
         with torch.no_grad():
-            configured(pixels, positions)
-        self.assertIsNone(configured._static_vision_calibration_contract)
-        configured.freeze_qparams()
-        state = copy.deepcopy(configured.state_dict())
-        # A legacy checkpoint has frozen grids without compact provenance.
-        state["_extra_state"].pop("static_vision_calibration_contract", None)
-        state["_extra_state"].pop("vision_calibration_kind", None)
-        _, restored = self._vision()
+            baseline(pixels, positions)
+        baseline.freeze_qparams()
+        state = copy.deepcopy(baseline.state_dict())
+        # Previous generic state did include these nullable path markers.
+        state["_extra_state"]["static_vision_calibration_contract"] = None
+        state["_extra_state"]["vision_calibration_kind"] = "generic"
+        restored, _ = self._vision()
         restored.load_state_dict(state)
-        observed = self._capture_encoder_inputs(restored)
         with torch.no_grad():
-            expected = configured(pixels, positions).last_hidden_state
+            torch.testing.assert_close(
+                restored(pixels, positions).last_hidden_state,
+                baseline(pixels, positions).last_hidden_state,
+                atol=0,
+                rtol=0,
+            )
+        with self.assertRaisesRegex(
+            RuntimeError, "Reprepare, recalibrate and regenerate"
+        ):
+            configured.load_state_dict(state)
+
+    def test_frozen_legacy_generic_whole_module_preserves_output_and_qparams(self):
+        from tico.quantization.wrapq.lifecycle import validate_frozen_model
+
+        baseline, _ = self._vision()
+        pixels = torch.rand(1, self.profile.num_patches, self.profile.patch_vector_size)
+        positions = _positions(self.profile, 2, 8)
+        baseline.enable_calibration()
+        with torch.no_grad():
+            baseline(pixels, positions)
+        baseline.freeze_qparams()
+        with torch.no_grad():
+            expected = baseline(pixels, positions).last_hidden_state
+        frozen = {
+            name: observer.require_frozen()
+            for name, observer in baseline.named_observers()
+        }
+        # Before static vision support, generic whole-module snapshots had none
+        # of these wrapper metadata fields. Their existing qparams stay intact.
+        for attribute in (
+            "static_vision_profile",
+            "_vision_execution_contract",
+            "_static_vision_calibrated",
+        ):
+            delattr(baseline, attribute)
+        for module in baseline.modules():
+            if hasattr(module, "_static_vision"):
+                delattr(module, "_static_vision")
+        checkpoint = io.BytesIO()
+        torch.save(baseline, checkpoint)
+        checkpoint.seek(0)
+        restored = torch.load(checkpoint, weights_only=False)
+        validate_frozen_model(restored)
+        self.assertIsNone(restored.static_vision_profile)
+        with torch.no_grad():
             actual = restored(pixels, positions).last_hidden_state
         torch.testing.assert_close(actual, expected, atol=0, rtol=0)
-        self.assertEqual(observed, [(1, self.profile.num_patches, 32)])
-        with self.assertRaisesRegex(RuntimeError, "fresh compact calibration"):
-            restored.as_export_module(
-                pixel_position_ids=self.profile.build_image_position_ids(compact=True),
-                static_profile=self.profile,
-            )
+        observers = dict(restored.named_observers())
+        self.assertEqual(set(observers), set(frozen))
+        for name, expected_state in frozen.items():
+            actual_state = observers[name].require_frozen()
+            for field in (
+                "kind",
+                "policy",
+                "provenance",
+                "locked",
+                "fake_quant_enabled",
+                "observed_shape",
+            ):
+                self.assertEqual(
+                    getattr(actual_state, field), getattr(expected_state, field)
+                )
+            for field in ("scale", "zero_point"):
+                expected_tensor = getattr(expected_state, field)
+                actual_tensor = getattr(actual_state, field)
+                if expected_tensor is None:
+                    self.assertIsNone(actual_tensor)
+                else:
+                    torch.testing.assert_close(
+                        actual_tensor, expected_tensor, atol=0, rtol=0
+                    )
 
-    def test_video_frames_and_text_only_use_generic_forward(self):
+    def test_legacy_static_without_profile_metadata_is_rejected(self):
+        _, configured = self._vision()
+        for attribute in (
+            "static_vision_profile",
+            "_vision_execution_contract",
+            "_static_vision_calibrated",
+        ):
+            delattr(configured, attribute)
+        checkpoint = io.BytesIO()
+        torch.save(configured, checkpoint)
+        checkpoint.seek(0)
+        with self.assertRaisesRegex(
+            RuntimeError, "Reprepare, recalibrate and regenerate"
+        ):
+            torch.load(checkpoint, weights_only=False)
+
+    def test_video_frames_use_compact_vision_and_text_only_is_unchanged(self):
         from transformers.models.gemma4.modeling_gemma4 import (
             Gemma4ForConditionalGeneration,
         )
@@ -202,13 +279,17 @@ class TestStaticProfileGenericForward(unittest.TestCase):
             )
             expected = baseline(**kwargs).logits
             actual = configured(**kwargs).logits
-            torch.testing.assert_close(actual, expected, atol=0, rtol=0)
-            self.assertEqual(observed, [(frames, self.profile.num_patches, 32)])
+            torch.testing.assert_close(actual, expected, atol=2e-5, rtol=2e-5)
+            self.assertEqual(
+                observed, [(1, self.profile.graph_num_patches, 32)] * frames
+            )
             text_ids = torch.tensor([[2, 5, 6]])
             expected_text = baseline(input_ids=text_ids, use_cache=False).logits
             actual_text = configured(input_ids=text_ids, use_cache=False).logits
             torch.testing.assert_close(actual_text, expected_text, atol=0, rtol=0)
-            self.assertEqual(observed, [(frames, self.profile.num_patches, 32)])
+            self.assertEqual(
+                observed, [(1, self.profile.graph_num_patches, 32)] * frames
+            )
 
 
 if __name__ == "__main__":

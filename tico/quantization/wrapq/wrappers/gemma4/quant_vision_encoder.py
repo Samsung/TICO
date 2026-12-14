@@ -24,6 +24,9 @@ from tico.quantization.wrapq.utils.utils import join_name
 from tico.quantization.wrapq.wrappers.gemma4.export_adapters import (
     Gemma4VisionEncoderPrefillExportAdapter,
 )
+from tico.quantization.wrapq.wrappers.gemma4.static_vision_profile import (
+    has_gemma4_static_vision_profile,
+)
 from tico.quantization.wrapq.wrappers.ptq_wrapper import PTQWrapper
 from tico.quantization.wrapq.wrappers.quant_module_base import QuantModuleBase
 from tico.quantization.wrapq.wrappers.registry import try_register
@@ -53,6 +56,8 @@ class QuantGemma4VisionEncoder(QuantModuleBase):
     layers a ``(B, S)`` keep vector instead of the 4-D additive mask. Padding
     is then excluded per key only: valid patches are unchanged, while padding
     query rows attend the valid keys and remain outputs that no consumer reads.
+    With a static vision profile, the model boundary supplies compact inputs and
+    this encoder accepts no mask or active mask observer.
     """
 
     cos_table: torch.Tensor
@@ -71,6 +76,11 @@ class QuantGemma4VisionEncoder(QuantModuleBase):
     ):
         fp_encoder = cast("Gemma4VisionEncoder", fp_encoder)
         super().__init__(qcfg, fp_name=fp_name)
+        self._static_vision = has_gemma4_static_vision_profile(self.qcfg.model_args)
+        if self._static_vision and "attention_mask" in self.qcfg.overrides:
+            raise ValueError(
+                "Static Gemma4 vision has no active attention_mask observer. Remove the override and reprepare and recalibrate."
+            )
         self.module = fp_encoder
         self.config = fp_encoder.config
         self.rotary_emb = fp_encoder.rotary_emb
@@ -94,6 +104,30 @@ class QuantGemma4VisionEncoder(QuantModuleBase):
 
         # Register RoPE tables for `forward`
         self._register_rope_tables()
+
+    def __setstate__(self, state):
+        super().__setstate__(state)
+        if "_static_vision" not in state:
+            if has_gemma4_static_vision_profile(self.qcfg.model_args):
+                raise RuntimeError(
+                    "Legacy static Gemma4 vision checkpoint: reprepare, recalibrate and regenerate the checkpoint."
+                )
+            self._static_vision = False
+
+    def get_extra_state(self):
+        state = super().get_extra_state()
+        state["vision_execution_contract"] = (
+            "static-mask-free-v1" if self._static_vision else "generic"
+        )
+        return state
+
+    def set_extra_state(self, state):
+        expected = "static-mask-free-v1" if self._static_vision else "generic"
+        if state.get("vision_execution_contract", "generic") != expected:
+            raise RuntimeError(
+                "Incompatible Gemma4 vision execution contract: reprepare, recalibrate and regenerate the checkpoint."
+            )
+        super().set_extra_state(state)
 
     def _register_rope_tables(self) -> None:
         """Precompute sin/cos lookup tables for ALL possible position ID values.
@@ -247,6 +281,10 @@ class QuantGemma4VisionEncoder(QuantModuleBase):
         """
         # Compute position_embeddings dynamically from lookup tables using
         # the actual pixel_position_ids for this batch.
+        if self._static_vision and attention_mask is not None:
+            raise ValueError(
+                "Static Gemma4 vision encoder is mask-free; compact processor padding at the vision model boundary."
+            )
         if pixel_position_ids is None:
             raise ValueError("Gemma4 vision encoder requires pixel_position_ids.")
         cos, sin = self._gather_position_embeddings(
@@ -259,8 +297,12 @@ class QuantGemma4VisionEncoder(QuantModuleBase):
         position_embeddings = (cos, sin)
 
         if attention_mask is None:
-            if self._mode is Mode.CALIB and not self.uses_sdpa_attention():
-                # Retain #1191's compact calibration statistics and ownership.
+            if (
+                self._mode is Mode.CALIB
+                and not self._static_vision
+                and not self.uses_sdpa_attention()
+            ):
+                # Preserve generic unmasked calibration observer readiness.
                 # This view is observation-only, never a deployment operand.
                 batch_size, seq_len, _ = inputs_embeds.shape
                 self._fq(
@@ -400,6 +442,10 @@ class QuantGemma4VisionEncoder(QuantModuleBase):
         template_dtype = next(self.module.parameters()).dtype
         if pixel_position_ids is None:
             raise ValueError("Gemma4 vision encoder requires pixel_position_ids.")
+        if self._static_vision and self._make_key_valid(pixel_position_ids) is not None:
+            raise ValueError(
+                "Static Gemma4 vision encoder export requires compact positions without padding."
+            )
         cos, sin = self._gather_position_embeddings(
             pixel_position_ids,
             dtype=template_dtype,
@@ -433,7 +479,7 @@ class QuantGemma4VisionEncoder(QuantModuleBase):
     def _all_observers(self) -> tuple[ObserverBase, ...]:
         """Return observers owned directly by this wrapper."""
         observers = [self.obs_act_in]
-        if not self.uses_sdpa_attention():
+        if not self._static_vision and not self.uses_sdpa_attention():
             # The fused operator takes a raw keep vector, not a quantized mask.
             observers.append(self.obs_attention_mask)
         observers += [

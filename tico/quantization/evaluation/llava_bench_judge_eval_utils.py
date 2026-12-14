@@ -367,6 +367,28 @@ def _resize_image_if_needed(
     visual placeholders are expanded. Directly resizing PIL-like image objects
     guarantees that the image grid reflects the requested static context budget.
     """
+    profile = getattr(processor, "static_vision_profile", None)
+    if profile is not None:
+        area = profile.image_height * profile.image_width
+        if (
+            (
+                config.resized_height is not None
+                and config.resized_height != profile.image_height
+            )
+            or (
+                config.resized_width is not None
+                and config.resized_width != profile.image_width
+            )
+            or (config.image_min_pixels is not None and config.image_min_pixels > area)
+            or (config.image_max_pixels is not None and config.image_max_pixels < area)
+        ):
+            raise ValueError(
+                "LLaVA-Bench image sizing conflicts with the Gemma4 static vision profile; "
+                "remove benchmark resize/pixel overrides and use the profile geometry."
+            )
+        # The common profile processor performs the sole resize. A benchmark
+        # pixel-budget resize here would change the pixels a second time.
+        return image
     max_pixels = _effective_image_max_pixels(config)
     if (
         max_pixels is None

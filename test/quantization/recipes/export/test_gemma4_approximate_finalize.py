@@ -131,16 +131,12 @@ def _make_quantized_model(*, ple=False, activation_dtype=None):
     pixels = torch.randn(1, profile.num_patches, profile.patch_vector_size)
     positions = profile.build_image_position_ids()
     with torch.no_grad():
-        with vision.static_execution(pixels, positions) as (
-            static_pixels,
-            static_positions,
-        ):
-            model(
-                input_ids=ids,
-                pixel_values=static_pixels,
-                image_position_ids=static_positions,
-                use_cache=True,
-            )
+        model(
+            input_ids=ids,
+            pixel_values=pixels,
+            image_position_ids=positions,
+            use_cache=True,
+        )
         external = torch.randn(1, 10, 16)
         text(
             inputs_embeds=external,

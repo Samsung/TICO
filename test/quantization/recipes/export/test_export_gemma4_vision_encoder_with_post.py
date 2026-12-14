@@ -55,7 +55,7 @@ except ModuleNotFoundError:
 def _profile():
     """One valid pooled token and one padded pooled slot exercise finalization."""
     return Gemma4StaticVisionProfile(
-        name="tiny_padded",
+        name="custom",
         visual_start_idx=0,
         num_visual_tokens=1,
         max_soft_tokens=2,
@@ -98,21 +98,25 @@ class TestGemma4VisionEncoderWithPostExport(unittest.TestCase):
     def _build_compact(self, *, quantized, spatial_pooling):
         """Collect deployment statistics on compact inputs before static export."""
         torch.manual_seed(17)
-        model = encoder_test.TinyVisionOwner().eval()
         profile = _profile()
-        model.vision_tower.config.default_output_length = profile.max_soft_tokens
-        model.vision_tower.static_vision_profile = profile
+        model = encoder_test.TinyVisionOwner(
+            qcfg=make_affine_ptq_config(
+                dtype=DType.int(16),
+                model_args={
+                    "vision": {
+                        key: value
+                        for key, value in profile.to_vision_model_args().items()
+                        if key != "profile"
+                    }
+                },
+            )
+        ).eval()
         pixels = torch.rand(1, profile.graph_num_patches, profile.patch_vector_size)
         positions = profile.build_image_position_ids(compact=True)
         if quantized:
             model.enable_calibration()
-            with (
-                torch.no_grad(),
-                model.vision_tower.static_execution(
-                    pixels, positions
-                ) as compact_inputs,
-            ):
-                model(*compact_inputs)
+            with torch.no_grad():
+                model(pixels, positions)
             model.freeze_qparams()
         bundle = build_gemma4_vision_split_export_bundle(
             model,

@@ -1226,29 +1226,26 @@ per type; per-layer stages retain independent mask operands and may mix layouts
 within a type.
 
 `model_args.vision.attention.layout: sdpa` selects the operator for the vision
-encoder. Vision attention is bidirectional, so padding is the only mask: the
-encoder hands its layers a `(B, S)` keep vector instead of the additive
-`(B, 1, S, S)` mask, and `obs_attention_mask` is unused. The compact fixed-geometry
-static path has no padding and omits `key_valid`. Compact unrolled attention
-also uses no mask. It retains both `obs_logits` and `obs_mask_add` quantization
-boundaries for existing checkpoints and explicit overrides. Mask observers are
-visited only during compact calibration for lifecycle compatibility; they
-produce no compact inference/export operations. See the
-[mask-free attention contract](../recipes/export/gemma4_artifacts.md#mask-free-attention-and-frozen-grids). Generic padded static adapters
-can still bake a constant keep vector. Padding keys are excluded for every
-query in the padded eager path; padding query rows still attend the valid keys,
-which only changes outputs that no
-consumer reads.
+encoder. Generic padded attention passes a `(B, S)` keep vector instead of the
+additive `(B, 1, S, S)` mask. Static vision has no invalid patches, so both SDPA
+and unrolled attention omit masks. Static unrolled attention also omits
+`obs_mask_add`: `obs_logits` owns its softmax input grid. Static mask observers
+and `obs_mask_add` are dormant and excluded from collection, readiness, freeze
+and export; no synthetic zero-mask observations remain. Explicit overrides at
+inactive static sites raise with migration guidance. Generic observers and
+masked execution retain their original behavior. See the
+[mask-free attention contract](../recipes/export/gemma4_artifacts.md#mask-free-attention-and-frozen-grids).
 
-A configured Gemma4 static vision profile does not select static execution for
-ordinary eager calls: those retain HF-compatible padded variable geometry,
-batches and video. Explicit static calibration/inference enters
-`QuantGemma4VisionModel.static_execution(...)`, which validates/compacts once
-before transfer and binds the exact input tensors for the scope. This temporary
-context is separate from checkpointed calibration provenance. Generic and compact
-vision observations cannot be mixed within one calibration cycle; reset with
-`enable_calibration()` before changing paths. See the
-[Gemma4 execution contract](../recipes/export/gemma4_artifacts.md#explicit-static-execution-and-host-validation).
+A configured Gemma4 static vision profile declares compact execution for every
+ordinary vision forward, calibration, eager image evaluation and export.
+Canonical padded or compact inputs are validated at the external boundary;
+eager multi-image inputs run compact batch-size-one computation in image order.
+Models without a profile retain native HF variable geometry, padded attention
+and video. There is no `static_execution()` scope or ContextVar selector.
+Text fusion's `validate_static_layout` stays independent and opt-in.
+Versioned static checkpoint provenance requires fresh preparation/calibration
+for old #1191/#1193 checkpoints; generic checkpoint compatibility is preserved.
+See the [Gemma4 execution contract](../recipes/export/gemma4_artifacts.md#static-model-execution-and-host-validation).
 
 Both options reuse the observers of the explicit graph. A checkpoint prepared
 and calibrated as `unrolled` can therefore switch without recalibration through

@@ -174,6 +174,10 @@ class TestEagerEvaluationProtocol(unittest.TestCase):
             ctx = _context(evaluation={"output_dir": directory, "max_seq_len": 4096})
             ctx.cfg["model"]["hf_token"] = "do-not-persist"
             ctx.artifacts["evaluation_checkpoint"] = "quantized_model.pt"
+            ctx.artifacts["evaluation_preprocessing"] = {
+                "kind": "static",
+                "profile": {"name": "synthetic"},
+            }
             with contextlib.redirect_stdout(io.StringIO()):
                 prepare_eager_evaluation(ctx)
             text = (Path(directory) / "evaluation_protocol.json").read_text()
@@ -182,6 +186,9 @@ class TestEagerEvaluationProtocol(unittest.TestCase):
             self.assertNotIn("backend", protocol["evaluation"])
             self.assertEqual(protocol["context"]["resolved"], 4096)
             self.assertEqual(protocol["checkpoint"], "quantized_model.pt")
+            self.assertEqual(
+                protocol["preprocessing"], ctx.artifacts["evaluation_preprocessing"]
+            )
             self.assertEqual(protocol["versions"]["torch"], torch.__version__)
             self.assertNotIn("do-not-persist", text)
 

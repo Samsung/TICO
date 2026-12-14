@@ -723,6 +723,13 @@ def evaluate_subject(
         }
         validate_mmmu_question_type(record["id"], ex.get("question_type"))
         if "image_2" in ex and ex["image_2"] is not None:
+            if getattr(processor, "static_vision_profile", None) is not None:
+                raise ValueError(
+                    f"Static Gemma4 MMMU does not support multi-image sample {record['id']!r}: "
+                    "the benchmark input builder currently renders one image placeholder. "
+                    "Use a generic model for this benchmark combination, or an explicit "
+                    "multi-image prompt with matching ordered PIL images."
+                )
             skipped += 1
             record.update(status="skipped", skip_reason="multiple_images")
             if record_callback is not None:
@@ -783,7 +790,9 @@ def evaluate_subject(
                 error
             )
             # Preserve the existing skip policy, but make every skip auditable.
-            can_skip = is_token_mismatch or isinstance(error, RuntimeError)
+            can_skip = (is_token_mismatch or isinstance(error, RuntimeError)) and (
+                getattr(processor, "static_vision_profile", None) is None
+            )
             record.update(
                 status="skipped" if can_skip else "error",
                 skip_reason=(
