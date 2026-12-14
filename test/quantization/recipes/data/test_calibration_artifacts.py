@@ -33,8 +33,8 @@ from typing import Any
 import torch
 
 from tico.quantization.recipes.data.artifacts import (
-    CALIBRATION_ARTIFACT_FORMAT_VERSION,
     _digest_value,
+    CALIBRATION_ARTIFACT_FORMAT_VERSION,
     calibration_sample_digest,
     CalibrationArtifact,
     CalibrationArtifactError,
@@ -183,6 +183,22 @@ class TestBfloat16Digest(unittest.TestCase):
             calibration_sample_digest(torch.tensor([1, 2], dtype=torch.int64)),
         )
 
+    def test_empty_and_zero_dim_tensor_digests(self):
+        empty = torch.zeros(0, 3)
+        self.assertEqual(
+            calibration_sample_digest(empty),
+            calibration_sample_digest(torch.zeros(0, 3)),
+        )
+        # A 0-dim tensor digests without special-casing (its 8 raw bytes).
+        self.assertEqual(
+            calibration_sample_digest(torch.tensor(2.0)),
+            calibration_sample_digest(torch.tensor(2.0)),
+        )
+        self.assertNotEqual(
+            calibration_sample_digest(torch.tensor(2.0)),
+            calibration_sample_digest(torch.tensor(3.0)),
+        )
+
 
 class TestLoadRejections(unittest.TestCase):
     """Reordered, truncated, mutated, and dtype-cast sets are never repaired."""
@@ -311,6 +327,22 @@ class TestMetadataRejections(unittest.TestCase):
             )
         self.assertIn("bad", str(ctx.exception))
 
+    def test_path_metadata_key_is_rejected(self):
+        bad_options: dict[Any, Any] = {Path("/k"): 1}
+        with self.assertRaises(CalibrationArtifactError) as ctx:
+            save_calibration_artifact(
+                self.path, self.samples, builder_options=bad_options
+            )
+        self.assertIn("Path", str(ctx.exception))
+
+    def test_frozenset_metadata_key_is_rejected(self):
+        bad_options: dict[Any, Any] = {frozenset({1}): 1}
+        with self.assertRaises(CalibrationArtifactError) as ctx:
+            save_calibration_artifact(
+                self.path, self.samples, builder_options=bad_options
+            )
+        self.assertIn("frozenset", str(ctx.exception))
+
     def test_supported_metadata_round_trips(self):
         save_calibration_artifact(
             self.path,
@@ -318,7 +350,9 @@ class TestMetadataRejections(unittest.TestCase):
             provenance=({"canonical_id": "c4", "n": 1, "ok": True},),
             builder_options={"seq_len": 128, "ratios": [0.5, 1.5], "note": None},
         )
-        self.assertTrue(os.path.isfile(self.path))
+        loaded = load_calibration_artifact(self.path)
+        self.assertEqual(len(loaded), 1)
+        self.assertTrue(torch.equal(loaded[0], self.samples[0]))
 
 
 class TestExpectedArtifact(unittest.TestCase):
@@ -328,9 +362,16 @@ class TestExpectedArtifact(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
         self.path = os.path.join(self._tmp.name, "calib.pt")
-        self.samples = [torch.arange(4, dtype=torch.int64).reshape(1, 4) + index for index in range(3)]
+        self.samples = [
+            torch.arange(4, dtype=torch.int64).reshape(1, 4) + index
+            for index in range(3)
+        ]
         self.provenance = (
-            {"canonical_id": "Salesforce/wikitext", "split": "train", "role": "calibration"},
+            {
+                "canonical_id": "Salesforce/wikitext",
+                "split": "train",
+                "role": "calibration",
+            },
         )
 
     def test_matching_expected_passes(self):
@@ -526,6 +567,13 @@ class TestRejectionPaths(unittest.TestCase):
         with self.assertRaises(CalibrationArtifactError) as ctx:
             save_calibration_artifact(self.path, ["not a tensor"])
         self.assertIn("torch.Tensor", str(ctx.exception))
+
+    def test_unsupported_sample_key_type_is_rejected(self):
+        samples = [{Path("/k"): torch.ones(1, 1)}]
+        with self.assertRaises(CalibrationArtifactError) as ctx:
+            save_calibration_artifact(self.path, samples)
+        self.assertIn("Path", str(ctx.exception))
+        self.assertIn("index 0", str(ctx.exception))
 
     def test_rebatch_batch_size_zero_and_negative(self):
         samples = [torch.ones(2, 2)]

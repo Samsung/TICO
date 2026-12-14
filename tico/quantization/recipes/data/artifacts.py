@@ -89,8 +89,7 @@ def _describe_key_path(key_path: Sequence[Any]) -> str:
     if not key_path:
         return "<root>"
     parts = [
-        f"[{part!r}]" if isinstance(part, str) else f"[{part}]"
-        for part in key_path
+        f"[{part!r}]" if isinstance(part, str) else f"[{part}]" for part in key_path
     ]
     return "".join(parts)
 
@@ -147,9 +146,7 @@ def _digest_value(
     if isinstance(value, (list, tuple)):
         kind = "list" if isinstance(value, list) else "tuple"
         parts = [
-            _digest_value(
-                item, sample_index=sample_index, key_path=(*key_path, index)
-            )
+            _digest_value(item, sample_index=sample_index, key_path=(*key_path, index))
             for index, item in enumerate(value)
         ]
         return f"{kind}[" + ",".join(parts) + "]"
@@ -200,7 +197,13 @@ def _check_value_finite(
     sample_index: int,
     key_path: tuple[Any, ...],
 ) -> None:
-    """Reject non-finite float tensors anywhere inside a sample value."""
+    """
+    Reject non-finite float tensors anywhere inside a sample value.
+
+    Scoping: only tensor values are checked. A python ``float("nan")`` scalar
+    is accepted and digested deterministically (``float:nan``), so it cannot
+    corrupt an artifact's identity.
+    """
     if isinstance(value, torch.Tensor):
         _check_tensor_finite(value, sample_index=sample_index, key_path=key_path)
         return
@@ -236,12 +239,20 @@ def _canonicalize_value(
         _check_tensor_finite(tensor, sample_index=sample_index, key_path=key_path)
         return tensor
     if isinstance(value, Mapping):
-        return {
-            key: _canonicalize_value(
+        canon: dict[Any, Any] = {}
+        for key in value.keys():
+            if not isinstance(key, (str, int, float, bool, tuple, type(None))):
+                raise CalibrationArtifactError(
+                    f"Unsupported calibration sample key type "
+                    f"{type(key).__name__} at sample index {sample_index}, "
+                    f"key path {_describe_key_path(key_path)}. Sample mapping "
+                    "keys must round-trip through torch.load(..., "
+                    "weights_only=True)."
+                )
+            canon[key] = _canonicalize_value(
                 value[key], sample_index=sample_index, key_path=(*key_path, key)
             )
-            for key in value.keys()
-        }
+        return canon
     if isinstance(value, list):
         return [
             _canonicalize_value(
@@ -293,6 +304,12 @@ def _validate_metadata_value(value: Any, *, where: str) -> None:
         return
     if isinstance(value, Mapping):
         for key in value.keys():
+            if not isinstance(key, (str, int, float, bool, tuple, type(None))):
+                raise CalibrationArtifactError(
+                    f"Unsupported artifact metadata key type "
+                    f"{type(key).__name__} at {where}. Keys must round-trip "
+                    "through torch.load(..., weights_only=True)."
+                )
             _validate_metadata_value(value[key], where=f"{where}[{key!r}]")
         return
     if isinstance(value, (list, tuple)):
@@ -327,6 +344,12 @@ def _normalize_provenance_entry(entry: Any) -> dict[str, Any]:
             "DatasetUsage instance)."
         )
     for key in record.keys():
+        if not isinstance(key, (str, int, float, bool, tuple, type(None))):
+            raise CalibrationArtifactError(
+                f"Unsupported artifact metadata key type "
+                f"{type(key).__name__} in provenance entry. Keys must "
+                "round-trip through torch.load(..., weights_only=True)."
+            )
         _validate_metadata_value(record[key], where=f"provenance entry key {key!r}")
     return record
 
@@ -414,8 +437,7 @@ def save_calibration_artifact(
         _normalize_provenance_entry(entry) for entry in provenance
     )
     options: dict[str, Any] = {} if builder_options is None else dict(builder_options)
-    for key in options.keys():
-        _validate_metadata_value(options[key], where=f"builder_options key {key!r}")
+    _validate_metadata_value(options, where="builder_options")
     payload = {
         "format_version": CALIBRATION_ARTIFACT_FORMAT_VERSION,
         "n_samples": len(samples),
@@ -477,9 +499,7 @@ def load_calibration_artifact(
     """
     target = os.path.abspath(str(path))
     if not os.path.isfile(target):
-        raise CalibrationArtifactError(
-            f"Calibration artifact does not exist: {target}"
-        )
+        raise CalibrationArtifactError(f"Calibration artifact does not exist: {target}")
     try:
         payload = torch.load(target, map_location="cpu", weights_only=True)
     except Exception as error:
@@ -621,9 +641,7 @@ def _row_digests(samples: Sequence[Any], *, kind: str) -> list[str]:
         batch_size = _mapping_batch_size(sample)
         for row_index in range(batch_size):
             row = {
-                key: value[row_index]
-                if isinstance(value, torch.Tensor)
-                else value
+                key: value[row_index] if isinstance(value, torch.Tensor) else value
                 for key, value in sample.items()
             }
             rows.append(
@@ -693,8 +711,7 @@ def rebatch_calibration_samples(
             "Calibration samples must be a non-empty list to rebatch."
         )
     kinds = {
-        _sample_kind(sample, sample_index=index)
-        for index, sample in enumerate(samples)
+        _sample_kind(sample, sample_index=index) for index, sample in enumerate(samples)
     }
     if len(kinds) > 1:
         raise CalibrationArtifactError(
@@ -777,17 +794,10 @@ def _rebatch_mappings(
     for key in keys:
         if key in merged_values:
             continue
+        # Unreachable guards omitted: _row_digests -> _mapping_batch_size
+        # already rejects non-tensor values for the key and 0-dim tensors
+        # before _rebatch_mappings runs.
         values = [sample[key] for sample in samples]
-        if not all(isinstance(value, torch.Tensor) for value in values):
-            raise CalibrationArtifactError(
-                f"Rebatch requires tensor values for key {key!r}; got "
-                f"{[type(value).__name__ for value in values]}."
-            )
-        if any(value.dim() < 1 for value in values):
-            raise CalibrationArtifactError(
-                "Rebatch requires tensor values with a batch dimension; key "
-                f"{key!r} has a 0-dimensional tensor."
-            )
         shapes = {tuple(value.shape[1:]) for value in values}
         if len(shapes) > 1:
             raise CalibrationArtifactError(
