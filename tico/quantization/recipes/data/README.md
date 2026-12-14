@@ -134,6 +134,10 @@ For that reason the toolkit is deliberately strict:
   order is preserved, and by default the final smaller chunk is kept so the
   complete set still replays (`drop_remainder=False`).
 
+Note that the digests detect accidental corruption, truncation, and
+reordering; they are not a signature or integrity mechanism — anyone can
+recompute them, so they do not protect against deliberate tampering.
+
 Provenance must travel with the artifact: per-sample filtering (for example
 PPL-based selection) changes the observer grid, not just staleness, so a saved
 set is only meaningful together with its dataset identity. Pass the resolved

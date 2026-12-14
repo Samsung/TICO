@@ -55,7 +55,7 @@ _PAYLOAD_KEYS = (
 
 
 class CalibrationArtifactError(ValueError):
-    """Report an invalid or tampered calibration artifact."""
+    """Report an invalid or inconsistent calibration artifact."""
 
 
 @dataclass(frozen=True)
@@ -85,7 +85,7 @@ class CalibrationArtifact:
 
 
 def _describe_key_path(key_path: Sequence[Any]) -> str:
-    """Render a sample key path such as ``[2].input_ids`` for error messages."""
+    """Render a sample key path such as ``[2]['input_ids']`` for errors."""
     if not key_path:
         return "<root>"
     parts = [
@@ -100,16 +100,14 @@ def _tensor_digest_bytes(tensor: torch.Tensor) -> bytes:
     Return the raw byte content of a canonical CPU tensor.
 
     The tensor must already be canonicalized (``detach().cpu().contiguous()``).
-    The byte path is numpy-free: the tensor is reinterpreted as ``uint8`` and
-    read through ``tolist()``, which works for every dtype including
-    ``bfloat16`` and ``float16`` without any ``float()`` re-casting.
+    The bytes are read through a ``uint8`` reinterpretation of the flattened
+    tensor, so every dtype — including ``bfloat16`` and ``float16`` —
+    contributes its exact raw bytes without any ``float()`` re-casting (a
+    direct ``.numpy()`` on the original tensor would fail for those dtypes,
+    but works fine on the ``uint8`` view).
     """
     flat = tensor.flatten()
-    if flat.numel() == 0:
-        return b""
-    if flat.dim() == 0:
-        flat = flat.reshape(1)
-    return bytes(flat.view(torch.uint8).tolist())
+    return flat.view(torch.uint8).numpy().tobytes()
 
 
 def _digest_value(
@@ -196,6 +194,29 @@ def _check_tensor_finite(
             )
 
 
+def _check_value_finite(
+    value: Any,
+    *,
+    sample_index: int,
+    key_path: tuple[Any, ...],
+) -> None:
+    """Reject non-finite float tensors anywhere inside a sample value."""
+    if isinstance(value, torch.Tensor):
+        _check_tensor_finite(value, sample_index=sample_index, key_path=key_path)
+        return
+    if isinstance(value, Mapping):
+        for key in value.keys():
+            _check_value_finite(
+                value[key], sample_index=sample_index, key_path=(*key_path, key)
+            )
+        return
+    if isinstance(value, (list, tuple)):
+        for index, item in enumerate(value):
+            _check_value_finite(
+                item, sample_index=sample_index, key_path=(*key_path, index)
+            )
+
+
 def _canonicalize_value(
     value: Any,
     *,
@@ -262,6 +283,30 @@ def _combined_digest(digests: Sequence[str]) -> str:
     return hasher.hexdigest()
 
 
+def _validate_metadata_value(value: Any, *, where: str) -> None:
+    """
+    Reject metadata values that ``torch.load(..., weights_only=True)`` would
+    refuse at load time, so an artifact is never saved that could not be
+    loaded back.
+    """
+    if value is None or isinstance(value, (torch.Tensor, bool, int, float, str)):
+        return
+    if isinstance(value, Mapping):
+        for key in value.keys():
+            _validate_metadata_value(value[key], where=f"{where}[{key!r}]")
+        return
+    if isinstance(value, (list, tuple)):
+        for index, item in enumerate(value):
+            _validate_metadata_value(item, where=f"{where}[{index}]")
+        return
+    raise CalibrationArtifactError(
+        f"Unsupported artifact metadata value type {type(value).__name__} at "
+        f"{where}. Metadata must contain only torch.Tensor, dict/Mapping, "
+        "list, tuple, bool, int, float, str, or None, so that the payload "
+        "round-trips through torch.load(..., weights_only=True)."
+    )
+
+
 def _normalize_provenance_entry(entry: Any) -> dict[str, Any]:
     """Normalize one provenance entry to a plain mapping."""
     to_config = getattr(entry, "to_config", None)
@@ -272,14 +317,18 @@ def _normalize_provenance_entry(entry: Any) -> dict[str, Any]:
                 f"Provenance entry {type(entry).__name__}.to_config() must "
                 f"return a mapping, got {type(record).__name__}."
             )
-        return dict(record)
-    if isinstance(entry, Mapping):
-        return dict(entry)
-    raise CalibrationArtifactError(
-        f"Unsupported provenance entry type {type(entry).__name__}. Each "
-        "entry must be a Mapping or expose to_config() (for example a "
-        "DatasetUsage instance)."
-    )
+        record = dict(record)
+    elif isinstance(entry, Mapping):
+        record = dict(entry)
+    else:
+        raise CalibrationArtifactError(
+            f"Unsupported provenance entry type {type(entry).__name__}. Each "
+            "entry must be a Mapping or expose to_config() (for example a "
+            "DatasetUsage instance)."
+        )
+    for key in record.keys():
+        _validate_metadata_value(record[key], where=f"provenance entry key {key!r}")
+    return record
 
 
 def _save_payload(path: str | os.PathLike[str], payload: dict[str, Any]) -> None:
@@ -365,6 +414,8 @@ def save_calibration_artifact(
         _normalize_provenance_entry(entry) for entry in provenance
     )
     options: dict[str, Any] = {} if builder_options is None else dict(builder_options)
+    for key in options.keys():
+        _validate_metadata_value(options[key], where=f"builder_options key {key!r}")
     payload = {
         "format_version": CALIBRATION_ARTIFACT_FORMAT_VERSION,
         "n_samples": len(samples),
@@ -492,6 +543,18 @@ def load_calibration_artifact(
                 f"{diagnosis}. Recorded digest: {recorded[index]}; recomputed "
                 f"digest: {recomputed[index]}."
             )
+    # Re-assert the save-time sample invariants so a self-consistent but
+    # hand-crafted payload is rejected just like a rejected save would be.
+    kinds = [
+        _sample_kind(sample, sample_index=index) for index, sample in enumerate(samples)
+    ]
+    if len(set(kinds)) > 1:
+        raise CalibrationArtifactError(
+            f"Corrupted calibration artifact {target}: samples must have one "
+            "uniform type (all tensors or all mappings); got mixed types."
+        )
+    for index, sample in enumerate(samples):
+        _check_value_finite(sample, sample_index=index, key_path=())
     if expected is not None:
         combined = _combined_digest(recorded)
         loaded_provenance = tuple(
@@ -522,6 +585,12 @@ def load_calibration_artifact(
 
 def _mapping_batch_size(sample: Mapping[str, Any]) -> int:
     """Return the batch size of one mapping sample (its tensor values)."""
+    for value in sample.values():
+        if isinstance(value, torch.Tensor) and value.dim() < 1:
+            raise CalibrationArtifactError(
+                "Rebatch requires tensor values with a batch dimension; a "
+                "0-dimensional tensor has no batch axis."
+            )
     sizes = {
         value.shape[0] for value in sample.values() if isinstance(value, torch.Tensor)
     }
@@ -575,6 +644,14 @@ def _merge_mapping_value(values: Sequence[Any], *, key: Any) -> Any | None:
         return None
     first = values[0]
     for value in values[1:]:
+        # Compare types exactly (bool is an int subclass; True == 1 would
+        # otherwise pass here and trip the row-digest self-check below).
+        if type(first) is not type(value):
+            raise CalibrationArtifactError(
+                f"Rebatch cannot merge mapping key {key!r}: its non-tensor "
+                "values differ across samples and there is no batch axis to "
+                "concatenate along."
+            )
         equal = first == value
         if isinstance(equal, torch.Tensor):
             equal = bool(equal.all())
@@ -603,7 +680,11 @@ def rebatch_calibration_samples(
     set for every runtime pass. A self-check compares the ordered row digests
     before and after the repartition and raises on any mismatch.
     """
-    if not isinstance(batch_size, int) or batch_size <= 0:
+    if (
+        isinstance(batch_size, bool)
+        or not isinstance(batch_size, int)
+        or batch_size <= 0
+    ):
         raise CalibrationArtifactError(
             f"batch_size must be a positive integer, got {batch_size!r}."
         )
@@ -622,6 +703,7 @@ def rebatch_calibration_samples(
         )
     kind = kinds.pop()
     input_rows = _row_digests(samples, kind=kind)
+    rebatched: list[Any]
     if kind == "tensor":
         rebatched = _rebatch_tensors(samples, batch_size, drop_remainder)
     else:

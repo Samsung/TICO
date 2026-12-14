@@ -27,11 +27,14 @@ import os
 import sys
 import tempfile
 import unittest
+from pathlib import Path
+from typing import Any
 
 import torch
 
 from tico.quantization.recipes.data.artifacts import (
     CALIBRATION_ARTIFACT_FORMAT_VERSION,
+    _digest_value,
     calibration_sample_digest,
     CalibrationArtifact,
     CalibrationArtifactError,
@@ -46,6 +49,21 @@ def _rewrite_payload(path, mutate):
     """Load an artifact payload, apply ``mutate``, and save it back in place."""
     payload = torch.load(path, map_location="cpu", weights_only=True)
     mutate(payload)
+    torch.save(payload, path)
+
+
+def _replace_sample_consistently(path, index, new_sample):
+    """
+    Replace one sample and its recorded digest, so the payload stays
+    self-consistent and load-side (not digest-side) validation is exercised.
+    Uses the internal structural digest because the public
+    ``calibration_sample_digest`` rejects non-tensor/non-mapping roots.
+    """
+    payload = torch.load(path, map_location="cpu", weights_only=True)
+    payload["samples"][index] = new_sample
+    payload["digests"][index] = _digest_value(
+        new_sample, sample_index=index, key_path=()
+    )
     torch.save(payload, path)
 
 
@@ -106,7 +124,7 @@ class TestRoundTripMappingSamples(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
         self.path = os.path.join(self._tmp.name, "calib.pt")
-        self.samples = [
+        self.samples: list[dict[str, Any]] = [
             {
                 "input_ids": torch.arange(6, dtype=torch.int64).reshape(2, 3),
                 "attention_mask": torch.ones(2, 3, dtype=torch.int64),
@@ -228,6 +246,79 @@ class TestLoadRejections(unittest.TestCase):
     def test_missing_file_is_rejected(self):
         with self.assertRaises(CalibrationArtifactError):
             load_calibration_artifact(os.path.join(self._tmp.name, "absent.pt"))
+
+    def test_self_consistent_non_tensor_sample_is_rejected_on_load(self):
+        _replace_sample_consistently(self.path, 1, [1, 2, 3])
+        with self.assertRaises(CalibrationArtifactError) as ctx:
+            load_calibration_artifact(self.path)
+        self.assertIn("torch.Tensor or a Mapping", str(ctx.exception))
+
+    def test_self_consistent_mixed_kind_payload_is_rejected_on_load(self):
+        def mix(payload):
+            payload["samples"][0] = {"input_ids": torch.ones(1, 4)}
+            payload["digests"][0] = calibration_sample_digest(payload["samples"][0])
+
+        _rewrite_payload(self.path, mix)
+        with self.assertRaises(CalibrationArtifactError) as ctx:
+            load_calibration_artifact(self.path)
+        self.assertIn("mixed types", str(ctx.exception))
+
+    def test_self_consistent_nan_payload_is_rejected_on_load(self):
+        samples = [torch.tensor([[1.0]]), torch.tensor([[2.0]])]
+        save_calibration_artifact(self.path, samples)
+
+        def nan_sample(payload):
+            payload["samples"][0] = torch.tensor([[float("nan")]])
+            payload["digests"][0] = calibration_sample_digest(payload["samples"][0])
+
+        _rewrite_payload(self.path, nan_sample)
+        with self.assertRaises(CalibrationArtifactError) as ctx:
+            load_calibration_artifact(self.path)
+        self.assertIn("non-finite", str(ctx.exception))
+
+
+class TestMetadataRejections(unittest.TestCase):
+    """Metadata must be loadable with weights_only=True, or saving fails."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.path = os.path.join(self._tmp.name, "calib.pt")
+        self.samples = [torch.ones(1, 2, dtype=torch.int64)]
+
+    def test_path_in_builder_options_is_rejected(self):
+        with self.assertRaises(CalibrationArtifactError) as ctx:
+            save_calibration_artifact(
+                self.path, self.samples, builder_options={"cache_dir": Path("/x")}
+            )
+        self.assertIn("cache_dir", str(ctx.exception))
+
+    def test_path_in_provenance_is_rejected(self):
+        with self.assertRaises(CalibrationArtifactError) as ctx:
+            save_calibration_artifact(
+                self.path,
+                self.samples,
+                provenance=({"canonical_id": "x", "cache_dir": Path("/y")},),
+            )
+        self.assertIn("cache_dir", str(ctx.exception))
+
+    def test_nested_unsupported_metadata_value_is_rejected_with_key(self):
+        with self.assertRaises(CalibrationArtifactError) as ctx:
+            save_calibration_artifact(
+                self.path,
+                self.samples,
+                builder_options={"nested": {"deep": {"bad": object()}}},
+            )
+        self.assertIn("bad", str(ctx.exception))
+
+    def test_supported_metadata_round_trips(self):
+        save_calibration_artifact(
+            self.path,
+            self.samples,
+            provenance=({"canonical_id": "c4", "n": 1, "ok": True},),
+            builder_options={"seq_len": 128, "ratios": [0.5, 1.5], "note": None},
+        )
+        self.assertTrue(os.path.isfile(self.path))
 
 
 class TestExpectedArtifact(unittest.TestCase):
@@ -362,7 +453,7 @@ class TestRebatch(unittest.TestCase):
         self.assertIn("complete set", str(ctx.exception))
 
     def test_mapping_rebatch_merges_tensors_and_carries_constants(self):
-        samples = [
+        samples: list[dict[str, Any]] = [
             {
                 "input_ids": torch.arange(4, dtype=torch.int64).reshape(2, 2)
                 + 10 * index,
@@ -443,6 +534,12 @@ class TestRejectionPaths(unittest.TestCase):
                 rebatch_calibration_samples(samples, batch_size=bad)
             self.assertIn("batch_size", str(ctx.exception))
 
+    def test_rebatch_batch_size_bool_is_rejected(self):
+        samples = [torch.ones(2, 2)]
+        with self.assertRaises(CalibrationArtifactError) as ctx:
+            rebatch_calibration_samples(samples, batch_size=True)
+        self.assertIn("batch_size", str(ctx.exception))
+
     def test_rebatch_ragged_trailing_shapes_are_rejected(self):
         samples = [torch.ones(2, 3), torch.ones(2, 4)]
         with self.assertRaises(CalibrationArtifactError) as ctx:
@@ -466,6 +563,24 @@ class TestRejectionPaths(unittest.TestCase):
         with self.assertRaises(CalibrationArtifactError) as ctx:
             rebatch_calibration_samples(samples, batch_size=2)
         self.assertIn("'tag'", str(ctx.exception))
+
+    def test_rebatch_zero_dim_tensor_value_is_rejected_not_index_error(self):
+        samples = [
+            {"pixel_values": torch.ones(2, 2), "num_patches": torch.tensor(4)},
+            {"pixel_values": torch.ones(2, 2), "num_patches": torch.tensor(4)},
+        ]
+        with self.assertRaises(CalibrationArtifactError) as ctx:
+            rebatch_calibration_samples(samples, batch_size=2)
+        self.assertIn("batch dimension", str(ctx.exception))
+
+    def test_rebatch_bool_int_constant_mix_is_rejected_with_key(self):
+        samples = [
+            {"input_ids": torch.ones(2, 2), "flag": True},
+            {"input_ids": torch.ones(2, 2), "flag": 1},
+        ]
+        with self.assertRaises(CalibrationArtifactError) as ctx:
+            rebatch_calibration_samples(samples, batch_size=2)
+        self.assertIn("cannot merge mapping key 'flag'", str(ctx.exception))
 
 
 class TestSaveFilesystem(unittest.TestCase):
