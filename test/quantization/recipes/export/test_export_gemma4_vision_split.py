@@ -44,6 +44,9 @@ from tico.quantization.wrapq.mode import Mode
 from tico.quantization.wrapq.observers.identity import IdentityObserver
 from tico.quantization.wrapq.observers.minmax import MinMaxObserver
 from tico.quantization.wrapq.qscheme import QScheme
+from tico.quantization.wrapq.wrappers.gemma4.static_vision_profile import (
+    get_gemma4_static_vision_profile,
+)
 from tico.quantization.wrapq.wrappers.gemma4.vision_split_export import (
     build_gemma4_vision_split_export_bundle,
     Gemma4VisionEncoderLayerExportAdapter,
@@ -319,8 +322,10 @@ class FakeVision(QuantModuleBase):
         *,
         pixel_position_ids: torch.Tensor,
         spatial_pooling: bool = False,
+        static_profile=None,
     ) -> torch.nn.Module:
         """Prepare static patch, encoder, and pooler export components."""
+        del static_profile
         self.last_spatial_pooling = spatial_pooling
         if mode != "prefill":
             raise ValueError(f"Unsupported fake vision mode: {mode!r}.")
@@ -633,6 +638,41 @@ class TestGemma4VisionSplitBundle(unittest.TestCase):
             )
 
 
+class TestGemma4VisionArtifactCompatibility(unittest.TestCase):
+    """Deployment metadata cannot silently mix padded and compact graphs."""
+
+    def test_existing_padded_profile_and_pipeline_are_rejected(self):
+        profile = get_gemma4_static_vision_profile("e2b_66x36_264")
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+            profile.save_manifest(output / "vision_profile.json")
+            gemma_export._validate_existing_vision_artifacts(output, profile)
+            old = profile.to_manifest()
+            old.pop("graph_num_patches")
+            (output / "vision_profile.json").write_text(json.dumps(old))
+            with self.assertRaisesRegex(ValueError, "incompatible with compact"):
+                gemma_export._validate_existing_vision_artifacts(output, profile)
+            profile.save_manifest(output / "vision_profile.json")
+            (output / "vision_pipeline.json").write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "static_profile": profile.to_manifest(),
+                    }
+                )
+            )
+            with self.assertRaisesRegex(ValueError, "incompatible with compact"):
+                gemma_export._validate_existing_vision_artifacts(output, profile)
+
+    def test_unprofiled_vision_artifacts_are_rejected(self):
+        profile = get_gemma4_static_vision_profile("e2b_57x42_266")
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+            (output / "vision_prefill.f32.circle").touch()
+            with self.assertRaisesRegex(ValueError, "no compact vision_profile"):
+                gemma_export._validate_existing_vision_artifacts(output, profile)
+
+
 class TestGemma4VisionSplitRecipe(unittest.TestCase):
     """Validate staged artifact routing, naming, and manifests."""
 
@@ -930,7 +970,7 @@ class TestGemma4VisionSplitRecipe(unittest.TestCase):
                                 "post_projection",
                             ]
                         )
-                        self.assertEqual(manifest["schema_version"], 1)
+                        self.assertEqual(manifest["schema_version"], 2)
                         self.assertEqual(manifest["artifact_tag"], tag)
                         self.assertEqual(
                             [s["id"] for s in manifest["stages"]],

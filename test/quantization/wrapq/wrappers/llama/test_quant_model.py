@@ -27,6 +27,7 @@ if TYPE_CHECKING:
 
 import torch
 
+from tico.quantization.config.llama_attention import LlamaAttentionOptions
 from tico.quantization.config.ptq import PTQConfig
 from tico.quantization.wrapq.dtypes import DType
 from tico.quantization.wrapq.mode import Mode
@@ -79,6 +80,20 @@ class TestQuantLlamaModel(unittest.TestCase):
         )
 
         cls.fp_model = LlamaModel(cfg)
+
+    def _assert_attention_options(
+        self,
+        options: LlamaAttentionOptions,
+        *,
+        scale_fusion: str,
+        rope: str,
+        layout: str,
+    ) -> None:
+        """Check the concrete options behind the dynamically registered wrapper."""
+        self.assertIsInstance(options, LlamaAttentionOptions)
+        self.assertEqual(options.scale_fusion, scale_fusion)
+        self.assertEqual(options.rope, rope)
+        self.assertEqual(options.layout, layout)
 
     def test_mode_transitions(self):
         qmodel = QuantLlamaModel(self.fp_model, qcfg=make_affine_ptq_config())
@@ -133,17 +148,26 @@ class TestQuantLlamaModel(unittest.TestCase):
         )
         first_attn = cast(QuantLlamaAttention, first_layer.self_attn.wrapped)
 
-        self.assertEqual(qmodel.attn_options.scale_fusion, "none")
-        self.assertEqual(qmodel.attn_options.rope, "hf")
-        self.assertEqual(qmodel.attn_options.layout, "batched")
+        self._assert_attention_options(
+            qmodel.attn_options,
+            scale_fusion="none",
+            rope="hf",
+            layout="batched",
+        )
 
-        self.assertEqual(first_layer.attn_options.scale_fusion, "none")
-        self.assertEqual(first_layer.attn_options.rope, "hf")
-        self.assertEqual(first_layer.attn_options.layout, "batched")
+        self._assert_attention_options(
+            first_layer.attn_options,
+            scale_fusion="none",
+            rope="hf",
+            layout="batched",
+        )
 
-        self.assertEqual(first_attn.attn_options.scale_fusion, "none")
-        self.assertEqual(first_attn.attn_options.rope, "hf")
-        self.assertEqual(first_attn.attn_options.layout, "batched")
+        self._assert_attention_options(
+            first_attn.attn_options,
+            scale_fusion="none",
+            rope="hf",
+            layout="batched",
+        )
 
     def test_attention_specific_profile_override_propagates(self):
         qcfg = make_affine_ptq_config(
@@ -161,12 +185,18 @@ class TestQuantLlamaModel(unittest.TestCase):
         )
         first_attn = cast(QuantLlamaAttention, first_layer.self_attn.wrapped)
 
-        self.assertEqual(qmodel.attn_options.scale_fusion, "k_proj")
-        self.assertEqual(qmodel.attn_options.rope, "pre_negated_sin")
-        self.assertEqual(qmodel.attn_options.layout, "unrolled")
-        self.assertEqual(first_attn.attn_options.scale_fusion, "k_proj")
-        self.assertEqual(first_attn.attn_options.rope, "pre_negated_sin")
-        self.assertEqual(first_attn.attn_options.layout, "unrolled")
+        self._assert_attention_options(
+            qmodel.attn_options,
+            scale_fusion="k_proj",
+            rope="pre_negated_sin",
+            layout="unrolled",
+        )
+        self._assert_attention_options(
+            first_attn.attn_options,
+            scale_fusion="k_proj",
+            rope="pre_negated_sin",
+            layout="unrolled",
+        )
 
     def test_rope_sin_convention_depends_on_profile(self):
         qmodel_ref = QuantLlamaModel(

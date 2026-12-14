@@ -79,18 +79,18 @@ class TestGemma4StaticRuntimeShape(unittest.TestCase):
         self.assertEqual(shape.num_padding_patches, 144)
         self.assertEqual(shape.num_padding_soft_tokens, 16)
 
-    def test_static_position_ids_encode_valid_grid_then_padding(self):
-        """The synthetic layout should match Gemma4 processor padding semantics."""
+    def test_static_position_ids_encode_only_valid_grid(self):
+        """The static graph receives only the complete valid patch grid."""
         shape = Gemma4StaticRuntimeShape()
         position_ids = _static_pixel_position_ids(shape)
         padding = _padding_positions_from_ids(position_ids)
 
-        self.assertEqual(tuple(position_ids.shape), (1, 2_520, 2))
-        self.assertEqual(int(padding.sum().item()), 144)
+        self.assertEqual(tuple(position_ids.shape), (1, 2_376, 2))
+        self.assertEqual(int(padding.sum().item()), 0)
         self.assertTrue(torch.equal(position_ids[0, 0], torch.tensor([0, 0])))
         last_valid = position_ids[0, shape.num_valid_patches - 1]
         self.assertTrue(torch.equal(last_valid, torch.tensor([65, 35])))
-        self.assertTrue((position_ids[0, shape.num_valid_patches :] == -1).all())
+        self.assertTrue((position_ids >= 0).all())
 
     def test_e4b_static_profile_reuses_common_geometry(self):
         """E4B selects the shared vision geometry and fixed cache capacity."""
@@ -107,8 +107,8 @@ class TestGemma4StaticRuntimeShape(unittest.TestCase):
             with self.subTest(case=case.name):
                 case.validate_config(cfg)
                 self.assertEqual(case._decode_max_seq(default=8), 2_048)
-                self.assertEqual(case._vision_patch_seq_len(default=36), 2_520)
-                self.assertEqual(case._vision_pool_output_length(default=4), 280)
+                self.assertEqual(case._vision_patch_seq_len(default=36), 2_376)
+                self.assertEqual(case._vision_pool_output_length(default=4), 264)
                 self.assertEqual(case._visual_token_seq_len(default=16), 264)
                 shape = case._static_runtime_shape()
                 self.assertIsNotNone(shape)
@@ -145,11 +145,11 @@ class TestGemma4StaticRuntimeShape(unittest.TestCase):
 
         vision = Gemma4VisionModelCase()
         vision.validate_config(cfg)
-        self.assertEqual(vision._vision_patch_seq_len(default=36), 2_520)
+        self.assertEqual(vision._vision_patch_seq_len(default=36), 2_376)
 
         pooler = Gemma4VisionPoolerCase()
         pooler.validate_config(cfg)
-        self.assertEqual(pooler._vision_pool_output_length(default=4), 280)
+        self.assertEqual(pooler._vision_pool_output_length(default=4), 264)
 
         embedder = Gemma4MultimodalEmbedderCase()
         embedder.validate_config(cfg)

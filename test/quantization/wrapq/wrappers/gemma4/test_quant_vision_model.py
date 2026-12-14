@@ -14,7 +14,9 @@
 
 """Unit tests for the Gemma4 vision model PTQ wrapper."""
 
+import io
 import unittest
+from copy import deepcopy
 from unittest import mock
 
 import torch
@@ -116,6 +118,94 @@ class TestQuantGemma4VisionModel(unittest.TestCase):
             "pixel_values": pixel_values,
             "pixel_position_ids": pixel_position_ids,
         }
+
+    def test_compact_calibration_provenance_roundtrip_and_legacy_rejection(self):
+        """Only successful compact calibration admits a static frozen export."""
+        from tico.quantization.wrapq.wrappers.gemma4.quant_vision_model import (
+            QuantGemma4VisionModel,
+        )
+        from tico.quantization.wrapq.wrappers.gemma4.static_vision_profile import (
+            Gemma4StaticVisionProfile,
+        )
+
+        profile = Gemma4StaticVisionProfile(
+            name="custom",
+            visual_start_idx=0,
+            num_visual_tokens=1,
+            max_soft_tokens=2,
+            patch_grid_height=2,
+            patch_grid_width=2,
+            patch_size=4,
+            pooling_kernel_size=2,
+        )
+        config = _make_vision_config(default_output_length=2)
+        qcfg = PTQConfig(
+            model_args={
+                "vision": {
+                    key: value
+                    for key, value in profile.to_vision_model_args().items()
+                    if key != "profile"
+                }
+            }
+        )
+        model = QuantGemma4VisionModel(self._make_vision_model(config), qcfg=qcfg)
+        pixels = torch.rand(1, profile.graph_num_patches, profile.patch_vector_size)
+        positions = profile.build_image_position_ids(compact=True)
+        model.enable_calibration()
+        with torch.no_grad(), model.static_execution(pixels, positions) as compact:
+            model(*compact)
+        model.freeze_qparams()
+        model.require_static_compact_calibration(profile)
+        checkpoint = io.BytesIO()
+        torch.save(model, checkpoint)
+        checkpoint.seek(0)
+        restored = torch.load(checkpoint, weights_only=False)
+        restored.require_static_compact_calibration(profile)
+        state = deepcopy(model.state_dict())
+        loaded = QuantGemma4VisionModel(self._make_vision_model(config), qcfg=qcfg)
+        loaded.load_state_dict(state)
+        loaded.require_static_compact_calibration(profile)
+        self.assertEqual(loaded._mode, Mode.QUANT)
+
+        legacy = deepcopy(state)
+        legacy["_extra_state"].pop("static_vision_calibration_contract")
+        loaded.load_state_dict(legacy)
+        with self.assertRaisesRegex(RuntimeError, "fresh compact calibration"):
+            loaded.require_static_compact_calibration(profile)
+        with torch.no_grad():
+            self.assertTrue(
+                torch.isfinite(loaded(pixels, positions).last_hidden_state).all()
+            )
+        with self.assertRaisesRegex(RuntimeError, "fresh compact calibration"):
+            with loaded.static_execution(pixels, positions):
+                pass
+        with self.assertRaisesRegex(RuntimeError, "fresh compact calibration"):
+            loaded.as_export_module(
+                pixel_position_ids=positions, static_profile=profile
+            )
+        with self.assertRaisesRegex(RuntimeError, "fresh compact calibration"):
+            loaded.as_export_module(pixel_position_ids=positions)
+        loaded.load_state_dict(state)
+        loaded.enable_calibration()
+        self.assertIsNone(loaded._static_vision_calibration_contract)
+        padded_pixels = torch.cat((pixels, torch.zeros_like(pixels)), dim=1)
+        with (
+            torch.no_grad(),
+            loaded.static_execution(
+                padded_pixels, profile.build_image_position_ids()
+            ) as compact,
+        ):
+            loaded(*compact)
+        self.assertEqual(
+            loaded._static_vision_calibration_contract, profile.to_manifest()
+        )
+        loaded.enable_calibration()
+        invalid_positions = profile.build_image_position_ids()
+        invalid_positions[:, 0] = -1
+        with self.assertRaisesRegex(ValueError, "does not match"):
+            with loaded.static_execution(padded_pixels, invalid_positions):
+                self.fail("Invalid coordinates entered static execution.")
+        self.assertIsNone(loaded._static_vision_calibration_contract)
 
     def test_00_prepare_wraps_vision_model_when_registered(self):
         """Check that registry-based prepare wraps Gemma4VisionModel."""

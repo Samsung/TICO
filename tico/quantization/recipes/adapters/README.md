@@ -300,6 +300,18 @@ The built-in execution semantics remain:
 | Gemma4 | Full prompt prefill, then exactly the configured number of greedy generated-token cached decodes (default 0), including after EOS. Existing padding, logical position, cache and native/static capacity checks apply. |
 | Gemma4 Assistant | One full FP-target assisted generation per prompt, calling the prepared assistant's wrapped module. The aggregate assistant-call cap resets per pass and is checked after each completed prompt, before yielding the next. The target is reused across passes; hooks/settings are cleaned up and evaluation controls target retention. |
 
+Gemma4 fixed-profile image calibration preserves raw padded processor samples in
+the input list. Its callback validates/compacts before device transfer and enters
+the wrapped vision model's explicit `static_execution` scope; raw HF/GPTQ replay
+uses the same host validation without a wrapped scope. A configured profile alone
+does not constrain ordinary eager image, batch, or video forwards. Generic and
+compact vision statistics cannot share one calibration cycle: reset through
+`enable_calibration()` before changing execution paths. Static image dimensions
+are enforced on source PIL images with the processor's resampling filter, while
+HF adaptive resize is temporarily disabled and restored on success or failure.
+See the [Gemma4 vision contract](../export/gemma4_artifacts.md#explicit-static-execution-and-host-validation)
+for binding/provenance ownership and runtime validation reuse.
+
 A report counts callback invocations (samples/prompts), which can differ from
 internal prefill/decode or assistant draft-call counts. No report file or new
 scheduling configuration is required. See the

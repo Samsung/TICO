@@ -283,14 +283,49 @@ def _resolve_vision_contract(
         max_seq_len=max_seq_len,
     )
     profile.validate_wrapped_model(gemma_model)
+    if isinstance(qvision, QuantGemma4VisionModel):
+        qvision.require_static_compact_calibration(profile)
     return profile
+
+
+def _validate_existing_vision_artifacts(
+    output_dir: Path, profile: Gemma4StaticVisionProfile
+) -> None:
+    """Reject stale padded bundles before writing any compact artifacts."""
+    if not output_dir.exists():
+        return
+    profile_path = output_dir / "vision_profile.json"
+    if profile_path.exists():
+        saved_profile = json.loads(profile_path.read_text(encoding="utf-8"))
+        if saved_profile != profile.to_manifest():
+            raise ValueError(
+                "Existing vision_profile.json is incompatible with compact vision "
+                "export. Use an empty output directory and regenerate all vision artifacts."
+            )
+    elif any(output_dir.glob("vision_*.circle")):
+        raise ValueError(
+            "Existing vision artifacts have no compact vision_profile.json. "
+            "Use an empty output directory and regenerate all vision artifacts."
+        )
+    pipeline_path = output_dir / "vision_pipeline.json"
+    if pipeline_path.exists():
+        pipeline = json.loads(pipeline_path.read_text(encoding="utf-8"))
+        if (
+            pipeline.get("schema_version") != 2
+            or pipeline.get("input_layout") != "compact"
+            or pipeline.get("static_profile") != profile.to_manifest()
+        ):
+            raise ValueError(
+                "Existing vision_pipeline.json is incompatible with compact vision export. "
+                "Use an empty output directory and regenerate all vision artifacts."
+            )
 
 
 def _make_vision_inputs(
     *,
     profile: Gemma4StaticVisionProfile,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Create padded patch values and canonical 2-D position IDs."""
+    """Create validated compact patches at the processor/graph host boundary."""
     pixel_position_ids = profile.build_image_position_ids()
     pixel_values = torch.rand(
         1,
@@ -300,7 +335,7 @@ def _make_vision_inputs(
     )
     if profile.num_padding_patches:
         pixel_values[:, profile.num_valid_patches :, :] = 0.0
-    return pixel_values, pixel_position_ids
+    return profile.compact_inputs(pixel_values, pixel_position_ids)
 
 
 def _normalize_vision_export_granularity(granularity: str) -> str:
@@ -423,7 +458,8 @@ def _save_vision_pipeline_manifest(
     else:
         boundary_contracts = bundle.boundary_contracts
     manifest = {
-        "schema_version": 1,
+        "schema_version": 2,
+        "input_layout": "compact",
         "profile": profile.name,
         "static_profile": profile.to_manifest(),
         "artifact_tag": artifact_tag,
@@ -480,12 +516,16 @@ def _export_gemma4_vision_stages(
 ) -> None:
     """Export the selected Gemma4 static vision pipeline composition."""
     granularity = _normalize_vision_export_granularity(granularity)
+    pixel_values, pixel_position_ids = profile.compact_inputs(
+        pixel_values, pixel_position_ids
+    )
 
     if granularity == "monolithic":
         vision_prefill = build_gemma4_vision_prefill_export_module(
             gemma_model,
             pixel_position_ids=pixel_position_ids,
             spatial_pooling=spatial_pooling,
+            static_profile=profile,
         )
         _convert_and_save(
             vision_prefill,
@@ -501,6 +541,7 @@ def _export_gemma4_vision_stages(
         pixel_position_ids=pixel_position_ids,
         output_dtype=pixel_values.dtype,
         spatial_pooling=spatial_pooling,
+        static_profile=profile,
     )
     if bundle.post_projection.num_valid_pool_outputs != profile.num_visual_tokens:
         raise RuntimeError(
@@ -531,13 +572,13 @@ def _export_gemma4_vision_stages(
     vision_hidden_size = int(qvision.config.hidden_size)
     hidden_states = torch.randn(
         1,
-        profile.num_patches,
+        profile.graph_num_patches,
         vision_hidden_size,
         device="cpu",
     )
     pooled_hidden_states = torch.randn(
         1,
-        profile.max_soft_tokens,
+        profile.num_visual_tokens,
         vision_hidden_size,
         device="cpu",
     )
@@ -561,7 +602,7 @@ def _export_gemma4_vision_stages(
             "outputs": [
                 {
                     "name": "hidden_states",
-                    "shape": [1, profile.num_patches, vision_hidden_size],
+                    "shape": [1, profile.graph_num_patches, vision_hidden_size],
                     "compute_dtype": str(hidden_states.dtype).removeprefix("torch."),
                 }
             ],
@@ -1439,6 +1480,7 @@ def export_gemma4_per_layer(
         model_args=normalized_model_args,
         max_seq_len=max_seq_len,
     )
+    _validate_existing_vision_artifacts(output_dir, vision_profile)
     visual_start_idx = vision_profile.visual_start_idx
     num_visual_tokens = vision_profile.num_visual_tokens
 
@@ -1489,6 +1531,7 @@ def export_gemma4_per_layer(
     # A partially rewritten directory must never advertise the previous bundle.
     (output_dir / "text_pipeline.json").unlink(missing_ok=True)
     (output_dir / "ple_pipeline.json").unlink(missing_ok=True)
+    (output_dir / "vision_pipeline.json").unlink(missing_ok=True)
     pixel_values, pixel_position_ids = _make_vision_inputs(
         profile=vision_profile,
     )

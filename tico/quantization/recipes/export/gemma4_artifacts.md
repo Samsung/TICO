@@ -302,18 +302,17 @@ export:
     - circle_per_layer
   vision:
     granularity: encoder    # monolithic | encoder | encoder_with_post | layer | both
-    spatial_pooling: true   # default; applies to e2b_66x36_264 and its geometry alias
+    spatial_pooling: true   # default; uses the selected fixed patch geometry
 ```
 
 With `spatial_pooling: true`, the 36×66 row-major patch grid is grouped into
 264 windows of nine patches and exported with a 1×9 AveragePool at stride one.
-The pooler retains its 280 output slots, frozen activation boundaries and final
-scaling. The default is `true`; set `false` to keep the pooling MatMul. Other
-layouts and quantization policies that require the pooling matrix continue to
-use MatMul. The option applies to all five granularities, including the separate
-pooler graph in `encoder` mode and the combined graph in `encoder_with_post`.
-Integer rounding can differ between target
-kernels.
+The compact pooler produces exactly 264 output slots and retains its frozen
+activation boundaries and final scaling. The default is `true`; set `false` to
+keep the pooling MatMul. Other quantization policies that require the pooling
+matrix continue to use MatMul. The option applies to all five granularities,
+including the separate pooler graph in `encoder` mode and the combined graph in `encoder_with_post`.
+Integer rounding can differ between target kernels.
 
 | Granularity | Vision graphs |
 |---|---|
@@ -341,16 +340,16 @@ come from the loaded model rather than the E2B example values below.
 
 | File | Description |
 |---|---|
-| `vision_prefill.q.circle` | Monolithic vision tower plus `embed_vision` projection. Input `pixel_values` `[1, 2520, 768]`, output visual tokens `[264, 1536]`. |
-| `vision_patch_embedder.q.circle` | Split stage 1: patch embedding plus the baked positional embedding, output `[1, 2520, 768]`. |
-| `vision_encoder.q.circle` | `encoder` stage 2: all encoder layers in model order in one graph. Inputs are `hidden_states`, `attention_mask`, `position_embeddings_cos`, `position_embeddings_sin`; output `hidden_states` `[1, 2520, 768]`. |
+| `vision_prefill.q.circle` | Monolithic vision tower plus `embed_vision` projection. Input `pixel_values` `[1, 2376, 768]`, output visual tokens `[264, 1536]`. |
+| `vision_patch_embedder.q.circle` | Split stage 1: patch embedding plus the baked positional embedding, output `[1, 2376, 768]`. |
+| `vision_encoder.q.circle` | `encoder` stage 2: all encoder layers in model order in one graph. Inputs are `hidden_states`, `attention_mask`, `position_embeddings_cos`, `position_embeddings_sin`; output `hidden_states` `[1, 2376, 768]`. |
 | `vision_encoder_with_post.q.circle` | `encoder_with_post` stage 2: the complete encoder stack, pooler, and full post projection. Same four encoder inputs; final `visual_embeds` output `[264, 1536]`. |
 | `vision_encoder_layer_00..15.q.circle` | Split stage 2: the 16 vision encoder layers. Each takes `hidden_states` and the three tensors stored in `vision_context.pt`. |
-| `vision_pooler.q.circle` | Split stage 3: pools 2520 patches into 280 soft tokens. |
-| `vision_post_projection.q.circle` | Split stage 4: selects the 264 valid tokens and applies `embed_vision`, output `[264, 1536]`. |
-| `vision_context.pt` | Raw external context for the encoder stack or each split encoder layer: additive `attention_mask` `(1, 1, 2520, 2520)` and RoPE `cos`/`sin` `(1, 2520, 64)`. Stored once instead of embedded in encoder graphs. |
+| `vision_pooler.q.circle` | Split stage 3: pools 2376 valid patches into 264 visual tokens. |
+| `vision_post_projection.q.circle` | Split stage 4: reshapes the 264 pooled tokens, applies configured standardization and `embed_vision`, output `[264, 1536]`. |
+| `vision_context.pt` | Raw external context for the encoder stack or each split encoder layer: additive `attention_mask` `(1, 1, 2376, 2376)` and RoPE `cos`/`sin` `(1, 2376, 64)`. Stored once instead of embedded in encoder graphs. |
 | `vision_pipeline.json` | Split pipeline manifest: granularity, stage order, layer metadata, tensor shapes/dtypes, boundary observer/qparam contracts, and the `vision_context.pt` reference. |
-| `vision_profile.json` | Static image profile `e2b_66x36_264`: 1056x576 image, 36x66 patch grid, 2520 patches (2376 valid plus 144 padding), 264 visual tokens, and the `image_position_ids` hash. |
+| `vision_profile.json` | Static image profile `e2b_66x36_264`: 1056x576 image, 36x66 patch grid, processor capacity 2520 (2376 valid plus 144 padding), graph sequence 2376, 264 visual tokens, and separate processor/graph position-ID hashes. |
 | `effective_export_config.yaml` | Resolved configuration of the export run (`gemma4_export.yaml` plus `--checkpoint` and `--model`). |
 
 `encoder` writes exactly the four vision Circle files `vision_patch_embedder`,
@@ -360,10 +359,10 @@ and manifest. It does not write `vision_prefill` or `vision_encoder_layer_*`.
 changing granularity so artifacts from an earlier export do not remain beside
 the new files.
 
-With `model_args.vision.attention.layout: sdpa` the encoder stages embed the
-profile padding as a constant `key_valid` operand. They take no
+With `model_args.vision.attention.layout: sdpa` the compact encoder stages
+omit `key_valid` because every graph patch is valid. They take no
 `attention_mask` input, and `vision_context.pt` and the manifest's shared
-inputs list only the RoPE tensors. Likewise, with
+inputs list only the compact RoPE tensors. Likewise, with
 `model_args.attention.prefill_layout: sdpa` the `decoder_layer_prefill_*`
 graphs take no attention mask input, while `decoder_layer_decode_*` are
 unchanged. Both options also apply to an existing quantized checkpoint at
@@ -420,8 +419,175 @@ Circle tensors and their frozen scale/zero-point metadata when passing encoded
 values between stages, including context inputs. Matching frozen observers make
 neighboring serialized boundaries directly chainable without recalibration.
 
-Pooling, padding removal, valid-token selection, standardization, and the final
-projection keep their existing stage responsibilities and model/profile settings.
+The host removes patch padding before patch embedding. Pooling produces only
+valid tokens, so post projection needs no dummy-token slice or gather. Pooling
+order, normalization and scaling, observer boundaries, standardization, and the
+final projection keep their existing semantics.
+
+### Compact static vision inputs
+
+The static profile is the source of both processor and graph geometry. It keeps
+`num_patches` as the processor's padded capacity and exposes
+`graph_num_patches = num_valid_patches = patch_grid_height * patch_grid_width`.
+The valid pooled count is checked against
+`(patch_grid_height // pooling_kernel_size) * (patch_grid_width // pooling_kernel_size)`.
+Neither `max_soft_tokens` nor the HF config's `default_output_length` is replaced
+with that count.
+
+| E2B default tensor or property | Processor / previous graph | Compact static graph |
+|---|---|---|
+| `pixel_values` | `[1, 2520, 768]` | `[1, 2376, 768]` |
+| `image_position_ids` (host specialization input) | `[1, 2520, 2]` | `[1, 2376, 2]` |
+| Patch/encoder hidden states | `[1, 2520, 768]` | `[1, 2376, 768]` |
+| Additive mask, explicit attention | `[1, 1, 2520, 2520]` | `[1, 1, 2376, 2376]` |
+| Vision RoPE `cos` and `sin` | `[1, 2520, 64]` each | `[1, 2376, 64]` each |
+| Pooler output slots | 280 | 264 |
+| Projected visual embeddings | `[264, 1536]` | `[264, 1536]` |
+
+The generic eager path uses native HF preprocessing, including adaptive resize.
+For explicit static calibration, the adapter first resizes the source PIL image
+to the configured profile dimensions with the processor's `resample` filter and
+temporarily sets `do_resize=False`. Gemma4's adaptive resize is derived from its
+patch budget and ignores an assigned `image_processor.size`; setting that field
+alone cannot enforce the static grid. The adapter restores `do_resize` even if
+preprocessing fails. HF still owns RGB conversion, normalization, patchification,
+flattening order, and text placeholders. Before a
+static vision call, `profile.compact_inputs(pixel_values, image_position_ids)`
+validates batch size one, patch-vector width, matching sequence dimensions, and
+the exact canonical row-major coordinates for the selected rectangular grid.
+The padded form must have a suffix containing only `(-1, -1)` coordinates.
+The helper then takes fixed prefix slices of both tensors. An already compact
+input is accepted only after the same exact grid validation; calling the helper
+again is idempotent. A black or all-zero valid patch remains valid because
+padding is identified by coordinates rather than pixel values.
+
+`profile.build_image_position_ids(compact=True)` generates graph coordinates;
+the default continues to generate processor coordinates. The compact graph
+bakes patch positional embeddings and uses compact RoPE, masks, Q/K/V, logits,
+residuals, and layer boundaries throughout the encoder. No dynamic boolean
+compaction runs inside the NPU graph. Padded keys did not contribute to valid
+queries in the previous masked path; removing them preserves that attention
+relationship. The explicit attention algorithm remains unchanged.
+
+All five granularities use this contract by default. Both pooling implementations
+use `N_valid = num_visual_tokens * pooling_kernel_size**2`; passing the processor
+budget of 280 as the compact pooler's output length would violate that relation.
+Spatial pooling emits only its valid rows, and the MatMul profile has only the
+valid output rows. The general HF-compatible eager vision wrapper still
+accepts padded inputs and removes their padded pooled outputs, even when the
+wrapper has a configured static profile. The profile does not implicitly select
+static execution for ordinary image, batched-image, or video calls.
+
+This optimization changes only vision patch padding. `visual_start_idx`, image
+placeholder count, visual-token order, multimodal fusion, text sequence length,
+text masks/positions, PLE, KV caches, and text-only execution retain their
+existing contracts. CPU patchification, projection layout, the existing static
+resolution profiles, generic HF resize policy, attention algorithms, and the
+Circle schema are unchanged.
+
+### Explicit static execution and host validation
+
+`QuantGemma4VisionModel.forward()` retains HF-compatible padded variable geometry.
+Static execution is explicit: `vision.static_execution(pixels, positions,
+device=device)` validates and compacts the host tensors, transfers only the
+compact pair, and yields the exact tensors to pass to the model within that
+scope. A context-local binding identifies the participating vision owner and
+the validated tensor identities and position mutation version. Forward checks
+that binding without reading device coordinates back to the host. Substituting
+inputs or mutating the bound positions is rejected. Exiting the context restores
+the previous binding, including after an exception; no temporary execution flag
+is serialized into a checkpoint.
+
+The adapter's calibration callback owns this boundary. Calibration input builders
+retain raw padded HF processor outputs, so cached samples are not implicitly
+treated as deployment inputs. Wrapped PTQ callbacks enter `static_execution`;
+raw HF/GPTQ replay validates and compacts on the host before device transfer.
+Text-only samples do not enter a vision scope. Generic benchmark and video
+execution do not inherit the callback's static choice.
+
+The debug runtime records a receipt for its validated compact coordinates after
+transfer. Reusing the exact position tensor with the same profile, mutation
+version, shape, stride, dtype, device, storage offset and data pointer skips
+repeated coordinate comparisons and device-to-host copies. Inference tensors
+without mutation counters are copied once to runtime-owned ordinary tensors.
+New or mutated external coordinates go through strict profile validation again;
+matching tensor shape alone is not a validation receipt. This host optimization
+does not change exported graph shapes, operators, schema-v2 vision metadata, or
+frozen stage boundaries.
+
+### Vision artifact compatibility
+
+Compact `vision_profile.json` and `vision_pipeline.json` use schema version 2
+and `input_layout: compact`. The profile records `graph_num_patches`,
+`graph_image_position_ids_shape`, and `graph_image_position_ids_sha256` separately
+from processor capacity and coordinates. Legacy `num_patches` and
+`image_position_ids_*` profile fields continue to describe the processor-facing
+padded tensor; explicit `processor_*` fields carry the same meaning. A hash from
+`position_ids_sha256(compact=True)` describes the compact graph specialization.
+
+The reduced sequence and pooling dimensions make old padded vision artifacts
+incompatible with compact vision context and stages. Regenerate the complete
+vision artifact set in a clean output directory. Export rejects conflicting
+existing vision-profile or pipeline metadata instead of silently reinterpreting
+it. A matching profile name alone does not establish compatibility: consumers
+must match layout/version, graph geometry, position hashes, context shapes and
+dtypes, and actual serialized stage boundaries and qparams. The debug runtime
+builds its static vision adapter directly; it does not provide a saved split
+vision pipeline loader.
+
+### Calibration and frozen checkpoints
+
+Explicit static-profile calibration uses the same validated host compaction as
+static execution, before collecting patch, encoder, attention-logit/softmax, and
+pooler activation statistics. Both raw GPTQ replay and the PTQ calibration runner
+receive compact inputs at their callbacks. Generic eager calibration retains
+padded, variable-geometry inputs. Mixing generic and compact vision statistics
+within one calibration cycle is rejected; call `enable_calibration()` to reset
+the observers and execution provenance before switching paths. A generic cycle
+cannot produce a compact deployment marker. Split graph boundaries continue to
+replay their source
+observers' frozen grids; export neither reenables observers nor edits source
+qparams. Profile-generated constants retain their separate observer ownership
+as described below.
+
+Padding can affect activation statistics even though padded keys are masked.
+Removing padded query rows and pooled slots changes the samples seen by
+percentile, histogram, MSE, and MX policies as well as range estimators. Prepare
+the original floating model, calibrate with the compact static profile, convert,
+and export that newly frozen checkpoint. The vision wrapper persists compact
+calibration provenance with the profile geometry in state dictionaries and
+whole-module checkpoints. Static quantized export requires matching provenance.
+Old padded or unmarked checkpoints are rejected with a recalibration diagnostic;
+there is no automatic qparam migration or export bypass for frozen padded grids.
+
+Generic eager benchmarks may execute a checkpoint calibrated for compact static
+deployment when its observer grids support those tensors. That executability
+does not establish benchmark accuracy for different image geometries or
+calibration distributions. Keep generic benchmark quality and fixed-profile
+deployment quality as separate measurements; neither route silently recalibrates
+the checkpoint.
+
+Reusing frozen padded qparams would be a separate Q1 experiment, not evidence of
+compact calibration. It is not supported by the production static export
+contract. Compare the original padded graph/calibration (Q0) with a fresh compact
+graph/calibration (Q2), keeping floating graph equivalence and quantized quality
+validation separate. A successful Circle export alone does not establish
+accuracy or target integer-backend equivalence.
+
+### Expected operation and memory reduction
+
+For `e2b_66x36_264`, the sequence ratio is `2376 / 2520`. Operations and tensors
+linear in sequence length, including input transfer and encoder hidden states,
+shrink by about 5.7%. Dense QK/PV work and attention-matrix element counts shrink
+by `1 - (2376 / 2520)**2`, about 11.1%. Pooler output slots decrease from 280 to
+264. These ratios follow the selected profile rather than hardcoded graph
+lengths, and apply to the corresponding dimensions for other static profiles.
+
+These are theoretical reductions, not measured NPU latency or peak memory.
+Serialized Circle inspection establishes the exported dimensions and operators;
+PyTorch/reference timing cannot establish target NPU performance. Measure patch
+embedding, encoder, pooling, post projection, total vision latency, transfer,
+context-artifact size and peak memory on the intended compiler/runtime.
 
 ### Encoder with post projection
 
@@ -461,8 +627,9 @@ The four inputs follow the encoder contract above: hidden states `[1, S, H]`,
 mask `[1, 1, S, S]`, and each RoPE tensor `[1, S, D]`. Mask and RoPE remain
 external inputs from `vision_context.pt`. The output is final visual embeddings
 `[V, T]`, where `V` is the valid pooled-token count and `T` the text hidden width.
-The complete post projection retains padded-token removal, reshape, related
-observers, configured standardization, dtype conversion, and `embed_vision`.
+The complete post projection retains reshape, related observers, configured
+standardization, dtype conversion, and `embed_vision`. Compact pooling has no
+padded tokens to remove.
 Its output semantics match the existing four-stage and monolithic paths.
 
 The manifest contains exactly two stages, `patch_embedder` and

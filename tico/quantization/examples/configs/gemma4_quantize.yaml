@@ -26,6 +26,9 @@ calibration:
 
 model_args:
   vision:
+    # Fixed-geometry calibration validates HF patch coordinates and removes the
+    # processor's suffix padding before collecting vision activation statistics.
+    # Compact export requires a newly calibrated checkpoint from this contract.
     profile: e2b_66x36_264
     validate_static_layout: false
 

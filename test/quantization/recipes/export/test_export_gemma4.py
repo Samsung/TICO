@@ -82,9 +82,11 @@ class FakeVision(torch.nn.Module):
             default_output_length=4,
         )
 
-    def as_export_module(self, mode, *, pixel_position_ids, spatial_pooling=False):
+    def as_export_module(
+        self, mode, *, pixel_position_ids, spatial_pooling=False, static_profile=None
+    ):
         """Return the trivial static vision module."""
-        del mode, pixel_position_ids, spatial_pooling
+        del mode, pixel_position_ids, spatial_pooling, static_profile
         return FakeVisionExport()
 
 
