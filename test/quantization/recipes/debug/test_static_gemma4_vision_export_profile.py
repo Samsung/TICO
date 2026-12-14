@@ -158,59 +158,32 @@ class TestGemma4StaticVisionExportProfile(unittest.TestCase):
         runtime._prefill_fused = mock.Mock(return_value=torch.ones(1))
         return runtime
 
-    def test_processor_boundary_is_the_only_full_validation_on_repeated_prefill(self):
-        """Build, repeated prefill, and module cache hits read coordinates once."""
+    def test_repeated_prefill_revalidates_host_coordinates_without_receipts(self):
+        """A cached graph never authorizes changed external coordinates."""
         runtime = self._runtime()
-        original = Gemma4StaticVisionProfile.validate_image_position_ids
-        calls = []
-
-        def validate(profile, positions, **kwargs):
-            calls.append(positions)
-            return original(profile, positions, **kwargs)
-
-        with mock.patch.object(
-            Gemma4StaticVisionProfile, "validate_image_position_ids", new=validate
-        ):
-            batch = runtime.build_static_inputs("prompt", None)
-            self.assertEqual(len(calls), 1)
-            with mock.patch.object(
-                Gemma4StaticVisionProfile,
-                "compact_inputs",
-                side_effect=AssertionError("repeated host validation"),
-            ):
-                runtime.prefill(batch)
-                runtime.prefill(batch)
-                runtime._get_or_create_vision_prefill(batch["image_position_ids"])
-            self.assertEqual(len(calls), 1)
+        batch = runtime.build_static_inputs("prompt", None)
+        self.assertEqual(batch["image_position_ids"].device.type, "cpu")
+        runtime.prefill(batch)
+        runtime.prefill(batch)
         self.assertEqual(runtime._wrapped_model.vision_model.export_calls, 1)
+        self.assertFalse(hasattr(runtime, "_validated_vision_positions"))
+        batch["image_position_ids"][0, 0, 0] = 9
+        with self.assertRaisesRegex(ValueError, "does not match"):
+            runtime.prefill(batch)
 
-    def test_external_inputs_validate_once_and_mutations_invalidate_receipt(self):
-        """A receipt proves exact coordinates, not just a compatible tensor shape."""
+    def test_external_inputs_are_compacted_and_keep_coordinates_on_host(self):
         runtime = self._runtime()
         profile = runtime.vision_profile
         pixels = torch.zeros(1, profile.num_patches, profile.patch_vector_size)
-        positions = profile.build_image_position_ids()
-        with mock.patch.object(
-            Gemma4StaticVisionProfile,
-            "compact_inputs",
-            autospec=True,
-            side_effect=Gemma4StaticVisionProfile.compact_inputs,
-        ) as compact:
-            pixels, positions = runtime._prepare_vision_inputs(pixels, positions)
-            self.assertEqual(compact.call_count, 1)
+        pixels, positions = runtime._prepare_vision_inputs(
+            pixels, profile.build_image_position_ids()
+        )
+        self.assertEqual(pixels.shape[1], profile.graph_num_patches)
+        self.assertEqual(positions.device.type, "cpu")
+        runtime._get_or_create_vision_prefill(positions)
+        positions[0, 0, 0] = 9
+        with self.assertRaisesRegex(ValueError, "does not match"):
             runtime._get_or_create_vision_prefill(positions)
-            runtime._prepare_vision_inputs(pixels, positions)
-            runtime._get_or_create_vision_prefill(positions)
-            self.assertEqual(compact.call_count, 1)
-            changed = positions.clone()
-            changed[0, 0, 0] = 9
-            with self.assertRaisesRegex(ValueError, "does not match"):
-                runtime._prepare_vision_inputs(pixels, changed)
-            positions[0, 0, 0] = 9
-            with self.assertRaisesRegex(ValueError, "does not match"):
-                runtime._get_or_create_vision_prefill(positions)
-            with self.assertRaisesRegex(ValueError, "does not match"):
-                runtime._prepare_vision_inputs(pixels, positions)
 
     def test_invalid_external_geometry_rejects_before_pixel_transfer(self):
         """External compact shapes alone cannot authorize the vision graph."""
@@ -238,22 +211,15 @@ class TestGemma4StaticVisionExportProfile(unittest.TestCase):
                 torch.zeros(1, 5, 3), batch["image_position_ids"]
             )
 
-    def test_inference_mode_build_owns_tracked_coordinates_once(self):
-        """Inference-mode callers retain the same validation-free hot path."""
+    def test_inference_mode_uses_plain_host_validation(self):
         runtime = self._runtime()
         with torch.inference_mode():
             batch = runtime.build_static_inputs("prompt", None)
-            self.assertFalse(batch["image_position_ids"].is_inference())
-            with mock.patch.object(
-                Gemma4StaticVisionProfile,
-                "compact_inputs",
-                side_effect=AssertionError("repeated host validation"),
-            ):
-                runtime.prefill(batch)
-                runtime.prefill(batch)
-        batch["image_position_ids"][0, 0, 0] = 9
-        with self.assertRaisesRegex(ValueError, "does not match"):
             runtime.prefill(batch)
+            runtime.prefill(batch)
+            batch["image_position_ids"][0, 0, 0] = 9
+            with self.assertRaisesRegex(ValueError, "does not match"):
+                runtime.prefill(batch)
 
     def test_builder_returns_complete_static_vision_stage(self) -> None:
         """The shared builder should specialize vision and retain projection."""
@@ -359,14 +325,7 @@ class TestGemma4StaticVisionExportProfile(unittest.TestCase):
         self.addCleanup(handle.remove)
         positions = profile.build_image_position_ids(compact=True)
         pixels = torch.rand(1, profile.graph_num_patches, profile.patch_vector_size)
-        with (
-            mock.patch.object(
-                encoder,
-                "_make_bidirectional_mask",
-                side_effect=AssertionError("static runtime generated a mask"),
-            ),
-            torch.no_grad(),
-        ):
+        with torch.no_grad():
             module = StaticGemma4Runtime._get_or_create_vision_prefill(
                 runtime, positions
             )
@@ -375,7 +334,7 @@ class TestGemma4StaticVisionExportProfile(unittest.TestCase):
                 runtime, positions
             )(pixels)
         self.assertEqual(seen, [None, None])
-        self.assertIsNone(encoder.attention_mask_template)
+        self.assertFalse(hasattr(encoder, "attention_mask_template"))
         torch.testing.assert_close(first, second, atol=0, rtol=0)
 
     def test_runtime_rejects_legacy_quantized_vision_before_building(self) -> None:
@@ -383,7 +342,6 @@ class TestGemma4StaticVisionExportProfile(unittest.TestCase):
         vision_model = object.__new__(QuantGemma4VisionModel)
         nn.Module.__init__(vision_model)
         vision_model._mode = Mode.QUANT
-        vision_model.static_vision_profile = self.profile
         wrapped_model = _FakeWrappedModel()
         wrapped_model.vision_tower = _FakePTQWrapper(vision_model)
         runtime = cast(
@@ -395,7 +353,7 @@ class TestGemma4StaticVisionExportProfile(unittest.TestCase):
                 vision_profile=self.profile,
             ),
         )
-        with self.assertRaisesRegex(RuntimeError, "Reprepare, recalibrate"):
+        with self.assertRaisesRegex(RuntimeError, "[Rr]eprepare, recalibrate"):
             StaticGemma4Runtime._get_or_create_vision_prefill(
                 runtime, self.position_ids
             )

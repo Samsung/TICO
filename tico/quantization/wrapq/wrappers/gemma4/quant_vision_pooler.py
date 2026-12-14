@@ -48,8 +48,8 @@ class QuantGemma4VisionPooler(QuantModuleBase):
     input and the pooled output so that activation quantization ranges are
     calibrated on both sides of the pooler.
 
-    Static export owns small independent snapshots of the activation boundaries
-    and specializes only its pooling matrix grid. Source observers stay unchanged.
+    Static export specializes the pooling matrix geometry while retaining exact
+    independent snapshots of every frozen observer. Source state stays unchanged.
     """
 
     root_hidden_size: torch.Tensor
@@ -387,7 +387,7 @@ class QuantGemma4VisionPooler(QuantModuleBase):
         )
         specialized.training = self.training
         specialized.root_hidden_size = self.root_hidden_size.detach().clone()
-        specialized.register_buffer("pool_weights", weights)
+        specialized.register_buffer("pool_weights", weights, persistent=False)
         specialized.num_valid_outputs = num_valid_outputs
         for source, profile in zip(
             self._all_observers(), specialized._all_observers(), strict=True
@@ -395,14 +395,22 @@ class QuantGemma4VisionPooler(QuantModuleBase):
             profile.to(device=self.root_hidden_size.device)
             if self._mode is Mode.QUANT:
                 state = source.require_frozen()
-                if source is self.obs_pool_weight:
-                    # A new matrix needs its own numerical grid, but inherits the
-                    # source's execution policy at profile construction time.
-                    profile.set_fake_quant_enabled(state.fake_quant_enabled)
-                    profile.collect(weights)
-                    profile.install_candidate(profile.derive_candidate())
-                else:
-                    profile.install_candidate(state)
+                if (
+                    source is self.obs_pool_weight
+                    and state.fake_quant_enabled
+                    and source.channel_axis is not None
+                    and state.scale is not None
+                ):
+                    axis = source.channel_axis
+                    if (
+                        not -weights.ndim <= axis < weights.ndim
+                        or weights.shape[axis] != state.scale.numel()
+                    ):
+                        raise ValueError(
+                            "Gemma4 vision pool_weight export does not match the frozen per-channel extent. "
+                            "Use a per-tensor pool_weight observer, or reprepare and recalibrate for the requested geometry."
+                        )
+                profile.install_candidate(state)
             else:
                 profile.set_fake_quant_enabled(source.fake_quant_enabled)
         specialized.set_extra_state(self.get_extra_state())

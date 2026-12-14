@@ -45,6 +45,7 @@ from tico.quantization.wrapq.wrappers.gemma4.quant_vision_model import (
 from tico.quantization.wrapq.wrappers.gemma4.static_vision_profile import (
     Gemma4StaticVisionProfile,
 )
+from tico.quantization.wrapq.wrappers.gemma4.utils import compact_gemma4_vision_inputs
 from tico.quantization.wrapq.wrappers.gemma4.vision_split_export import (
     build_gemma4_vision_split_export_bundle,
 )
@@ -174,6 +175,13 @@ class TestGemma4VisionEncoderExport(unittest.TestCase):
             with torch.no_grad():
                 model(pixel_values, positions)
             model.freeze_qparams()
+        pixel_values, positions = compact_gemma4_vision_inputs(
+            pixel_values,
+            positions,
+            patch_size=model.vision_tower.config.patch_size,
+            pooling_kernel_size=model.vision_tower.config.pooling_kernel_size,
+            position_embedding_size=model.vision_tower.config.position_embedding_size,
+        )[0]
         before = _observer_state(model)
         bundle = build_gemma4_vision_split_export_bundle(
             model,
@@ -239,8 +247,8 @@ class TestGemma4VisionEncoderExport(unittest.TestCase):
                 self.assertFalse(torch.allclose(encoded, reversed_output))
                 self._assert_observer_state(before, model)
 
-    def test_padded_profile_preserves_valid_token_selection(self):
-        """Padded patches and pooled slots stay in their established stages."""
+    def test_processor_padding_is_removed_before_static_export(self):
+        """Padded eager inputs produce a compact graph with only valid patch/pooled rows."""
         for quantized in (False, True):
             with self.subTest(quantized=quantized), torch.no_grad():
                 model, bundle, pixels, before = self._build(
@@ -249,8 +257,8 @@ class TestGemma4VisionEncoderExport(unittest.TestCase):
                 hidden = bundle.patch_embedder(pixels)
                 encoded = bundle.encoder(hidden, *_context(bundle))
                 pooled = bundle.pooler(encoded)
-                self.assertEqual(encoded.shape, (1, 8, 8))
-                self.assertEqual(pooled.shape, (1, 2, 8))
+                self.assertEqual(encoded.shape, (1, 4, 8))
+                self.assertEqual(pooled.shape, (1, 1, 8))
                 actual = bundle.post_projection(pooled)
                 self.assertEqual(actual.shape, (1, 4))
                 torch.testing.assert_close(
@@ -277,15 +285,10 @@ class TestGemma4VisionEncoderExport(unittest.TestCase):
                 )
                 for obs in observers
             ]
-            mask_spy = stack.enter_context(
-                patch.object(
-                    encoder.obs_attention_mask, "fake_quant", side_effect=AssertionError
-                )
-            )
+            self.assertFalse(hasattr(encoder, "obs_attention_mask"))
             bundle.encoder(hidden, *_context(bundle))
             for spy in spies:
                 self.assertEqual(spy.call_count, 1)
-            self.assertEqual(mask_spy.call_count, 0)
         self._assert_observer_state(before, model)
 
     def test_no_quant_does_not_call_boundary_observers(self):

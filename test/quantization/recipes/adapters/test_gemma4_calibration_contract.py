@@ -12,11 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Static GPTQ/PTQ input and persistent sensitivity contract regression."""
+"""Compact GPTQ/PTQ input and persistent sensitivity contract regression."""
 
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
@@ -27,14 +28,9 @@ from test.quantization.recipes.optional_dependency_stubs import (
 
 install_optional_dependency_stubs()
 
-from tico.quantization.algorithm.gemma4_gptq.quantizer import Gemma4GPTQQuantizer
-from tico.quantization.config.gemma4_gptq import Gemma4GPTQConfig
 from tico.quantization.recipes.adapters.gemma4 import Gemma4Adapter
 from tico.quantization.recipes.context import RecipeContext
 from tico.quantization.recipes.stages.gptq import GPTQStage
-from tico.quantization.wrapq.wrappers.gemma4.static_vision_profile import (
-    Gemma4StaticVisionProfile,
-)
 
 
 class _ReplayModel(torch.nn.Module):
@@ -45,56 +41,29 @@ class _ReplayModel(torch.nn.Module):
 class TestGemma4CalibrationContract(unittest.TestCase):
     def setUp(self):
         self.adapter = Gemma4Adapter()
-        self.profile = Gemma4StaticVisionProfile(
-            name="custom",
-            visual_start_idx=1,
-            num_visual_tokens=4,
-            max_soft_tokens=5,
-            patch_grid_height=4,
-            patch_grid_width=4,
-            patch_size=4,
-            pooling_kernel_size=2,
-        )
 
-    def _context(self, *, static=True):
+    def _context(self, *, fixed=False):
         return RecipeContext(
             cfg={
-                "calibration": {"dataset": "vqav2", "n_samples": 2},
+                "calibration": {
+                    "dataset": "vqav2",
+                    "n_samples": 2,
+                    **({"image_height": 32, "image_width": 48} if fixed else {}),
+                },
                 "runtime": {"show_progress": False},
                 "model": {"name_or_path": "synthetic"},
             },
             adapter=self.adapter,
             model=_ReplayModel(),
-            artifacts={"gemma4_static_vision_profile": self.profile} if static else {},
         )
-
-    def test_gptq_collector_and_raw_replay_use_compact_inputs(self):
-        ctx = self._context()
-        model = ctx.model
-        quantizer = Gemma4GPTQQuantizer(Gemma4GPTQConfig())
-        quantizer.prepare(model)
-        batch = {
-            "pixel_values": torch.randn(
-                1, self.profile.num_patches, self.profile.patch_vector_size
-            ),
-            "image_position_ids": self.profile.build_image_position_ids(),
-        }
-        self.adapter.forward_calibration(ctx, model, [batch], desc="synthetic")
-        self.assertEqual(
-            quantizer.cache_kwargs["pixel_values"][0].shape[1],
-            self.profile.graph_num_patches,
-        )
-        self.assertEqual(
-            quantizer._vision_cache_kwargs["pixel_values"][0].shape[1],
-            self.profile.graph_num_patches,
-        )
-        model.forward = quantizer._orig_model_forward
-        replay = {key: values[0] for key, values in quantizer.cache_kwargs.items()}
-        self.assertEqual(model(**replay).shape[1], self.profile.graph_num_patches)
-        self.assertEqual(batch["pixel_values"].shape[1], self.profile.num_patches)
 
     def test_sensitivity_cache_requires_matching_execution_and_preprocessing(self):
+        from transformers.models.gemma4.image_processing_gemma4 import (
+            Gemma4ImageProcessor,
+        )
+
         ctx = self._context()
+        ctx.processor = SimpleNamespace(image_processor=Gemma4ImageProcessor())
         sensitivity = {"linear": torch.tensor([1.0])}
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "sensitivity.pt"
@@ -106,13 +75,21 @@ class TestGemma4CalibrationContract(unittest.TestCase):
                 GPTQStage._resolve_sensitivity(ctx, save)
             actual = GPTQStage._resolve_sensitivity(ctx, load)
             self.assertTrue(torch.equal(actual["linear"], sensitivity["linear"]))
+            ctx.cfg["export"] = {"vision": {"profile": "e2b_57x42_266"}}
+            actual = GPTQStage._resolve_sensitivity(ctx, load)
+            self.assertTrue(torch.equal(actual["linear"], sensitivity["linear"]))
             with self.assertRaisesRegex(ValueError, "Recompute.*sensitivity.mode=save"):
-                GPTQStage._resolve_sensitivity(self._context(static=False), load)
+                GPTQStage._resolve_sensitivity(self._context(fixed=True), load)
+            original_budget = ctx.processor.image_processor.max_soft_tokens
+            ctx.processor.image_processor.max_soft_tokens = 70
+            with self.assertRaisesRegex(ValueError, "incompatible calibration"):
+                GPTQStage._resolve_sensitivity(ctx, load)
+            ctx.processor.image_processor.max_soft_tokens = original_budget
             ctx.cfg["runtime"]["seed"] = 123
             with self.assertRaisesRegex(ValueError, "incompatible calibration"):
                 GPTQStage._resolve_sensitivity(ctx, load)
 
-    def test_legacy_static_sensitivity_cache_is_rejected(self):
+    def test_sensitivity_cache_without_provenance_is_rejected(self):
         ctx = self._context()
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "sensitivity.pt"

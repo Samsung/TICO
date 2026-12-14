@@ -26,6 +26,7 @@ install_optional_dependency_stubs()
 import json
 import tempfile
 import unittest
+from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -148,7 +149,6 @@ class FakeVisionLayer(torch.nn.Module):
 class FakeEncoder(torch.nn.Module):
     """Provide the static Gemma4 encoder contract used by split export."""
 
-    attention_mask_template: torch.Tensor | None
     position_embeddings_cos_template: torch.Tensor
     position_embeddings_sin_template: torch.Tensor
 
@@ -159,21 +159,13 @@ class FakeEncoder(torch.nn.Module):
             [FakePTQWrapper(FakeVisionLayer(index)) for index in range(num_layers)]
         )
         self.obs_act_in = FakeObserver("encoder_act_in", 0.25)
-        self.obs_attention_mask = FakeObserver("encoder_attention_mask", 0.5)
         self.obs_position_cos = FakeObserver("encoder_position_cos", 0.125)
         self.obs_position_sin = FakeObserver("encoder_position_sin", 0.125)
         self.obs_encoder_out = FakeObserver("encoder_out", 0.25)
 
     def materialize_templates(self, pixel_position_ids: torch.Tensor) -> None:
         """Create deterministic mask and RoPE templates from fixed coordinates."""
-        valid = (pixel_position_ids[..., 0] >= 0).float()
-        attention_mask = (1.0 - valid.unsqueeze(2) * valid.unsqueeze(1)) * -4.0
         clamped = pixel_position_ids.clamp(min=0).float()
-        self.register_buffer(
-            "attention_mask_template",
-            None if bool(valid.all()) else attention_mask.unsqueeze(1),
-            persistent=False,
-        )
         self.register_buffer(
             "position_embeddings_cos_template",
             clamped / 8.0,
@@ -187,16 +179,13 @@ class FakeEncoder(torch.nn.Module):
 
     def forward_export(self, inputs_embeds: torch.Tensor) -> torch.Tensor:
         """Run the monolithic encoder path with baked shared context."""
-        attention_mask = self.attention_mask_template
-        if attention_mask is not None:
-            attention_mask = self.obs_attention_mask.fake_quant(attention_mask)
         cos = self.obs_position_cos.fake_quant(self.position_embeddings_cos_template)
         sin = self.obs_position_sin.fake_quant(self.position_embeddings_sin_template)
         hidden_states = self.obs_act_in.fake_quant(inputs_embeds)
         for layer in self.layers:
             hidden_states = layer(
                 hidden_states,
-                attention_mask=attention_mask,
+                attention_mask=None,
                 position_embeddings=(cos, sin),
             )
         return self.obs_encoder_out.fake_quant(hidden_states)
@@ -205,34 +194,9 @@ class FakeEncoder(torch.nn.Module):
 class FakeSDPAEncoder(FakeEncoder):
     """Model an encoder whose layers use the fused ``sdpa`` attention layout."""
 
-    key_valid_template: torch.Tensor | None
-
     def uses_sdpa_attention(self) -> bool:
         """Report the fused layout, as the production encoder does."""
         return True
-
-    def materialize_templates(self, pixel_position_ids: torch.Tensor) -> None:
-        """Represent padding only when the prepared profile actually has it."""
-        super().materialize_templates(pixel_position_ids)
-        valid = pixel_position_ids[..., 0] >= 0
-        self.register_buffer(
-            "key_valid_template",
-            None if bool(valid.all()) else valid.to(torch.uint8),
-            persistent=False,
-        )
-
-    def forward_export(self, inputs_embeds: torch.Tensor) -> torch.Tensor:
-        """Run the monolithic path with the constant keep vector."""
-        cos = self.obs_position_cos.fake_quant(self.position_embeddings_cos_template)
-        sin = self.obs_position_sin.fake_quant(self.position_embeddings_sin_template)
-        hidden_states = self.obs_act_in.fake_quant(inputs_embeds)
-        for layer in self.layers:
-            hidden_states = layer(
-                hidden_states,
-                attention_mask=self.key_valid_template,
-                position_embeddings=(cos, sin),
-            )
-        return self.obs_encoder_out.fake_quant(hidden_states)
 
 
 class FakeEncoderExport(torch.nn.Module):
@@ -548,7 +512,6 @@ class TestGemma4VisionSplitBundle(unittest.TestCase):
         layer = Gemma4VisionEncoderLayerExportAdapter(
             FakeIdentityVisionLayer(),
             mode=Mode.NO_QUANT,
-            attention_mask_observer=observer,
             position_cos_observer=observer,
             position_sin_observer=observer,
             input_observer=observer,
@@ -619,7 +582,7 @@ class TestGemma4VisionSplitBundle(unittest.TestCase):
             ]
             self.assertEqual(len(tensor_inputs), 3)
         for stage in (*bundle.encoder_layers, bundle.encoder):
-            self.assertIsNone(stage.key_valid)
+            self.assertFalse(hasattr(stage, "key_valid"))
             with self.assertRaises(TypeError):
                 stage(hidden_states, torch.zeros(1, 1, 4, 4), *context)
 
@@ -629,7 +592,7 @@ class TestGemma4VisionSplitBundle(unittest.TestCase):
         hidden = bundle.patch_embedder(pixel_values)
         context = (bundle.position_embeddings_cos, bundle.position_embeddings_sin)
         for stage in (*bundle.encoder_layers, bundle.encoder):
-            self.assertIsNone(stage.attention_mask)
+            self.assertFalse(hasattr(stage, "attention_mask"))
             stage(hidden, *context)
             with self.assertRaises(TypeError):
                 stage(hidden, torch.zeros(1, 1, 4, 4), *context)
@@ -1142,6 +1105,31 @@ class TestGemma4VisionSplitRecipe(unittest.TestCase):
                 )
         prepare_model.assert_not_called()
 
+    def test_deployment_profile_is_export_local_and_independent_of_eager_layout(self):
+        original = {
+            "vision": {
+                "validate_static_layout": True,
+                "visual_start_idx": 99,
+                "num_visual_tokens": 7,
+            }
+        }
+        before = deepcopy(original)
+        for name, token_count in (("e2b_66x36_264", 264), ("e2b_57x42_266", 266)):
+            args = gemma_export._normalize_model_args(
+                original, max_seq_len=1024, vision_export_config={"profile": name}
+            )
+            self.assertEqual(args["vision"]["profile"], name)
+            self.assertEqual(args["vision"]["num_visual_tokens"], token_count)
+            self.assertEqual(args["vision"]["visual_start_idx"], 1)
+            self.assertEqual(original, before)
+        default = gemma_export._normalize_model_args(original, max_seq_len=1024)
+        self.assertEqual(default["vision"]["profile"], "e2b_66x36_264")
+        custom = gemma_export._normalize_model_args(
+            {}, max_seq_len=4, vision_export_config=_model_args()["vision"]
+        )
+        self.assertEqual(custom["vision"]["patch_grid_height"], 2)
+        self.assertEqual(custom["vision"]["num_visual_tokens"], 4)
+
     def test_adapter_forwards_nested_vision_export_options(self) -> None:
         """The model adapter should route nested vision options to the exporter."""
         model = torch.nn.Identity()
@@ -1181,6 +1169,10 @@ class TestGemma4VisionSplitRecipe(unittest.TestCase):
             strict=False,
             vision_granularity="encoder_with_post",
             spatial_pooling=False,
+            vision_export_config={
+                "granularity": "encoder_with_post",
+                "spatial_pooling": False,
+            },
             ple_embedding_format="auto",
             ple_prefill_split=False,
             finalize_compatibility="strict",

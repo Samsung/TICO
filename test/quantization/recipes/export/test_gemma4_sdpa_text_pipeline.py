@@ -53,6 +53,9 @@ from tico.quantization.wrapq.wrappers.gemma4.quant_text_attention import (
 from tico.quantization.wrapq.wrappers.gemma4.quant_text_decoder_layer import (
     QuantGemma4TextDecoderLayer,
 )
+from tico.quantization.wrapq.wrappers.gemma4.static_vision_profile import (
+    build_gemma4_static_vision_profile,
+)
 from tico.quantization.wrapq.wrappers.gemma4.utils import (
     resolve_gemma4_shared_kv_suffix,
 )
@@ -136,8 +139,9 @@ class TestGemma4SDPATextPipeline(unittest.TestCase):
             ids = torch.ones(1, 10, dtype=torch.long)
             ids[:, :4] = 10
             _, _, vision, text = _unwrap_gemma4_components(model)
-            profile = vision.static_vision_profile
-            assert profile is not None
+            profile = build_gemma4_static_vision_profile(
+                args, vision_config=vision.config, max_seq_len=10
+            )
             pixels = torch.randn(1, profile.num_patches, profile.patch_vector_size)
             positions = profile.build_image_position_ids()
             with torch.no_grad():

@@ -474,8 +474,8 @@ class TestGemma4AdapterModelLoading(_ModelLoadingContractMixin, unittest.TestCas
         self.assertEqual(events, ["processor", "primary", "eval", "no_moe"])
         self.assertNotIn("gemma4_ple_scale_fused_modules", ctx.artifacts)
 
-    def test_ple_fusion_setting_and_static_profile_order_are_preserved(self):
-        """PLE fusion honors its setting and precedes static profile handling."""
+    def test_ple_fusion_and_export_geometry_are_independent_of_compact_execution(self):
+        """Raw compact execution is installed regardless of deployment geometry."""
         for fuse_enabled in (True, False):
             with self.subTest(ple_embedding_scale_fusion=fuse_enabled):
                 events: list[str] = []
@@ -483,56 +483,26 @@ class TestGemma4AdapterModelLoading(_ModelLoadingContractMixin, unittest.TestCas
                 primary = _FakeAutoClass(events, "primary", result=model)
                 cfg = _recipe_cfg()
                 cfg["model_args"] = {
-                    "text": {"ple_embedding_scale_fusion": fuse_enabled},
-                    "vision": {"profile": "fake_profile"},
+                    "text": {"ple_embedding_scale_fusion": fuse_enabled}
                 }
+                cfg["export"] = {"vision": {"profile": "deployment_only"}}
                 original_model_args = cfg["model_args"]
-                normalized_model_args = {"normalized": True}
-                captured: dict[str, Any] = {}
-
-                def fake_validate_processor(processor):
-                    events.append("validate_processor")
-                    captured["validated_processor"] = processor
-
-                profile = SimpleNamespace(validate_processor=fake_validate_processor)
-
-                def fake_canonicalize(model_args):
-                    events.append("canonicalize")
-                    captured["canonicalize_input"] = model_args
-                    return normalized_model_args
-
-                def fake_build_profile(model_args, *, vision_config, max_seq_len):
-                    events.append("build_profile")
-                    captured["profile_args"] = (model_args, vision_config, max_seq_len)
-                    return profile
-
                 ctx = RecipeContext(cfg=cfg, adapter=Gemma4Adapter())
                 with (
                     self._loading_boundaries(events, primary=primary, legacy=None),
-                    patch.object(
-                        gemma4_mod,
-                        "canonicalize_gemma4_static_vision_model_args",
-                        fake_canonicalize,
-                    ),
-                    patch.object(
-                        gemma4_mod,
-                        "build_gemma4_static_vision_profile",
-                        fake_build_profile,
+                    patch(
+                        "tico.quantization.wrapq.wrappers.gemma4.vision_compaction.install_gemma4_compact_vision",
+                        side_effect=lambda model: events.append("compact_vision"),
                     ),
                 ):
                     Gemma4Adapter().load_model(ctx)
-
                 expected_events = ["processor", "primary", "eval", "no_moe"]
                 if fuse_enabled:
                     expected_events.append("ple_fusion")
-                expected_events += [
-                    "canonicalize",
-                    "build_profile",
-                    "validate_processor",
-                ]
+                expected_events.append("compact_vision")
                 self.assertEqual(events, expected_events)
-                self.assertEqual(len(primary.calls), 1)
-
+                self.assertIs(ctx.cfg["model_args"], original_model_args)
+                self.assertNotIn("gemma4_static_vision_profile", ctx.artifacts)
                 if fuse_enabled:
                     self.assertEqual(
                         ctx.artifacts["gemma4_ple_scale_fused_modules"], ["fused"]
@@ -540,14 +510,16 @@ class TestGemma4AdapterModelLoading(_ModelLoadingContractMixin, unittest.TestCas
                 else:
                     self.assertNotIn("gemma4_ple_scale_fused_modules", ctx.artifacts)
 
-                self.assertIs(captured["canonicalize_input"], original_model_args)
-                self.assertEqual(
-                    captured["profile_args"],
-                    (normalized_model_args, model.config.vision_config, 2048),
-                )
-                self.assertIs(captured["validated_processor"], ctx.processor)
-                self.assertIs(ctx.cfg["model_args"], normalized_model_args)
-                self.assertIs(ctx.artifacts["gemma4_static_vision_profile"], profile)
+    def test_old_inference_profile_rejected_before_loading(self):
+        events: list[str] = []
+        cfg = _recipe_cfg()
+        cfg["model_args"] = {"vision": {"profile": "e2b_66x36_264"}}
+        primary = _FakeAutoClass(events, "primary", result=_FakeModel(events))
+        ctx = RecipeContext(cfg=cfg, adapter=Gemma4Adapter())
+        with self._loading_boundaries(events, primary=primary, legacy=None):
+            with self.assertRaisesRegex(ValueError, "export.vision.profile"):
+                Gemma4Adapter().load_model(ctx)
+        self.assertEqual(events, [])
 
 
 if __name__ == "__main__":

@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Actual HF processor coverage across static benchmark input builders."""
+"""Native HF image/video processing and universal host-compaction coverage."""
 
 import unittest
 from typing import Any
@@ -38,6 +38,18 @@ from tico.quantization.wrapq.wrappers.gemma4.static_vision_profile import (
 from test.quantization.recipes.adapters.test_gemma4_image_calibration import _Processor
 
 
+def native_gemma4_processor():
+    """Real HF processor and offline tokenizer, including native video support."""
+    processor = _Processor().delegate
+    processor.chat_template = (
+        "{% for message in messages %}{% for content in message['content'] %}"
+        "{% if content['type']=='image' %}{{ '<image>' }}"
+        "{% elif content['type']=='video' %}{{ '<|video|>' }}"
+        "{% else %}{{ content['text'] }}{% endif %}{% endfor %}{% endfor %}"
+    )
+    return processor
+
+
 class _GenerationRecorder:
     def __init__(self):
         self.inputs = []
@@ -47,75 +59,86 @@ class _GenerationRecorder:
         return torch.cat([kwargs["input_ids"], torch.tensor([[1]])], dim=1)
 
 
-class TestGemma4StaticPreprocessing(unittest.TestCase):
+class TestGemma4NativePreprocessing(unittest.TestCase):
     def setUp(self):
         self.profile = get_gemma4_static_vision_profile("e2b_66x36_264")
-        self.native = _Processor().delegate
-        self.native.chat_template = (
-            "{% for message in messages %}{% for content in message['content'] %}"
-            "{% if content['type']=='image' %}{{ '<image>' }}"
-            "{% else %}{{ content['text'] }}{% endif %}{% endfor %}{% endfor %}"
-        )
-        self.processor = Gemma4StaticProcessor(self.native, self.profile)
+        self.processor = native_gemma4_processor()
 
-    def assert_compact(self, inputs, count=1):
-        self.assertEqual(tuple(inputs["pixel_values"].shape), (count, 2376, 768))
-        for positions in inputs["image_position_ids"]:
-            self.profile.validate_image_position_ids(
-                positions.unsqueeze(0), compact=True
+    def compact(self, pixels, positions):
+        from tico.quantization.wrapq.wrappers.gemma4.utils import (
+            compact_gemma4_vision_inputs,
+        )
+
+        return compact_gemma4_vision_inputs(
+            pixels,
+            positions,
+            patch_size=16,
+            pooling_kernel_size=3,
+            position_embedding_size=1024,
+        )
+
+    def assert_compaction(self, pixels, positions):
+        pairs = self.compact(pixels, positions)
+        self.assertEqual(len(pairs), pixels.shape[0])
+        for index, (image, coordinates) in enumerate(pairs):
+            valid = positions[index, :, 0] >= 0
+            valid_count = int(valid.sum())
+            self.assertEqual(tuple(image.shape), (1, valid_count, 768))
+            self.assertEqual(tuple(coordinates.shape), (1, valid_count, 2))
+            torch.testing.assert_close(image[0], pixels[index, valid], atol=0, rtol=0)
+            torch.testing.assert_close(
+                coordinates[0], positions[index, valid], atol=0, rtol=0
             )
-        self.assertEqual(
-            int((inputs["input_ids"] == self.native.image_token_id).sum()), count * 264
-        )
+        return pairs
 
-    def test_shapes_same_pixels_across_calibration_benchmark_and_runtime(self):
-        runtime = Gemma4StaticProcessor(self.native, self.profile, compact=False)
+    def test_native_shapes_pixels_and_tokens_across_image_benchmark_builders(self):
+        valid_lengths = []
         for width, height in [(96, 48), (48, 96), (48, 48), (1056, 576)]:
             with self.subTest(size=(width, height)):
                 pixels = (np.arange(width * height * 3) % 256).astype(np.uint8)
                 image = Image.fromarray(pixels.reshape(height, width, 3))
-                calibration = build_vlm_inputs(
-                    self.processor, image, "What?", max_seq_len=1024
-                )
+                inputs = build_vlm_inputs(self.processor, image, "What?")
                 llava = build_vlm_processor_inputs(
                     processor=self.processor,
                     image=image,
                     question="What?",
-                    config=LlavaBenchJudgeConfig(max_seq_len=1024, max_new_tokens=16),
-                    max_length=1008,
+                    config=LlavaBenchJudgeConfig(),
+                    max_length=None,
                 )
-                padded = runtime(
-                    images=image, text="<image> question", return_tensors="pt"
+                native = self.processor(
+                    images=image, text="<image> What?", return_tensors="pt"
                 )
-                self.assert_compact(calibration)
-                self.assert_compact(llava)
-                self.profile.validate_image_position_ids(padded["image_position_ids"])
-                torch.testing.assert_close(
-                    calibration["pixel_values"], llava["pixel_values"], atol=0, rtol=0
+                for actual in (inputs, llava):
+                    torch.testing.assert_close(
+                        actual["pixel_values"], native["pixel_values"], atol=0, rtol=0
+                    )
+                    torch.testing.assert_close(
+                        actual["image_position_ids"],
+                        native["image_position_ids"],
+                        atol=0,
+                        rtol=0,
+                    )
+                    pairs = self.assert_compaction(
+                        actual["pixel_values"], actual["image_position_ids"]
+                    )
+                    expected_tokens = pairs[0][0].shape[1] // 9
+                    self.assertEqual(
+                        int(
+                            (actual["input_ids"] == self.processor.image_token_id).sum()
+                        ),
+                        expected_tokens,
+                    )
+                self.assertEqual(inputs["pixel_values"].shape[1], 280 * 9)
+                valid_lengths.append(
+                    int((inputs["image_position_ids"][..., 0] >= 0).sum())
                 )
-                torch.testing.assert_close(
-                    calibration["pixel_values"],
-                    padded["pixel_values"][:, :2376],
-                    atol=0,
-                    rtol=0,
-                )
-                expected_image = image.convert("RGB").resize(
-                    (self.profile.image_width, self.profile.image_height),
-                    resample=self.native.image_processor.resample,
-                )
-                expected = self.native.image_processor(
-                    expected_image, do_resize=False, return_tensors="pt"
-                )
-                torch.testing.assert_close(
-                    calibration["pixel_values"],
-                    expected["pixel_values"][:, :2376],
-                    atol=0,
-                    rtol=0,
-                )
-        self.assertTrue(self.native.image_processor.do_resize)
-        self.assertEqual(self.native.image_processor.max_soft_tokens, 280)
+        self.assertGreater(len(set(valid_lengths)), 1)
+        self.assertEqual(valid_lengths[-1], 2376)
+        self.assertEqual(valid_lengths[-2], 2304)
+        self.assertEqual(self.processor.image_processor.max_soft_tokens, 280)
+        self.assertTrue(self.processor.image_processor.do_resize)
 
-    def test_actual_generation_paths_use_identical_static_pixels(self):
+    def test_actual_generation_entrypoints_retain_native_processor_outputs(self):
         image = Image.new("RGB", (40, 80), (10, 20, 30))
         model = _GenerationRecorder()
         for generate in (generate_answer, generate_image_only_answer):
@@ -128,18 +151,17 @@ class TestGemma4StaticPreprocessing(unittest.TestCase):
                 max_new_tokens=1,
                 max_seq_len=1024,
             )
+        native = self.processor(images=image, text="<image>", return_tensors="pt")
         for inputs in model.inputs:
-            self.assert_compact(inputs)
-        torch.testing.assert_close(
-            model.inputs[0]["pixel_values"],
-            model.inputs[1]["pixel_values"],
-            atol=0,
-            rtol=0,
-        )
+            torch.testing.assert_close(
+                inputs["pixel_values"], native["pixel_values"], atol=0, rtol=0
+            )
+            self.assert_compaction(inputs["pixel_values"], inputs["image_position_ids"])
 
-    def test_multiple_images_preserve_order_and_dynamic_placeholders(self):
+    def test_multiple_images_preserve_native_variable_geometry_and_placeholders(self):
         images = [
-            Image.new("RGB", (40, 80), color) for color in ((10, 20, 30), (80, 90, 100))
+            Image.new("RGB", (48, 48), (0, 0, 0)),
+            Image.new("RGB", (1056, 576), (80, 90, 100)),
         ]
         conversation = [
             {
@@ -155,7 +177,13 @@ class TestGemma4StaticPreprocessing(unittest.TestCase):
         inputs = self.processor.apply_chat_template(
             conversation, tokenize=True, return_dict=True, return_tensors="pt"
         )
-        self.assert_compact(inputs, count=2)
+        pairs = self.assert_compaction(
+            inputs["pixel_values"], inputs["image_position_ids"]
+        )
+        self.assertEqual([pair[0].shape[1] for pair in pairs], [2304, 2376])
+        self.assertEqual(
+            int((inputs["input_ids"] == self.processor.image_token_id).sum()), 256 + 264
+        )
         for index, image in enumerate(images):
             single = self.processor(images=image, text="<image>", return_tensors="pt")
             torch.testing.assert_close(
@@ -164,48 +192,76 @@ class TestGemma4StaticPreprocessing(unittest.TestCase):
                 atol=0,
                 rtol=0,
             )
-        positions = torch.where(inputs["input_ids"][0] == self.native.image_token_id)[0]
+        positions = torch.where(
+            inputs["input_ids"][0] == self.processor.image_token_id
+        )[0]
         self.assertNotEqual(int(positions[0]), self.profile.visual_start_idx)
-        self.assertGreater(int(positions[264] - positions[263]), 1)
-        self.assertEqual(images[0].size, (40, 80))
+        self.assertGreater(int(positions[256] - positions[255]), 1)
+        self.assertTrue(bool(torch.all(pairs[0][0] == 0)))
 
-    def test_conflicting_benchmark_resize_rejected(self):
-        with self.assertRaisesRegex(
-            ValueError, "conflicts with.*static vision profile"
-        ):
-            build_vlm_processor_inputs(
-                processor=self.processor,
-                image=Image.new("RGB", (40, 80)),
-                question="?",
-                config=LlavaBenchJudgeConfig(resized_height=32, resized_width=32),
-                max_length=1024,
+    def test_native_video_budget_frame_order_and_placeholder_counts(self):
+        frames = np.stack(
+            [np.full((48, 96, 3), value, np.uint8) for value in (0, 50, 100)]
+        )
+        inputs = self.processor(
+            videos=frames,
+            text=f"Leading text {self.processor.video_token} question",
+            videos_kwargs={"do_sample_frames": False, "return_metadata": True},
+            return_tensors="pt",
+        )
+        pixels = inputs["pixel_values_videos"]
+        coordinates = inputs["video_position_ids"]
+        self.assertEqual(tuple(pixels.shape), (1, 3, 70 * 9, 768))
+        pairs = self.assert_compaction(pixels.flatten(0, 1), coordinates.flatten(0, 1))
+        frame_lengths = [pair[0].shape[1] for pair in pairs]
+        expected_tokens = sum(frame_lengths) // 9
+        self.assertEqual(
+            int((inputs["input_ids"] == self.processor.video_token_id).sum()),
+            expected_tokens,
+        )
+        self.assertEqual(
+            int((inputs["input_ids"] == self.processor.tokenizer.boi_token_id).sum()), 3
+        )
+        self.assertEqual(
+            int((inputs["input_ids"] == self.processor.tokenizer.eoi_token_id).sum()), 3
+        )
+        for frame, (image, _) in zip(frames, pairs):
+            single = self.processor.video_processor(
+                videos=frame[None],
+                do_sample_frames=False,
+                return_tensors="pt",
             )
+            count = image.shape[1]
+            torch.testing.assert_close(
+                image[0], single["pixel_values_videos"][0, 0, :count], atol=0, rtol=0
+            )
+        self.assertEqual(self.processor.video_processor.max_soft_tokens, 70)
+        self.assertTrue(bool(torch.all(pairs[0][0] == 0)))
+        self.assertTrue(bool(torch.all(pairs[1][0] < pairs[2][0])))
 
-    def test_text_only_restoration_failure_and_video_rejection(self):
-        inputs = self.processor(text="text only", return_tensors="pt")
-        native = self.native(text="text only", return_tensors="pt")
-        torch.testing.assert_close(
-            inputs["input_ids"], native["input_ids"], atol=0, rtol=0
+    def test_explicit_deployment_preprocessing_stays_separate_and_exception_safe(self):
+        deployment = Gemma4StaticProcessor(self.processor, self.profile, compact=False)
+        image = Image.new("RGB", (48, 48), (10, 20, 30))
+        native = self.processor(images=image, text="<image>", return_tensors="pt")
+        fixed = deployment(images=image, text="<image>", return_tensors="pt")
+        self.profile.validate_image_position_ids(fixed["image_position_ids"])
+        self.assertEqual(
+            int((fixed["input_ids"] == self.processor.image_token_id).sum()), 264
+        )
+        self.assertEqual(
+            int((native["input_ids"] == self.processor.image_token_id).sum()), 256
         )
         with patch.object(
-            type(self.native), "__call__", side_effect=RuntimeError("processor failed")
+            type(self.processor),
+            "__call__",
+            side_effect=RuntimeError("processor failed"),
         ):
             with self.assertRaisesRegex(RuntimeError, "processor failed"):
-                self.processor(images=Image.new("RGB", (40, 80)), text="<image>")
-        self.assertTrue(self.native.image_processor.do_resize)
-        with self.assertRaisesRegex(
-            ValueError, "video evaluation.*70 soft tokens.*264 visual tokens"
-        ):
-            self.processor(
-                videos=np.zeros((2, 48, 48, 3), dtype=np.uint8), text="<video>"
-            )
-        with self.assertRaisesRegex(ValueError, "video evaluation"):
-            self.processor.apply_chat_template(
-                [{"role": "user", "content": [{"type": "video", "video": "file.mp4"}]}],
-                tokenize=True,
-            )
+                deployment(images=image, text="<image>")
+        self.assertTrue(self.processor.image_processor.do_resize)
+        self.assertEqual(self.processor.image_processor.max_soft_tokens, 280)
 
-    def test_static_mmmu_multi_image_is_rejected_and_errors_are_not_skipped(self):
+    def test_original_mmmu_multi_image_and_runtime_error_skip_policy(self):
         from tico.quantization.evaluation import mmmu_eval_utils as mmmu
 
         sample = {
@@ -226,50 +282,103 @@ class TestGemma4StaticPreprocessing(unittest.TestCase):
             n_shots=0,
             verbose=False,
         )
-        with patch.object(
-            mmmu, "load_data", return_value=[{**sample, "image_2": sample["image_1"]}]
-        ):
-            with self.assertRaisesRegex(
-                ValueError, "does not support multi-image sample"
-            ):
-                mmmu.evaluate_subject(**kwargs)
         with (
-            patch.object(mmmu, "load_data", return_value=[sample]),
+            patch.object(
+                mmmu,
+                "load_data",
+                return_value=[{**sample, "image_2": sample["image_1"]}, sample],
+            ),
             patch.object(
                 mmmu,
                 "generate_image_only_answer",
-                side_effect=RuntimeError("incompatible vision geometry"),
-            ),
+                side_effect=RuntimeError("original runtime skip"),
+            ) as generate,
         ):
-            with self.assertRaisesRegex(RuntimeError, "incompatible vision geometry"):
-                mmmu.evaluate_subject(**kwargs)
+            self.assertEqual(mmmu.evaluate_subject(**kwargs), (0, 0, 2))
+            generate.assert_called_once()
 
-    def test_static_coco_context_errors_are_not_skipped(self):
-        from tico.quantization.evaluation import vlm_eval_utils as vlm
+    def test_actual_videomme_generation_path_uses_native_frame_budget(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
 
-        sample = {
-            "id": 1,
-            "image": Image.new("RGB", (40, 80)),
-            "question": "Describe the image",
-            "question_id": "one",
-            "file_name": "one.png",
-            "answer": ["A synthetic image"],
-        }
-        with (
-            patch.object(vlm, "_require_coco_eval_dependencies"),
-            patch.object(
-                vlm,
-                "generate_answer",
-                side_effect=ValueError("sequence length exceeds context"),
+        from tico.quantization.evaluation.lmms_eval_utils import (
+            _compute_gemma4_max_num_frames_for_budget,
+        )
+        from tico.quantization.evaluation.lmms_gemma4 import (
+            patch_huggingface_wrapper_for_gemma4,
+        )
+
+        from test.quantization.evaluation.test_video_mme_gemma4 import (
+            TestPatchHuggingfaceWrapperForGemma4,
+        )
+
+        frames = np.stack(
+            [np.full((48, 96, 3), value, np.uint8) for value in (0, 50, 100)]
+        )
+        messages = [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "Leading text "},
+                    {"type": "video", "video": frames},
+                    {"type": "text", "text": "Question"},
+                ],
+            }
+        ]
+
+        class ChatMessages:
+            def __init__(self, messages):
+                self.messages = messages
+
+            def to_hf_messages(self):
+                return self.messages
+
+            def extract_media(self):
+                return [], [frames], []
+
+        class Huggingface:
+            generate_until = None
+
+        model = _GenerationRecorder()
+        wrapper: Any = Huggingface()
+        wrapper.processor = self.processor
+        wrapper.tokenizer = self.processor.tokenizer
+        wrapper.model = model
+        wrapper.task_dict = {"videomme": {"test": [object()]}}
+        wrapper.batch_size = 1
+        wrapper.rank = 1
+        wrapper.device = "cpu"
+        wrapper.device_map = None
+        wrapper.use_cache = False
+        wrapper.cache_hook = Mock()
+        wrapper.flatten = lambda nested: [item for items in nested for item in items]
+        args = ("", lambda _: messages, {"max_new_tokens": 1}, 0, "videomme", "test")
+        modules = TestPatchHuggingfaceWrapperForGemma4._make_mock_modules(Huggingface)
+        modules["lmms_eval.protocol"].ChatMessages = ChatMessages
+        collator = Mock()
+        modules["lmms_eval.utils"].Collator = Mock(return_value=collator)
+        collator.get_batched.return_value = [[args]]
+        collator.get_original.side_effect = lambda values: values
+        with patch.dict("sys.modules", modules):
+            with patch_huggingface_wrapper_for_gemma4(max_num_frames=3):
+                result = wrapper.generate_until([SimpleNamespace(args=args)])
+        self.assertEqual(len(result), 1)
+        inputs = model.inputs[0]
+        self.assertEqual(tuple(inputs["pixel_values_videos"].shape), (1, 3, 630, 768))
+        pairs = self.assert_compaction(
+            inputs["pixel_values_videos"].flatten(0, 1),
+            inputs["video_position_ids"].flatten(0, 1),
+        )
+        self.assertEqual(
+            int((inputs["input_ids"] == self.processor.video_token_id).sum()),
+            sum(pair[0].shape[1] for pair in pairs) // 9,
+        )
+        self.assertEqual(
+            _compute_gemma4_max_num_frames_for_budget(
+                max_position_embeddings=2048,
+                max_num_frames=32,
+                max_new_tokens=30,
+                processor=self.processor,
             ),
-        ):
-            with self.assertRaisesRegex(ValueError, "sequence length exceeds context"):
-                vlm.get_coco_scores_on_dataset(
-                    model=None,
-                    processor=self.processor,
-                    dataset_name="coco",
-                    ds=[sample],
-                    device="cpu",
-                    metrics=[],
-                    verbose=False,
-                )
+            21,
+        )

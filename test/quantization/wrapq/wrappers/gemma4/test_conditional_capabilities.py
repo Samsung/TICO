@@ -213,21 +213,19 @@ class TestGemma4ConditionalCapabilities(unittest.TestCase):
         for model in self._frozen_and_restored():
             encoder = model.vision_tower.wrapped.encoder.wrapped
             with mock.patch.object(
-                encoder.obs_attention_mask,
+                encoder.obs_position_cos,
                 "fake_quant",
-                wraps=encoder.obs_attention_mask.fake_quant,
+                wraps=encoder.obs_position_cos.fake_quant,
             ) as quantize_context:
                 with self.assertRaisesRegex(RuntimeError, "unavailable"):
                     adapter = Gemma4VisionEncoderLayerExportAdapter(
                         encoder.layers[0],
                         mode=Mode.QUANT,
-                        attention_mask_observer=encoder.obs_attention_mask,
                         position_cos_observer=encoder.obs_position_cos,
                         position_sin_observer=encoder.obs_position_sin,
                     )
                     adapter(
                         torch.zeros(1, 4, 32),
-                        torch.zeros(1, 1, 4, 4),
                         torch.ones(1, 4, 8),
                         torch.zeros(1, 4, 8),
                     )

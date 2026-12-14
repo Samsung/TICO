@@ -64,12 +64,9 @@ class TestGemma4DecodeCalibrationIntegration(unittest.TestCase):
         max_seq=16,
         mixed_attention=False,
         shared_kv=True,
-        static_profile: Gemma4StaticVisionProfile | None = None,
+        geometry: Gemma4StaticVisionProfile | None = None,
     ):
-        from transformers.models.gemma4.configuration_gemma4 import (
-            Gemma4Config,
-            Gemma4VisionConfig,
-        )
+        from transformers.models.gemma4.configuration_gemma4 import Gemma4Config
         from transformers.models.gemma4.modeling_gemma4 import (
             Gemma4ForConditionalGeneration,
         )
@@ -103,13 +100,10 @@ class TestGemma4DecodeCalibrationIntegration(unittest.TestCase):
             }
         )
         vision_args: dict[str, Any] = {"num_visual_tokens": 4}
-        if static_profile is not None:
-            assert isinstance(config.vision_config, Gemma4VisionConfig)
-            config.vision_config.default_output_length = static_profile.max_soft_tokens
-            vision_args = static_profile.to_vision_model_args()
-            del vision_args["profile"]
+        if geometry is not None:
+            vision_args = {}
         model = Gemma4ForConditionalGeneration(config).eval()
-        if static_profile is not None:
+        if geometry is not None:
             with torch.no_grad():
                 model.model.vision_tower.std_bias.zero_()
                 model.model.vision_tower.std_scale.fill_(1)
@@ -123,8 +117,10 @@ class TestGemma4DecodeCalibrationIntegration(unittest.TestCase):
         self.assertIsInstance(prepared.wrapped, QuantGemma4ForConditionalGeneration)
         return model, prepared
 
-    def test_static_mixed_image_text_calibration_with_two_cached_decodes(self):
-        """Static compaction is confined to the image request across replay."""
+    def test_mixed_image_text_calibration_uses_compact_vision_with_two_cached_decodes(
+        self,
+    ):
+        """Processor padding never reaches vision layers across prefill/decode replay."""
         rng = torch.get_rng_state()
         self.addCleanup(torch.set_rng_state, rng)
         profile = Gemma4StaticVisionProfile(
@@ -137,7 +133,7 @@ class TestGemma4DecodeCalibrationIntegration(unittest.TestCase):
             patch_size=4,
             pooling_kernel_size=2,
         )
-        model, prepared = self._make_prepared_model(static_profile=profile)
+        model, prepared = self._make_prepared_model(geometry=profile)
         top = cast(QuantGemma4ForConditionalGeneration, prepared.wrapped)
         owner = cast(QuantGemma4Model, top.model.wrapped)
         assert owner.vision_tower is not None
@@ -163,7 +159,6 @@ class TestGemma4DecodeCalibrationIntegration(unittest.TestCase):
             adapter=adapter,
             model=model,
             calibration_inputs=[image, text],
-            artifacts={"gemma4_static_vision_profile": profile},
         )
         lengths: list[int] = []
         calls: list[tuple[int, bool, int]] = []
@@ -192,15 +187,7 @@ class TestGemma4DecodeCalibrationIntegration(unittest.TestCase):
         ]
         for handle in handles:
             self.addCleanup(handle.remove)
-        compact = Gemma4StaticVisionProfile.compact_inputs
-        with mock.patch.object(
-            Gemma4StaticVisionProfile,
-            "compact_inputs",
-            autospec=True,
-            side_effect=compact,
-        ) as validate:
-            adapter.calibrate_prepared_model(ctx, prepared, {"name": "ptq"})
-        self.assertEqual(validate.call_count, 1)
+        adapter.calibrate_prepared_model(ctx, prepared, {"name": "ptq"})
         self.assertEqual(lengths, [profile.graph_num_patches])
         self.assertEqual(
             calls,
@@ -216,15 +203,6 @@ class TestGemma4DecodeCalibrationIntegration(unittest.TestCase):
         self.assertEqual(image["pixel_values"].shape[1], profile.num_patches)
         self.assertEqual(text["input_ids"].shape[1], 5)
         convert(prepared)
-        vision.require_static_compact_calibration(profile)
-        # Checkpoint evaluation derives preprocessing from the persisted model
-        # even when the evaluation recipe omits the static profile.
-        ctx.model = prepared
-        ctx.artifacts.pop("gemma4_static_vision_profile")
-        self.assertEqual(adapter._calibration_vision_profile(ctx), profile)
-        ctx.cfg["model_args"] = {"vision": {"profile": "e2b_66x36_264"}}
-        with self.assertRaisesRegex(ValueError, "checkpoint vision execution contract"):
-            adapter._calibration_vision_profile(ctx)
 
     def _calibrate_and_record(self, *, with_image, padded=False):
         model, prepared = self._make_prepared_model()

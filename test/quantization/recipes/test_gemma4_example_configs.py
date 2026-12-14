@@ -120,8 +120,12 @@ class TestGemma4ExampleConfigs(unittest.TestCase):
                 for stage in cfg["pipeline"]:
                     self.assertIsNotNone(get_stage(stage["name"]))
                 self.assertEqual(
-                    cfg["model_args"]["vision"]["profile"], "gemma4_66x36_264"
+                    cfg["model_args"]["vision"], {"validate_static_layout": False}
                 )
+                if name.endswith("_export.yaml"):
+                    self.assertEqual(
+                        cfg["export"]["vision"]["profile"], "gemma4_66x36_264"
+                    )
 
     def test_e4b_quantize_and_export_keep_the_existing_workflow(self):
         """The variant changes model dimensions without changing pipeline contracts."""
@@ -171,8 +175,22 @@ class TestGemma4ExampleConfigs(unittest.TestCase):
                 self.assertTrue(value.startswith("./out/gemma4_e4b_eval_suite/"))
                 self.assertNotIn("gemma4_e2b", value)
 
-    def test_e4b_eval_and_static_runtime_share_vision_geometry(self):
-        """E4B static debugging and eager judge inputs select the common image profile."""
+    def test_deployment_profile_does_not_restrict_calibration_or_evaluation(self):
+        """Only export/runtime presets select a deployment geometry."""
+        for variant in ("gemma4", "gemma4_e4b"):
+            for purpose in ("quantize", "eval_suite", "export"):
+                cfg = self._load(f"{variant}_{purpose}.yaml")
+                self.assertEqual(
+                    cfg["model_args"]["vision"], {"validate_static_layout": False}
+                )
+                self.assertNotIn("image_height", cfg["calibration"])
+                self.assertNotIn("image_width", cfg["calibration"])
+            self.assertIn(
+                "profile", self._load(f"{variant}_export.yaml")["export"]["vision"]
+            )
+
+    def test_e4b_runtime_and_explicit_llava_options_remain_available(self):
+        """Runtime specialization and the existing benchmark options stay independent."""
         cfg = self._load("static_gemma4_e4b_runtime.yaml")["debug"][
             "static_gemma4_runtime"
         ]

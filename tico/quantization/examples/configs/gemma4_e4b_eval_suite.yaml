@@ -17,7 +17,6 @@ calibration:
 
 model_args:
   vision:
-    profile: gemma4_66x36_264
     validate_static_layout: false
 
 pipeline: []

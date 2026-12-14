@@ -588,20 +588,6 @@ def _padding_positions_from_ids(pixel_position_ids: torch.Tensor) -> torch.Tenso
     return (pixel_position_ids == -1).all(dim=-1)
 
 
-def _vision_additive_padding_mask(
-    padding_positions: torch.Tensor,
-    *,
-    fill_value: float = -120.0,
-) -> torch.Tensor:
-    """Create a bidirectional additive mask that blocks padded key positions."""
-    batch_size, seq_len = padding_positions.shape
-    mask = torch.zeros(batch_size, 1, seq_len, seq_len)
-    return mask.masked_fill(
-        padding_positions[:, None, None, :],
-        float(fill_value),
-    )
-
-
 class Gemma4BaseCase(WrapperSmokeCase):
     """Base class for dense Gemma4 wrapper smoke cases."""
 
@@ -710,19 +696,6 @@ class Gemma4BaseCase(WrapperSmokeCase):
         return _padding_positions_from_ids(
             self._case_pixel_position_ids(batch_size=batch_size)
         )
-
-    def _case_vision_attention_mask(self, batch_size: int = 1) -> torch.Tensor:
-        """Return the tiny all-visible or static padded-key attention mask."""
-        shape = self._static_runtime_shape()
-        if shape is None:
-            return torch.zeros(batch_size, 1, self.seq_len, self.seq_len)
-        return _vision_additive_padding_mask(
-            self._case_padding_positions(batch_size=batch_size)
-        )
-
-    def _case_vision_keep_mask(self, batch_size: int = 1) -> torch.Tensor:
-        """Return the Boolean valid-patch mask expected by the vision encoder."""
-        return torch.logical_not(self._case_padding_positions(batch_size=batch_size))
 
     def _case_pixel_values(
         self,
@@ -1872,7 +1845,7 @@ class Gemma4VisionAttentionCase(Gemma4BaseCase):
                     self.seq_len,
                     self.vision_cfg.head_dim,
                 ),
-                "attention_mask": self._case_vision_attention_mask(batch_size),
+                "attention_mask": None,
                 "position_ids": self._case_vision_position_ids(batch_size),
             },
         )
@@ -1949,7 +1922,7 @@ class Gemma4VisionEncoderLayerCase(Gemma4BaseCase):
                     self.seq_len,
                     self.vision_cfg.head_dim,
                 ),
-                "attention_mask": self._case_vision_attention_mask(batch_size),
+                "attention_mask": None,
                 "position_ids": self._case_vision_position_ids(batch_size),
             },
         )
@@ -1996,7 +1969,6 @@ class Gemma4VisionEncoderLayerCase(Gemma4BaseCase):
         return ForwardInput(
             (
                 kwargs["hidden_states"],
-                kwargs["attention_mask"],
                 kwargs["position_embeddings"],
             ),
             {},
@@ -2473,7 +2445,7 @@ class Gemma4VisionEncoderCase(Gemma4BaseCase):
             (),
             {
                 "inputs_embeds": hidden,
-                "attention_mask": self._case_vision_keep_mask(batch_size),
+                "attention_mask": None,
                 "pixel_position_ids": self._case_vision_position_ids(batch_size),
             },
         )

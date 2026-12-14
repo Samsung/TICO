@@ -17,7 +17,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import cast, Iterable, Optional, TYPE_CHECKING
+from typing import cast, Iterable, TYPE_CHECKING
 
 import torch
 import torch.nn as nn
@@ -75,12 +75,6 @@ def _apply_export_observer(
     return tensor
 
 
-def _uses_sdpa_attention(encoder: nn.Module) -> bool:
-    """Return whether the encoder layers use the fused ``sdpa`` layout."""
-    probe = getattr(encoder, "uses_sdpa_attention", None)
-    return probe is not None and bool(probe())
-
-
 class Gemma4VisionPatchStageExportAdapter(nn.Module):
     """Export patch embedding with the encoder-input boundary quantization.
 
@@ -129,36 +123,27 @@ class Gemma4VisionPatchStageExportAdapter(nn.Module):
 class Gemma4VisionEncoderLayerExportAdapter(nn.Module):
     """Export one Gemma4 vision encoder layer.
 
-    Only the two RoPE tensors remain runtime context inputs. Compact profiles
-    have no mask operand. A directly prepared padded profile retains its mask as
-    a construction-time constant, matching the monolithic encoder. Each stage
-    applies the original encoder-owned observers to participating operands.
+    Only the two RoPE tensors remain runtime context inputs. Every geometry
+    uses compact, mask-free attention. Each stage applies the original
+    encoder-owned observers to participating operands.
 
     The final output observers are selected by the builder. A non-final layer is
     requantized with the next layer's input observer. The final layer applies the
     encoder output observer followed by the pooler input observer. Therefore all
     neighboring split artifacts have directly compatible tensor boundaries.
 
-    The fused layout uses a constant ``key_valid`` only for padded profiles.
     """
-
-    key_valid: Optional[torch.Tensor]
-    attention_mask: Optional[torch.Tensor]
 
     def __init__(
         self,
         layer: nn.Module,
         *,
         mode: Mode,
-        attention_mask_observer: ObserverBase,
         position_cos_observer: ObserverBase,
         position_sin_observer: ObserverBase,
         input_observer: ObserverBase | None = None,
         output_observers: Iterable[ObserverBase] = (),
         capability_owner: nn.Module | None = None,
-        sdpa: bool = False,
-        key_valid: torch.Tensor | None = None,
-        attention_mask: torch.Tensor | None = None,
     ) -> None:
         super().__init__()
         self._capability_guard = ExportCapabilityGuard(
@@ -167,10 +152,6 @@ class Gemma4VisionEncoderLayerExportAdapter(nn.Module):
             mode=mode,
         )
         self.layer = layer
-        self.sdpa = bool(sdpa)
-        self.register_buffer("key_valid", key_valid, persistent=False)
-        self.register_buffer("attention_mask", attention_mask, persistent=False)
-        self.attention_mask_observer = attention_mask_observer
         self.position_cos_observer = position_cos_observer
         self.position_sin_observer = position_sin_observer
         self.input_observer = input_observer
@@ -195,13 +176,6 @@ class Gemma4VisionEncoderLayerExportAdapter(nn.Module):
                 quantized=self.quantized,
             )
 
-        attention_mask = self.key_valid if self.sdpa else self.attention_mask
-        if attention_mask is not None and not self.sdpa:
-            attention_mask = _apply_export_observer(
-                attention_mask,
-                self.attention_mask_observer,
-                quantized=self.quantized,
-            )
         position_embeddings_cos = _apply_export_observer(
             position_embeddings_cos,
             self.position_cos_observer,
@@ -214,7 +188,7 @@ class Gemma4VisionEncoderLayerExportAdapter(nn.Module):
         )
         hidden_states = self.layer(
             hidden_states,
-            attention_mask=attention_mask,
+            attention_mask=None,
             position_embeddings=(
                 position_embeddings_cos,
                 position_embeddings_sin,
@@ -238,18 +212,12 @@ class Gemma4VisionEncoderExportAdapter(nn.Module):
     retains its own quantization operations. Unlike the layer export adapters,
     no extra split boundary quantizer is inserted between layers.
 
-    Only participating layers, observers, and any required padding constant are
-    registered here. RoPE stays external and unused original encoder weights do
-    not enter this graph. The final pooler-input observer makes the output
+    Only participating layers and observers are registered here. RoPE stays
+    external and unused original encoder weights do not enter this graph. The final pooler-input observer makes the output
     directly chainable to the separate pooler artifact.
 
-    Compact profiles have no attention mask. Directly prepared padded profiles
-    embed their additive mask or fused keep vector as a construction-time
-    constant, so neither attention layout exposes a runtime mask input.
+    Both attention layouts are mask-free for every supported geometry.
     """
-
-    key_valid: Optional[torch.Tensor]
-    attention_mask: Optional[torch.Tensor]
 
     def __init__(
         self,
@@ -273,19 +241,7 @@ class Gemma4VisionEncoderExportAdapter(nn.Module):
         self.layers = nn.ModuleList(tuple(encoder.layers))
         if not self.layers:
             raise ValueError("Gemma4 vision encoder export requires encoder layers.")
-        self.sdpa = _uses_sdpa_attention(encoder)
-        self.register_buffer(
-            "key_valid",
-            encoder.key_valid_template if self.sdpa else None,
-            persistent=False,
-        )
-        self.register_buffer(
-            "attention_mask",
-            None if self.sdpa else encoder.attention_mask_template,
-            persistent=False,
-        )
         self.input_observer = encoder.obs_act_in
-        self.attention_mask_observer = encoder.obs_attention_mask
         self.position_cos_observer = encoder.obs_position_cos
         self.position_sin_observer = encoder.obs_position_sin
         self.encoder_output_observer = encoder.obs_encoder_out
@@ -309,13 +265,6 @@ class Gemma4VisionEncoderExportAdapter(nn.Module):
             self.position_sin_observer,
             quantized=self.quantized,
         )
-        attention_mask = self.key_valid if self.sdpa else self.attention_mask
-        if attention_mask is not None and not self.sdpa:
-            attention_mask = _apply_export_observer(
-                attention_mask,
-                self.attention_mask_observer,
-                quantized=self.quantized,
-            )
         hidden_states = _apply_export_observer(
             hidden_states,
             self.input_observer,
@@ -324,7 +273,7 @@ class Gemma4VisionEncoderExportAdapter(nn.Module):
         for layer in self.layers:
             hidden_states = layer(
                 hidden_states,
-                attention_mask=attention_mask,
+                attention_mask=None,
                 position_embeddings=(
                     position_embeddings_cos,
                     position_embeddings_sin,
@@ -616,7 +565,6 @@ def build_gemma4_vision_split_export_bundle(
         )
 
     vision_mode = cast(Mode, vision_mode)
-    sdpa = _uses_sdpa_attention(encoder)
     patch_stage = Gemma4VisionPatchStageExportAdapter(
         patch_embedder,
         mode=vision_mode,
@@ -653,15 +601,11 @@ def build_gemma4_vision_split_export_bundle(
             Gemma4VisionEncoderLayerExportAdapter(
                 layer,
                 mode=vision_mode,
-                attention_mask_observer=encoder.obs_attention_mask,
                 position_cos_observer=encoder.obs_position_cos,
                 position_sin_observer=encoder.obs_position_sin,
                 input_observer=(encoder.obs_act_in if layer_index == 0 else None),
                 output_observers=output_observers,
                 capability_owner=wrapped_model,
-                sdpa=sdpa,
-                key_valid=(encoder.key_valid_template if sdpa else None),
-                attention_mask=(None if sdpa else encoder.attention_mask_template),
             )
         )
 

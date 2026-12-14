@@ -27,10 +27,8 @@ from tico.quantization.config.gemma4_attention import (
 from tico.quantization.config.ptq import PTQConfig
 from tico.quantization.wrapq.mode import Mode
 from tico.quantization.wrapq.observers.base import ObserverBase
+from tico.quantization.wrapq.observers.mx import MXObserver
 from tico.quantization.wrapq.utils.utils import join_name
-from tico.quantization.wrapq.wrappers.gemma4.static_vision_profile import (
-    has_gemma4_static_vision_profile,
-)
 from tico.quantization.wrapq.wrappers.gemma4.utils import sdpa_logits_absmax
 from tico.quantization.wrapq.wrappers.ptq_wrapper import PTQWrapper
 from tico.quantization.wrapq.wrappers.quant_module_base import QuantModuleBase
@@ -42,26 +40,15 @@ if TYPE_CHECKING:
 
 @try_register("transformers.models.gemma4.modeling_gemma4.Gemma4VisionAttention")
 class QuantGemma4VisionAttention(QuantModuleBase):
-    """PTQ wrapper for Gemma4 E2B/E4B vision attention.
+    """Mask-free PTQ vision attention on independently compacted images.
 
-    The wrapper mirrors Hugging Face ``Gemma4VisionAttention`` while keeping
-    projection, RMSNorm, multidimensional RoPE, mask addition, softmax, and the
-    output projection explicit. This makes the module suitable for activation
-    observation, fake-quantized PTQ simulation, and later static-shape export.
-    A configured static vision profile removes mask observers and the mask-add
-    grid; its softmax input uses the logits observer directly.
-
-    Dynamic image preprocessing and mask construction should stay outside this
-    wrapper. The wrapper expects already static tensors, especially a fixed patch
-    sequence length and precomputed 2-D vision RoPE tables.
-
-    ``model_args["vision"]["attention"]["layout"] = "sdpa"`` (opt-in) replaces
-    the QK, mask-add, Softmax, and PV sites with the fused ``SDPA`` custom
-    operator (``docs/sdpa.md``) on token-major Q/K/V. Only the calibrated logit
-    range and the output grid are then quantization state, and the mask is a
-    ``(B, S)`` keep vector that becomes the operator's ``key_valid`` input.
+    The vision model validates and removes processor padding before this wrapper.
+    QK, scaling, softmax and PV remain explicit in the unrolled layout; the
+    logits observer owns the softmax input grid. The SDPA layout preserves its
+    scalar logits range and canonical head-major output observer semantics.
     """
 
+    _VISION_EXECUTION_CONTRACT = "compact-mask-free-v2"
     _ROPE_NDIM = 2
 
     def __init__(
@@ -74,23 +61,19 @@ class QuantGemma4VisionAttention(QuantModuleBase):
         fp_attn = cast("Gemma4VisionAttention", fp_attn)
         super().__init__(qcfg, fp_name=fp_name)
         self.attn_options = get_gemma4_vision_attention_options(self.qcfg)
-        self._static_vision = has_gemma4_static_vision_profile(self.qcfg.model_args)
-        if self._static_vision:
-            for site in ("attn_mask", "mask_add"):
-                if site in self.qcfg.overrides:
-                    migration = (
-                        " Configure logits to control the softmax input grid."
-                        if site == "mask_add"
-                        else " Remove the mask override."
-                    )
-                    raise ValueError(
-                        f"Static Gemma4 vision has no active {site} observer."
-                        + migration
-                        + " Reprepare and recalibrate the static model."
-                    )
-        # Both implementations use the established explicit observer layout.
-        # Keep provenance separate from select_layout(), including on restore.
-        self._attn_out_h_token_major = False
+        for site in ("attn_mask", "mask_add"):
+            if site in self.qcfg.overrides:
+                migration = (
+                    " Configure logits to control the softmax input grid."
+                    if site == "mask_add"
+                    else " Remove the mask override."
+                )
+                raise ValueError(
+                    f"Gemma4 compact vision has no {site} observer."
+                    + migration
+                    + " Reprepare and recalibrate the model."
+                )
+        self._vision_execution_contract = self._VISION_EXECUTION_CONTRACT
         self._sdpa_export_logits_absmax: Optional[float] = None
         self.module = fp_attn
         self.config = fp_attn.config
@@ -177,12 +160,10 @@ class QuantGemma4VisionAttention(QuantModuleBase):
         self.obs_k_sin = mk("k_sin")
         self.obs_k_rot = mk("k_rot")
 
-        # Masking and attention math.
-        self.obs_attn_mask = mk("attn_mask")
+        # Mask-free attention math.
         self.obs_logits_raw = mk("logits_raw")
         self.obs_scale = mk("scale")
         self.obs_logits = mk("logits")
-        self.obs_mask_add = mk("mask_add")
         self.obs_softmax = mk("softmax")
         self.obs_attn_out = mk("attn_out")
         self.obs_attn_weights = mk("attn_weights")
@@ -190,69 +171,66 @@ class QuantGemma4VisionAttention(QuantModuleBase):
 
     def __setstate__(self, state):
         super().__setstate__(state)
-        if "_static_vision" not in state:
-            if has_gemma4_static_vision_profile(self.qcfg.model_args):
-                raise RuntimeError(
-                    "Legacy static Gemma4 vision checkpoint: reprepare, recalibrate and regenerate the checkpoint."
-                )
-            self._static_vision = False
-        # Full-module checkpoints pickled before the layout option existed
-        # always ran the explicit graph.
-        if "attn_options" not in state:
-            self.attn_options = Gemma4VisionAttentionOptions()
-            self._sdpa_export_logits_absmax = None
-        if "_attn_out_h_token_major" not in state:
-            self._attn_out_h_token_major = self._legacy_output_observer_layout()
-
-    def _legacy_output_observer_layout(self) -> bool:
         if (
-            self.attn_options.layout == "sdpa"
-            and self.obs_attn_out_h.channel_axis is not None
+            getattr(self, "_vision_execution_contract", None)
+            != self._VISION_EXECUTION_CONTRACT
         ):
             raise RuntimeError(
-                "Gemma4 vision legacy SDPA per-channel checkpoint lacks output-observer "
-                "layout provenance. Explicitly migrate attn_out_h_token_major using the "
-                "known calibration layout before loading (True for [B,S,H,D], False "
-                "for [B,H,S,D]); the selected core layout cannot establish it."
+                "Unsupported Gemma4 vision checkpoint; reprepare, recalibrate and regenerate the checkpoint."
             )
-        return False
+
+    def _load_from_state_dict(
+        self,
+        state_dict,
+        prefix,
+        local_metadata,
+        strict,
+        missing_keys,
+        unexpected_keys,
+        error_msgs,
+    ):
+        if prefix + "_extra_state" not in state_dict:
+            raise RuntimeError(
+                "Missing Gemma4 compact vision contract; reprepare, recalibrate and regenerate the checkpoint."
+            )
+        super()._load_from_state_dict(
+            state_dict,
+            prefix,
+            local_metadata,
+            strict,
+            missing_keys,
+            unexpected_keys,
+            error_msgs,
+        )
 
     def get_extra_state(self):
         state = super().get_extra_state()
-        state["attn_out_h_token_major"] = self._attn_out_h_token_major
-        state["vision_execution_contract"] = (
-            "static-mask-free-v1" if self._static_vision else "generic"
-        )
+        state["vision_execution_contract"] = self._VISION_EXECUTION_CONTRACT
         return state
 
     def set_extra_state(self, state):
-        expected = "static-mask-free-v1" if self._static_vision else "generic"
-        if state.get("vision_execution_contract", "generic") != expected:
+        if (
+            not isinstance(state, dict)
+            or state.get("vision_execution_contract") != self._VISION_EXECUTION_CONTRACT
+        ):
             raise RuntimeError(
-                "Incompatible Gemma4 vision execution contract: reprepare, recalibrate and regenerate the checkpoint."
+                "Unsupported Gemma4 vision checkpoint; reprepare, recalibrate and regenerate the checkpoint."
             )
         super().set_extra_state(state)
-        layout = (
-            state["attn_out_h_token_major"]
-            if "attn_out_h_token_major" in state
-            else self._legacy_output_observer_layout()
-        )
-        if not isinstance(layout, bool):
-            raise RuntimeError(
-                "Invalid Gemma4 vision output-observer layout provenance."
-            )
-        self._attn_out_h_token_major = layout
 
     def _fq_attention_output(
         self, tensor: torch.Tensor, *, token_major: bool
     ) -> torch.Tensor:
-        # Per-tensor grids are layout independent and need no export operations.
-        if (
-            self.obs_attn_out_h.channel_axis is not None
-            and token_major != self._attn_out_h_token_major
-        ):
-            return self._fq(tensor.transpose(1, 2), self.obs_attn_out_h).transpose(1, 2)
-        return self._fq(tensor, self.obs_attn_out_h)
+        # Calibration and fake quantization use canonical [B,H,S,D] axes for
+        # shape-dependent grids. MX shares exponents dynamically, but its axis
+        # still denotes the same semantic dimension across core layouts.
+        observer = self.obs_attn_out_h
+        axis = (
+            observer.axis if isinstance(observer, MXObserver) else observer.channel_axis
+        )
+        if token_major and axis is not None and axis % 4 in (1, 2):
+            return self._fq(tensor.transpose(1, 2), observer).transpose(1, 2)
+        return self._fq(tensor, observer)
 
     def select_layout(self, layout: VisionAttentionLayout) -> None:
         """Select the attention layout of a prepared wrapper.
@@ -386,134 +364,12 @@ class QuantGemma4VisionAttention(QuantModuleBase):
         ]
         return torch.cat(rotated_parts, dim=-1)
 
-    @staticmethod
-    def _normalize_attention_mask_shape(
-        mask: torch.Tensor,
-        *,
-        q_len: int,
-        k_len: int,
-    ) -> torch.Tensor:
-        """Normalize a vision attention mask to broadcast over ``(B, heads, Q, K)``.
-
-        Supported input shapes are ``(B, K)``, ``(B, Q, K)``, and
-        ``(B, 1, Q, K)``. Longer preallocated masks are sliced to the active
-        query and key lengths.
-        """
-        if mask.dim() not in (2, 3, 4):
-            raise RuntimeError(
-                "Unsupported attention_mask rank for Gemma4 vision attention: "
-                f"rank={mask.dim()}, shape={tuple(mask.shape)}."
-            )
-
-        if mask.size(-1) != k_len:
-            if mask.size(-1) > k_len:
-                mask = mask[..., :k_len]
-            else:
-                raise RuntimeError(
-                    "attention_mask key length is shorter than key states: "
-                    f"mask_k={mask.size(-1)}, k_len={k_len}, "
-                    f"shape={tuple(mask.shape)}."
-                )
-
-        if mask.dim() == 2:
-            return mask[:, None, None, :]
-
-        if mask.size(-2) not in (1, q_len):
-            if mask.size(-2) > q_len:
-                mask = mask[..., -q_len:, :]
-            else:
-                raise RuntimeError(
-                    "attention_mask query length is incompatible with query states: "
-                    f"mask_q={mask.size(-2)}, q_len={q_len}, "
-                    f"shape={tuple(mask.shape)}."
-                )
-
-        if mask.dim() == 3:
-            return mask[:, None, :, :]
-
-        if mask.size(1) != 1:
-            raise RuntimeError(
-                "Per-head attention masks are not supported by the Gemma4 vision "
-                "attention wrapper. Expected mask shape ``(B, 1, Q, K)``, "
-                f"got shape={tuple(mask.shape)}."
-            )
-        return mask
-
-    def _build_attention_mask(
-        self,
-        *,
-        attention_mask: Optional[torch.Tensor],
-        batch_size: int,
-        q_len: int,
-        k_len: int,
-        device: torch.device,
-        dtype: torch.dtype,
-    ) -> Optional[torch.Tensor]:
-        """Normalize an additive mask, with ``None`` meaning no masking.
-
-        Generic calibration retains the zero-mask observation without
-        applying or quantizing a mask. The expanded scalar preserves rank and
-        channel extents without allocating a quadratic tensor. Static models
-        never observe masks. Frozen deployment
-        never creates this calibration-only view.
-        """
-        if attention_mask is None:
-            if self._mode is Mode.CALIB and not self._static_vision:
-                self._fq(
-                    torch.zeros((), device=device, dtype=dtype).expand(
-                        batch_size, 1, q_len, k_len
-                    ),
-                    self.obs_attn_mask,
-                )
-            return None
-
-        attention_mask = attention_mask.to(device)
-        if attention_mask.dtype in (
-            torch.bool,
-            torch.uint8,
-            torch.int8,
-            torch.int16,
-            torch.int32,
-            torch.int64,
-        ):
-            keep_mask = self._normalize_attention_mask_shape(
-                attention_mask.bool(),
-                q_len=q_len,
-                k_len=k_len,
-            )
-            additive = torch.zeros(
-                keep_mask.shape,
-                dtype=dtype,
-                device=device,
-            )
-            # Use ``== False`` instead of ``~`` to avoid ``aten::bitwise_not``
-            # which is not supported by the Circle conversion pipeline.
-            additive = additive.masked_fill(
-                keep_mask == False,
-                float(self.qcfg.attention_mask_fill_value),
-            )
-            return self._fq(additive, self.obs_attn_mask)
-
-        if torch.is_floating_point(attention_mask):
-            additive = self._normalize_attention_mask_shape(
-                attention_mask,
-                q_len=q_len,
-                k_len=k_len,
-            ).to(dtype=dtype)
-            return self._fq(additive, self.obs_attn_mask)
-
-        raise RuntimeError(
-            "Unsupported attention_mask dtype for Gemma4 vision attention: "
-            f"dtype={attention_mask.dtype}."
-        )
-
     def _attention_forward(
         self,
         *,
         query_states: torch.Tensor,
         key_states: torch.Tensor,
         value_states: torch.Tensor,
-        attention_mask: Optional[torch.Tensor],
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Run grouped-query vision attention without materializing repeated K/V."""
         batch_size, num_heads, q_len, _ = query_states.shape
@@ -543,12 +399,6 @@ class QuantGemma4VisionAttention(QuantModuleBase):
                 self.obs_scale,
             )
             logits_i = self._fq(logits_i * scale, self.obs_logits)
-            if attention_mask is not None:
-                logits_i = logits_i + attention_mask
-            if not self._static_vision:
-                # Generic padded attention owns the mask-add grid. Static
-                # attention feeds the logits grid directly into softmax.
-                logits_i = self._fq(logits_i, self.obs_mask_add)
 
             attn_i = torch.softmax(logits_i, dim=-1, dtype=torch.float32).to(
                 query_states.dtype
@@ -581,50 +431,11 @@ class QuantGemma4VisionAttention(QuantModuleBase):
         query_states: torch.Tensor,
         key_states: torch.Tensor,
         value_states: torch.Tensor,
-        attention_mask: Optional[torch.Tensor],
     ) -> tuple[torch.Tensor, None]:
-        """Run the fused SDPA operator on token-major ``[B, S, H, D]`` tensors.
-
-        Vision attention is bidirectional, so the operator has no band. A
-        ``(B, S)`` bool/uint8 keep vector becomes ``key_valid``; a constant
-        vector is serialized as a constant operand. A floating additive mask
-        cannot be expressed by the operator: eager execution evaluates the
-        same score/softmax/PV definition with it, and tracing rejects it.
-        Attention weights are internal to the operator and are not returned.
-        """
+        """Run bidirectional SDPA without a keep vector or additive mask."""
         batch_size, seq_len, _, _ = query_states.shape
         if self.training and self.attention_dropout > 0.0:
             raise RuntimeError("Gemma4 vision SDPA layout does not support dropout.")
-
-        key_valid: Optional[torch.Tensor] = None
-        additive_mask: Optional[torch.Tensor] = None
-        if attention_mask is not None:
-            if torch.is_floating_point(attention_mask):
-                if torch.compiler.is_compiling():
-                    raise RuntimeError(
-                        "Gemma4 vision SDPA layout cannot export an additive "
-                        "attention mask. Pass a (B, S) bool/uint8 keep vector "
-                        "or None."
-                    )
-                additive_mask = self._normalize_attention_mask_shape(
-                    attention_mask.to(query_states.device),
-                    q_len=seq_len,
-                    k_len=seq_len,
-                )
-            elif attention_mask.dtype not in (torch.bool, torch.uint8):
-                raise RuntimeError(
-                    "Gemma4 vision SDPA layout accepts a bool/uint8 keep vector, "
-                    f"got dtype={attention_mask.dtype}."
-                )
-            elif tuple(attention_mask.shape) != (batch_size, seq_len):
-                raise RuntimeError(
-                    "Gemma4 vision SDPA keep vector must be shaped (B, S) = "
-                    f"({batch_size}, {seq_len}), got {tuple(attention_mask.shape)}."
-                )
-            else:
-                key_valid = attention_mask.to(query_states.device)
-                if key_valid.dtype != torch.uint8:
-                    key_valid = key_valid.to(torch.uint8)
 
         def _scores() -> torch.Tensor:
             keys = key_states.transpose(1, 2)
@@ -650,29 +461,17 @@ class QuantGemma4VisionAttention(QuantModuleBase):
             else:
                 logits_absmax = self._sdpa_logits_absmax()
 
-        if additive_mask is None:
-            attn_out = torch.ops.circle_custom.sdpa(
-                query_states,
-                key_states,
-                value_states,
-                key_valid,
-                self.scaling,
-                False,
-                0,
-                0,
-                logits_absmax,
-            )
-        else:
-            logits = _scores()
-            if logits_absmax > 0:
-                logits = logits.clamp(-logits_absmax, logits_absmax)
-            weights = torch.softmax(
-                logits + additive_mask, dim=-1, dtype=torch.float32
-            ).to(query_states.dtype)
-            values = value_states.transpose(1, 2)
-            if self.num_key_value_groups != 1:
-                values = values.repeat_interleave(self.num_key_value_groups, dim=1)
-            attn_out = (weights @ values).transpose(1, 2)
+        attn_out = torch.ops.circle_custom.sdpa(
+            query_states,
+            key_states,
+            value_states,
+            None,
+            self.scaling,
+            False,
+            0,
+            0,
+            logits_absmax,
+        )
 
         attn_out = self._fq_attention_output(attn_out, token_major=True)
         attn_output = attn_out.reshape(batch_size, seq_len, -1)
@@ -693,8 +492,7 @@ class QuantGemma4VisionAttention(QuantModuleBase):
             position_embeddings: Tuple ``(cos, sin)`` produced by
                 ``Gemma4VisionRotaryEmbedding``. Each table is expected to be
                 shaped ``(B, S, head_dim)``.
-            attention_mask: Optional additive or keep mask broadcastable to
-                ``(B, heads, S, S)``. ``None`` means no mask and no mask addition.
+            attention_mask: Must be None. Compact images contain no invalid patches.
             position_ids: Accepted for Hugging Face call compatibility. Gemma4
                 vision RoPE is always 2-D, so this tensor is not inspected.
 
@@ -702,9 +500,9 @@ class QuantGemma4VisionAttention(QuantModuleBase):
             Tuple ``(attn_output, attn_weights)`` following the Hugging Face
             vision attention contract.
         """
-        if self._static_vision and attention_mask is not None:
+        if attention_mask is not None:
             raise ValueError(
-                "Static Gemma4 vision attention is mask-free; compact processor padding at the vision model boundary."
+                "Gemma4 vision attention is mask-free; compact processor padding at the vision model boundary."
             )
         if position_embeddings is None:
             raise RuntimeError(
@@ -758,27 +556,16 @@ class QuantGemma4VisionAttention(QuantModuleBase):
                 query_states=query_states,
                 key_states=key_states,
                 value_states=value_states,
-                attention_mask=attention_mask,
             )
 
         query_states = query_states.transpose(1, 2)
         key_states = key_states.transpose(1, 2)
         value_states = value_states.transpose(1, 2)
 
-        attn_mask = self._build_attention_mask(
-            attention_mask=attention_mask,
-            batch_size=batch_size,
-            q_len=query_states.size(-2),
-            k_len=key_states.size(-2),
-            device=query_states.device,
-            dtype=query_states.dtype,
-        )
-
         return self._attention_forward(
             query_states=query_states,
             key_states=key_states,
             value_states=value_states,
-            attention_mask=attn_mask,
         )
 
     def observation_sources(self):
@@ -811,20 +598,12 @@ class QuantGemma4VisionAttention(QuantModuleBase):
             # logit range and the output grid are quantization state.
             return common + (self.obs_logits, self.obs_attn_out_h)
         unrolled: tuple[ObserverBase, ...] = (
-            self.obs_attn_mask,
             self.obs_logits_raw,
             self.obs_scale,
             self.obs_logits,
-            self.obs_mask_add,
             self.obs_softmax,
             self.obs_attn_out,
             self.obs_attn_weights,
             self.obs_attn_out_h,
         )
-        if self._static_vision:
-            unrolled = tuple(
-                obs
-                for obs in unrolled
-                if obs not in (self.obs_attn_mask, self.obs_mask_add)
-            )
         return common + unrolled

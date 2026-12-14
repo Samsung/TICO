@@ -29,21 +29,6 @@ import torch
 DEFAULT_GEMMA4_STATIC_VISION_PROFILE = "e2b_66x36_264"
 
 
-def has_gemma4_static_vision_profile(model_args: Mapping[str, Any]) -> bool:
-    """Return whether preparation declares fixed compact vision execution."""
-    vision = model_args.get("vision", {})
-    return vision.get("profile") is not None or all(
-        key in vision
-        for key in (
-            "visual_start_idx",
-            "num_visual_tokens",
-            "max_soft_tokens",
-            "patch_grid_height",
-            "patch_grid_width",
-        )
-    )
-
-
 @dataclass(frozen=True)
 class Gemma4StaticVisionProfile:
     """Describe one fixed Gemma4 image-to-text deployment profile.
@@ -462,25 +447,8 @@ class Gemma4StaticVisionProfile:
                     f"actual={counts.tolist()}."
                 )
 
-    def validate_wrapped_model(self, wrapped_model: Any) -> None:
-        """Validate profile fields copied into a wrapped Gemma4 model."""
-        wrapped_start_idx = int(getattr(wrapped_model, "visual_start_idx"))
-        wrapped_visual_tokens = int(getattr(wrapped_model, "num_visual_tokens"))
-        if wrapped_start_idx != self.visual_start_idx:
-            raise ValueError(
-                "Wrapped Gemma4 visual_start_idx does not match the static "
-                f"profile: wrapped={wrapped_start_idx}, "
-                f"profile={self.visual_start_idx}."
-            )
-        if wrapped_visual_tokens != self.num_visual_tokens:
-            raise ValueError(
-                "Wrapped Gemma4 num_visual_tokens does not match the static "
-                f"profile: wrapped={wrapped_visual_tokens}, "
-                f"profile={self.num_visual_tokens}."
-            )
-
     def to_vision_model_args(self) -> dict[str, Any]:
-        """Return the normalized model_args.vision representation."""
+        """Return normalized vision fields for export specialization."""
         return {
             "profile": self.name,
             "visual_start_idx": self.visual_start_idx,

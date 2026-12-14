@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Profile-owned Gemma4 host preprocessing shared by all vision entrypoints."""
+"""Explicit fixed-image Gemma4 preprocessing for deployment inputs."""
 
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -80,11 +80,12 @@ def fixed_gemma4_image_processor_size(
 
 
 class Gemma4StaticProcessor:
-    """Apply one profile to calibration, eager evaluation and runtime images.
+    """Prepare fixed deployment images without changing native HF processing.
 
-    Text prompts retain their original length and placeholder positions. The
-    underlying HF image/token budgets are never modified. ``compact=False``
-    retains padded processor references for static-runtime verification only.
+    Ordinary eager evaluation uses the original processor. This adapter is only
+    for callers explicitly preparing fixed-geometry image inputs, including the
+    deployment runtime. ``compact=False`` retains padded references for runtime
+    verification. Video inputs retain the native HF video processor behavior.
     """
 
     _processor: Any
@@ -166,21 +167,7 @@ class Gemma4StaticProcessor:
             inputs["image_position_ids"] = torch.cat([pair[1] for pair in pairs], dim=0)
         return inputs
 
-    def reject_video(self):
-        """Reject the unsupported native video preprocessing contract explicitly."""
-        raise ValueError(
-            "Static Gemma4 video evaluation (including Video-MME) is not supported: "
-            "the native video processor uses a separate per-frame resize/patch budget "
-            f"({getattr(getattr(self._processor, 'video_processor', None), 'max_soft_tokens', 70)} soft tokens), "
-            f"while profile {self.static_vision_profile.name!r} requires "
-            f"{self.static_vision_profile.num_visual_tokens} visual tokens per frame. "
-            "Use a generic Gemma4 model for video benchmarks; static multi-image eager "
-            "inference accepts ordered PIL images with matching image placeholders."
-        )
-
     def __call__(self, *args, **kwargs):
-        if kwargs.get("videos") is not None or (len(args) > 2 and args[2] is not None):
-            self.reject_video()
         images = args[0] if args else kwargs.get("images")
         if images is None:
             return self._processor(*args, **kwargs)
@@ -207,8 +194,6 @@ class Gemma4StaticProcessor:
 
             def prepare(value):
                 if isinstance(value, dict):
-                    if value.get("type") == "video":
-                        self.reject_video()
                     return {
                         key: (
                             self._prepare_images(item, transform)

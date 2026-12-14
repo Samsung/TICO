@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Generated pooling grids retain their producer's execution policy."""
+"""Pooling specializations preserve the checkpoint's exact frozen observer state."""
 
 import copy
 import unittest
@@ -65,6 +65,7 @@ def _freeze(pooler, *, disable_before=False):
 class TestPoolerProfilePolicy(unittest.TestCase):
     def _assert_profiles(self, source, *, enabled):
         initial = _state_contract(source)
+        source_snapshot = source.obs_pool_weight.require_frozen()
         hidden, positions, _ = _inputs()
         profiles = []
         original_install = ObserverBase.install_candidate
@@ -78,8 +79,20 @@ class TestPoolerProfilePolicy(unittest.TestCase):
                 installed_policies.append(candidate.fake_quant_enabled)
             return original_install(observer, candidate)
 
-        with mock.patch.object(
-            ObserverBase, "install_candidate", autospec=True, side_effect=install
+        with (
+            mock.patch.object(
+                ObserverBase, "install_candidate", autospec=True, side_effect=install
+            ),
+            mock.patch.object(
+                ObserverBase,
+                "collect",
+                side_effect=AssertionError("export must not collect statistics"),
+            ),
+            mock.patch.object(
+                type(source.obs_pool_weight),
+                "derive_candidate",
+                side_effect=AssertionError("export must not derive qparams"),
+            ),
         ):
             for length in (4, 16):
                 with self.subTest(length=length):
@@ -91,17 +104,18 @@ class TestPoolerProfilePolicy(unittest.TestCase):
                     self.assertIs(observer.fake_quant_enabled, enabled)
                     self.assertIs(snapshot.fake_quant_enabled, enabled)
                     self.assertEqual(snapshot.kind, "affine")
-                    self.assertEqual(snapshot.provenance, "calibrated")
-                    self.assertFalse(snapshot.locked)
-                    self.assertEqual(snapshot.observed_shape, (1, length, 16))
-                    weights = adapter.wrapped.pool_weights
-                    expected_scale = weights.max() / 255
-                    self.assertTrue(torch.equal(snapshot.scale, expected_scale))
-                    self.assertTrue(
-                        torch.equal(
-                            snapshot.zero_point, torch.tensor(0, dtype=torch.int32)
-                        )
+                    self.assertEqual(snapshot.provenance, source_snapshot.provenance)
+                    self.assertEqual(snapshot.locked, source_snapshot.locked)
+                    self.assertEqual(
+                        snapshot.observed_shape, source_snapshot.observed_shape
                     )
+                    torch.testing.assert_close(
+                        snapshot.scale, source_snapshot.scale, atol=0, rtol=0
+                    )
+                    torch.testing.assert_close(
+                        snapshot.zero_point, source_snapshot.zero_point, atol=0, rtol=0
+                    )
+                    weights = adapter.wrapped.pool_weights
                     with torch.no_grad():
                         output = adapter(hidden)
                     if not enabled:
@@ -120,7 +134,7 @@ class TestPoolerProfilePolicy(unittest.TestCase):
         first, first_state, first_output, first_contract = profiles[0]
         second, second_state, _, _ = profiles[1]
         self.assertIsNot(first.wrapped.obs_pool_weight, second.wrapped.obs_pool_weight)
-        self.assertFalse(torch.equal(first_state.scale, second_state.scale))
+        self.assertTrue(torch.equal(first_state.scale, second_state.scale))
         with self.assertRaisesRegex(ValueError, "Cannot pool"):
             source.as_export_module(output_length=3, pixel_position_ids=positions)
         with torch.no_grad():
@@ -148,10 +162,10 @@ class TestPoolerProfilePolicy(unittest.TestCase):
         self.assertEqual(_state_contract(source), _state_contract(restored))
         self._assert_profiles(restored, enabled=False)
 
-    def test_enabled_profiles_derive_separate_numerical_grids(self):
+    def test_enabled_profiles_reuse_exact_frozen_numerical_grid(self):
         self._assert_profiles(_freeze(_pooler()), enabled=True)
 
-    def test_imported_grid_and_lock_are_not_transferred_with_disabled_policy(self):
+    def test_imported_grid_and_lock_survive_profile_specialization(self):
         source = _pooler()
         source.enable_calibration()
         source.obs_pool_weight.load_qparams(

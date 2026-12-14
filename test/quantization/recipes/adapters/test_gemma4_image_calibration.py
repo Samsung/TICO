@@ -124,8 +124,12 @@ class TestGemma4ImageCalibration(unittest.TestCase):
     def _ctx(self, calibration):
         return RecipeContext(
             cfg={
-                "calibration": calibration,
-                "model_args": {"vision": {"profile": self.profile.name}},
+                "calibration": {
+                    "image_height": self.profile.image_height,
+                    "image_width": self.profile.image_width,
+                    **calibration,
+                },
+                "export": {"vision": {"profile": self.profile.name}},
             },
             adapter=self.adapter,
             processor=self.processor,
@@ -212,7 +216,7 @@ class TestGemma4ImageCalibration(unittest.TestCase):
                 image_outputs = [batch for batch in outputs if "pixel_values" in batch]
                 self.assertEqual(len(image_outputs), expected_images)
                 for batch in image_outputs:
-                    self._assert_profile(batch, compact=True)
+                    self._assert_profile(batch)
                 self.assertTrue(image_processor.do_resize)
                 self.assertIs(image_processor.size, original_size)
                 self.assertEqual(image_processor.resample, original_resample)
@@ -274,7 +278,10 @@ class TestGemma4ImageCalibration(unittest.TestCase):
 
     def test_generic_calibration_keeps_native_aspect_ratio_and_processor_settings(self):
         ctx = RecipeContext(
-            cfg={"calibration": {"dataset": "vqav2"}},
+            cfg={
+                "calibration": {"dataset": "vqav2"},
+                "export": {"vision": {"profile": self.profile.name}},
+            },
             adapter=self.adapter,
             processor=self.processor,
         )
@@ -341,6 +348,72 @@ class TestGemma4ImageCalibration(unittest.TestCase):
             expected = source.resize((16, 12), resample=image_processor.resample)
             np.testing.assert_array_equal(np.asarray(actual), np.asarray(expected))
         self.assertTrue(image_processor.do_resize)
+
+    def test_legacy_explicit_calibration_dimensions_are_applied(self):
+        ctx = RecipeContext(
+            cfg={
+                "calibration": {"dataset": "vqav2", "n_samples": 1},
+                "model_args": {
+                    "vision": {
+                        "image_height": self.profile.image_height,
+                        "image_width": self.profile.image_width,
+                    }
+                },
+            },
+            adapter=self.adapter,
+            processor=self.processor,
+        )
+        with patch.object(vlm, "get_dataset", side_effect=self._load):
+            outputs = self.adapter.build_calibration_inputs(ctx)
+        self._assert_profile(outputs[0])
+        self.assertEqual(self.processor.calls[0][0], (1056, 576))
+
+    def test_calibration_geometry_is_independent_of_export_profile(self):
+        ctx = self._ctx(
+            {
+                "dataset": "vqav2",
+                "n_samples": 1,
+                "image_height": 384,
+                "image_width": 384,
+            }
+        )
+        with patch.object(vlm, "get_dataset", side_effect=self._load):
+            outputs = self.adapter.build_calibration_inputs(ctx)
+        self.assertEqual(self.processor.calls[0][0], (384, 384))
+        self.assertEqual(
+            int((outputs[0]["image_position_ids"][..., 0] >= 0).sum()), 24 * 24
+        )
+        self.assertEqual(
+            int((outputs[0]["input_ids"] == self.processor.image_token_id).sum()), 64
+        )
+
+    def test_conflicting_or_partial_calibration_geometry_is_rejected(self):
+        cases: tuple[tuple[dict[str, Any], str], ...] = (
+            (
+                {"calibration": {"image_height": 384}},
+                "image_height and calibration.image_width together",
+            ),
+            (
+                {
+                    "calibration": {"image_height": 384, "image_width": 384},
+                    "model_args": {
+                        "vision": {"image_height": 576, "image_width": 1056}
+                    },
+                },
+                "Conflicting calibration image geometry",
+            ),
+            (
+                {"model_args": {"vision": {"profile": self.profile.name}}},
+                "export.vision.profile",
+            ),
+        )
+        for cfg, message in cases:
+            with self.subTest(config=cfg):
+                ctx = RecipeContext(
+                    cfg=cfg, adapter=self.adapter, processor=self.processor
+                )
+                with self.assertRaisesRegex(ValueError, message):
+                    self.adapter.build_calibration_inputs(ctx)
 
 
 if __name__ == "__main__":

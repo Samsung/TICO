@@ -102,7 +102,7 @@ class TestCompactMultimodal(unittest.TestCase):
         compact_vision = cast(
             QuantGemma4VisionModel, compact_owner.vision_tower.wrapped
         )
-        self.assertIsNotNone(compact_vision.static_vision_profile)
+        self.assertFalse(hasattr(compact_vision, "static_vision_profile"))
         self.assertIs(generic._mode, Mode.NO_QUANT)
         self.assertIs(compact._mode, Mode.NO_QUANT)
         self.assertEqual(compact.model.wrapped.visual_start_idx, 1)
@@ -198,7 +198,9 @@ class TestCompactMultimodal(unittest.TestCase):
                     atol=2e-5,
                     rtol=2e-5,
                 )
-                self.assertEqual(encoder_lengths["generic"][-1], profile.num_patches)
+                self.assertEqual(
+                    encoder_lengths["generic"][-1], profile.graph_num_patches
+                )
                 self.assertEqual(
                     encoder_lengths["compact"][-1], profile.graph_num_patches
                 )

@@ -14,6 +14,7 @@
 
 """Unit tests for the Gemma4 vision encoder PTQ wrapper."""
 
+import io
 import unittest
 from unittest import mock
 
@@ -114,7 +115,7 @@ class TestQuantGemma4VisionEncoder(unittest.TestCase):
         seq_len = seq_len or self.seq_len
         return {
             "inputs_embeds": torch.randn(batch_size, seq_len, self.hidden_size),
-            "attention_mask": torch.ones(batch_size, seq_len),
+            "attention_mask": None,
             "pixel_position_ids": _vision_position_ids(batch_size, seq_len),
         }
 
@@ -177,8 +178,8 @@ class TestQuantGemma4VisionEncoder(unittest.TestCase):
 
         all_obs = q_encoder._all_observers()
         self.assertEqual(
-            len(all_obs), 5
-        )  # act_in, attention_mask, position_cos, position_sin, encoder_out
+            len(all_obs), 4
+        )  # act_in, position_cos, position_sin, encoder_out
 
     # ------------------------------------------------------------------
     # Calibration and fake quantization
@@ -237,22 +238,6 @@ class TestQuantGemma4VisionEncoder(unittest.TestCase):
         self.assertEqual(out.shape, (self.batch_size, self.seq_len, self.hidden_size))
         self.assertTrue(torch.isfinite(out).all())
 
-    def test_attention_mask_is_observed_in_calib_mode(self):
-        """In CALIB mode the attention mask should be observed through obs_attention_mask."""
-        fp_encoder = _make_encoder(self.cfg)
-        q_encoder = QuantGemma4VisionEncoder(fp_encoder).eval()
-        q_encoder.enable_calibration()
-
-        inputs = self._sample_inputs()
-        with mock.patch.object(
-            q_encoder.obs_attention_mask,
-            "collect",
-            wraps=q_encoder.obs_attention_mask.collect,
-        ) as mock_collect:
-            with torch.no_grad():
-                _ = q_encoder(**inputs)
-            mock_collect.assert_called()
-
     def test_position_cos_sin_are_observed_in_calib_mode(self):
         """In CALIB mode the position embeddings should be observed through obs_position_cos/sin."""
         fp_encoder = _make_encoder(self.cfg)
@@ -276,26 +261,6 @@ class TestQuantGemma4VisionEncoder(unittest.TestCase):
                 _ = q_encoder(**inputs)
             mock_cos_collect.assert_called()
             mock_sin_collect.assert_called()
-
-    def test_attention_mask_is_fake_quantized_in_quant_mode(self):
-        """In QUANT mode the attention mask should be fake-quantized through obs_attention_mask."""
-        fp_encoder = _make_encoder(self.cfg)
-        q_encoder = QuantGemma4VisionEncoder(fp_encoder).eval()
-        q_encoder.enable_calibration()
-
-        inputs = self._sample_inputs()
-        with torch.no_grad():
-            _ = q_encoder(**inputs)
-        q_encoder.freeze_qparams()
-
-        with mock.patch.object(
-            q_encoder.obs_attention_mask,
-            "fake_quant",
-            wraps=q_encoder.obs_attention_mask.fake_quant,
-        ) as mock_fq:
-            with torch.no_grad():
-                _ = q_encoder(**inputs)
-            mock_fq.assert_called()
 
     def test_position_embeddings_are_fake_quantized_in_quant_mode(self):
         """In QUANT mode position embeddings should be fake-quantized through obs_position_cos/sin."""
@@ -377,104 +342,37 @@ class TestQuantGemma4VisionEncoder(unittest.TestCase):
         self.assertTrue(torch.allclose(our_cos, ref_cos, atol=1e-5, rtol=1e-5))
         self.assertTrue(torch.allclose(our_sin, ref_sin, atol=1e-5, rtol=1e-5))
 
-    def test_gather_position_embeddings_with_padding(self):
-        """Check that _gather_position_embeddings handles padding (-1) positions gracefully."""
-        fp_encoder = _make_encoder(self.cfg)
-        q_encoder = QuantGemma4VisionEncoder(fp_encoder).eval()
-
-        seq_len = 8
-        num_valid = 5
-        pixel_position_ids = _vision_position_ids_with_padding(1, seq_len, num_valid)
-
-        cos, sin = q_encoder._gather_position_embeddings(pixel_position_ids)
-        self.assertEqual(cos.shape, (1, seq_len, self.cfg.head_dim))
-        self.assertEqual(sin.shape, (1, seq_len, self.cfg.head_dim))
-        # Padding positions (clamped to 0) should have same values as position 0
-        self.assertTrue(
-            torch.allclose(cos[:, num_valid:, :], cos[:, 0:1, :], atol=1e-6)
-        )
-
     # ------------------------------------------------------------------
     # Bidirectional attention mask with padding
     # ------------------------------------------------------------------
-
-    def test_make_bidirectional_mask_no_padding(self):
-        """Check that _make_bidirectional_mask produces all-zeros mask when no padding."""
-        fp_encoder = _make_encoder(self.cfg)
-        q_encoder = QuantGemma4VisionEncoder(fp_encoder).eval()
-
-        seq_len = 6
-        pixel_position_ids = _vision_position_ids(1, seq_len)
-        mask = q_encoder._make_bidirectional_mask(pixel_position_ids)
-
-        self.assertEqual(mask.shape, (1, 1, seq_len, seq_len))
-        self.assertTrue(torch.all(mask == 0.0))
-
-    def test_make_bidirectional_mask_with_padding(self):
-        """Check that _make_bidirectional_mask masks out padding positions."""
-        fp_encoder = _make_encoder(self.cfg)
-        q_encoder = QuantGemma4VisionEncoder(fp_encoder).eval()
-
-        seq_len = 6
-        num_valid = 4
-        pixel_position_ids = _vision_position_ids_with_padding(1, seq_len, num_valid)
-        mask = q_encoder._make_bidirectional_mask(pixel_position_ids)
-
-        self.assertEqual(mask.shape, (1, 1, seq_len, seq_len))
-        # Valid↔Valid block should be 0.0
-        self.assertTrue(torch.all(mask[0, 0, :num_valid, :num_valid] == 0.0))
-        # Padding rows should be masked
-        self.assertTrue(torch.all(mask[0, 0, num_valid:, :] < 0))
-        # Padding cols should be masked
-        self.assertTrue(torch.all(mask[0, 0, :num_valid, num_valid:] < 0))
-
-    def test_make_bidirectional_mask_fill_value(self):
-        """Check that _make_bidirectional_mask uses qcfg.attention_mask_fill_value."""
-        fp_encoder = _make_encoder(self.cfg)
-        q_encoder = QuantGemma4VisionEncoder(fp_encoder).eval()
-
-        seq_len = 4
-        num_valid = 2
-        pixel_position_ids = _vision_position_ids_with_padding(1, seq_len, num_valid)
-        mask = q_encoder._make_bidirectional_mask(pixel_position_ids)
-
-        # Fill value comes from PTQConfig, not config.attention_invalid_logits_value
-        fill_value = float(q_encoder.qcfg.attention_mask_fill_value)
-        self.assertAlmostEqual(
-            mask[0, 0, num_valid, num_valid].item(), fill_value, places=5
-        )
 
     # ------------------------------------------------------------------
     # Dynamic forward with padding
     # ------------------------------------------------------------------
 
-    def test_dynamic_forward_with_padding_produces_valid_output(self):
-        """Check that dynamic forward with padding produces valid finite output."""
-        fp_encoder = _make_encoder(self.cfg)
-        q_encoder = QuantGemma4VisionEncoder(fp_encoder).eval()
-
-        seq_len = 8
-        num_valid = 5
-        pixel_position_ids = _vision_position_ids_with_padding(1, seq_len, num_valid)
-        inputs_embeds = torch.randn(1, seq_len, self.hidden_size)
-
-        with torch.no_grad():
-            out = q_encoder(
-                inputs_embeds=inputs_embeds,
-                attention_mask=torch.ones(1, seq_len),
-                pixel_position_ids=pixel_position_ids,
+    def test_dynamic_forward_rejects_padding_before_observation(self):
+        q_encoder = QuantGemma4VisionEncoder(_make_encoder(self.cfg)).eval()
+        q_encoder.enable_calibration()
+        with self.assertRaisesRegex(ValueError, "without padding"):
+            q_encoder(
+                inputs_embeds=torch.randn(1, 8, self.hidden_size),
+                pixel_position_ids=_vision_position_ids_with_padding(1, 8, 5),
             )
-
-        self.assertEqual(out.shape, (1, seq_len, self.hidden_size))
-        self.assertTrue(torch.isfinite(out).all())
-        self.assertTrue(torch.norm(out[:, :num_valid, :]) > 0)
+        self.assertIsNone(q_encoder.obs_act_in._observed_shape)
+        with self.assertRaisesRegex(ValueError, "mask-free"):
+            q_encoder(
+                **{
+                    **self._sample_inputs(),
+                    "attention_mask": torch.ones(1, self.seq_len),
+                }
+            )
 
     # ------------------------------------------------------------------
     # forward_export
     # ------------------------------------------------------------------
 
     def test_forward_export_uses_template_buffers(self):
-        """forward_export reads position_embeddings_cos/sin_template and attention_mask_template."""
+        """forward_export reads position_embeddings_cos/sin_template without a mask."""
         fp_encoder = _make_encoder(self.cfg)
         q_encoder = QuantGemma4VisionEncoder(fp_encoder).eval()
         q_encoder.enable_calibration()
@@ -490,8 +388,6 @@ class TestQuantGemma4VisionEncoder(unittest.TestCase):
         cos, sin = q_encoder._gather_position_embeddings(pixel_position_ids)
         q_encoder.register_buffer("position_embeddings_cos_template", cos)
         q_encoder.register_buffer("position_embeddings_sin_template", sin)
-        attention_mask = q_encoder._make_bidirectional_mask(pixel_position_ids)
-        q_encoder.register_buffer("attention_mask_template", attention_mask)
 
         with torch.no_grad():
             out = q_encoder.forward_export(inputs["inputs_embeds"])
@@ -509,7 +405,7 @@ class TestQuantGemma4VisionEncoder(unittest.TestCase):
         pixel_position_ids = _vision_position_ids(1, self.seq_len)
         inputs = {
             "inputs_embeds": torch.randn(1, self.seq_len, self.hidden_size),
-            "attention_mask": torch.ones(1, self.seq_len),
+            "attention_mask": None,
             "pixel_position_ids": pixel_position_ids,
         }
         with torch.no_grad():
@@ -520,12 +416,12 @@ class TestQuantGemma4VisionEncoder(unittest.TestCase):
         cos, sin = q_encoder._gather_position_embeddings(pixel_position_ids)
         q_encoder.register_buffer("position_embeddings_cos_template", cos)
         q_encoder.register_buffer("position_embeddings_sin_template", sin)
-        attention_mask = q_encoder._make_bidirectional_mask(pixel_position_ids)
-        q_encoder.register_buffer("attention_mask_template", attention_mask)
 
         with torch.no_grad():
             forward_out = q_encoder(**inputs)
-            export_out = q_encoder.forward_export(inputs["inputs_embeds"])
+            embeds = inputs["inputs_embeds"]
+            assert isinstance(embeds, torch.Tensor)
+            export_out = q_encoder.forward_export(embeds)
 
         self.assertEqual(export_out.shape, forward_out.shape)
         self.assertTrue(
@@ -536,6 +432,25 @@ class TestQuantGemma4VisionEncoder(unittest.TestCase):
     # ------------------------------------------------------------------
     # as_export_module
     # ------------------------------------------------------------------
+
+    def test_export_rope_templates_are_not_checkpoint_state(self):
+        encoder = QuantGemma4VisionEncoder(_make_encoder(self.cfg)).eval()
+        before = set(encoder.state_dict())
+        encoder.as_export_module(
+            "prefill", pixel_position_ids=_vision_position_ids(1, self.seq_len)
+        )
+        self.assertEqual(set(encoder.state_dict()), before)
+        data = io.BytesIO()
+        torch.save(encoder, data)
+        data.seek(0)
+        restored = torch.load(data, weights_only=False)
+        self.assertFalse(hasattr(restored, "position_embeddings_cos_template"))
+        self.assertFalse(hasattr(restored, "position_embeddings_sin_template"))
+        with torch.no_grad():
+            sample = self._sample_inputs()
+            torch.testing.assert_close(
+                restored(**sample), encoder(**sample), atol=0, rtol=0
+            )
 
     def test_as_export_module_supports_no_quant_mode(self):
         """NO_QUANT export should use static templates without qparams."""
@@ -579,7 +494,7 @@ class TestQuantGemma4VisionEncoder(unittest.TestCase):
             q_encoder.position_embeddings_sin_template.dtype,
             torch.bfloat16,
         )
-        self.assertIsNone(q_encoder.attention_mask_template)
+        self.assertFalse(hasattr(q_encoder, "attention_mask_template"))
 
         inputs_embeds = torch.randn(
             1,
@@ -642,36 +557,16 @@ class TestQuantGemma4VisionEncoder(unittest.TestCase):
         q_encoder.as_export_module("prefill", pixel_position_ids=pixel_position_ids)
 
         # as_export_module should have registered template buffers
-        self.assertTrue(hasattr(q_encoder, "attention_mask_template"))
+        self.assertFalse(hasattr(q_encoder, "attention_mask_template"))
         self.assertTrue(hasattr(q_encoder, "position_embeddings_cos_template"))
         self.assertTrue(hasattr(q_encoder, "position_embeddings_sin_template"))
 
-    def test_as_export_module_with_padding_produces_valid_output(self):
-        """Check that as_export_module with padding pixel_position_ids produces valid output."""
-        fp_encoder = _make_encoder(self.cfg)
-        q_encoder = QuantGemma4VisionEncoder(fp_encoder).eval()
-        q_encoder.enable_calibration()
-
-        inputs = self._sample_inputs()
-        with torch.no_grad():
-            _ = q_encoder(**inputs)
-        q_encoder.freeze_qparams()
-
-        # Use position IDs with some padding
-        seq_len = self.seq_len
-        num_valid = seq_len - 2
-        pixel_position_ids = _vision_position_ids_with_padding(1, seq_len, num_valid)
-
-        adapter = q_encoder.as_export_module(
-            "prefill", pixel_position_ids=pixel_position_ids
-        )
-
-        inputs_embeds = torch.randn(1, seq_len, self.hidden_size)
-        with torch.no_grad():
-            output = adapter(inputs_embeds)
-        self.assertIsInstance(output, torch.Tensor)
-        self.assertEqual(output.shape, (1, seq_len, self.hidden_size))
-        self.assertTrue(torch.isfinite(output).all())
+    def test_as_export_module_rejects_padding(self):
+        q_encoder = QuantGemma4VisionEncoder(_make_encoder(self.cfg)).eval()
+        with self.assertRaisesRegex(ValueError, "without padding"):
+            q_encoder.as_export_module(
+                "prefill", pixel_position_ids=_vision_position_ids_with_padding(1, 8, 5)
+            )
 
     def test_unsupported_export_mode_raises(self):
         """Check that vision encoder exposes only a prefill export graph."""

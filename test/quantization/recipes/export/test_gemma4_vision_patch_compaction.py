@@ -14,6 +14,7 @@
 
 """Checkpoint-free numerical and serialized compact vision regressions."""
 
+import io
 import json
 import tempfile
 import unittest
@@ -22,6 +23,7 @@ from contextlib import ExitStack
 from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import patch
 
@@ -34,14 +36,22 @@ from tico.quantization.config.ptq import PTQConfig
 from tico.quantization.config.specs import affine
 from tico.quantization.recipes.export.gemma4 import _export_gemma4_vision_stages
 from tico.quantization.wrapq.dtypes import DType
+from tico.quantization.wrapq.wrappers.gemma4.export_adapters import (
+    build_gemma4_vision_prefill_export_module,
+)
 from tico.quantization.wrapq.wrappers.gemma4.static_vision_profile import (
     Gemma4StaticVisionProfile,
+    get_gemma4_static_vision_profile,
 )
 from tico.quantization.wrapq.wrappers.gemma4.vision_split_export import (
     build_gemma4_vision_split_export_bundle,
 )
+from tico.utils.signature import ModelInputSpec
 from torch.utils._pytree import tree_flatten
 
+from test.quantization.recipes.export.gemma4_numerical_reference import (
+    assert_stage_numerical_reference,
+)
 from test.quantization.recipes.export.test_export_gemma4_vision_encoder import (
     _has_gemma4_vision,
     _observer_state,
@@ -77,8 +87,10 @@ def _error_metrics(expected, actual):
     }
 
 
-def _inputs(profile):
-    pixels = torch.rand(1, profile.num_patches, profile.patch_vector_size)
+def _inputs(profile, *, generator=None):
+    pixels = torch.rand(
+        1, profile.num_patches, profile.patch_vector_size, generator=generator
+    )
     # Black patches remain valid; nonzero dummy values prove coordinates own
     # compaction rather than a test on pixel magnitudes.
     pixels[:, 0] = 0
@@ -88,8 +100,8 @@ def _inputs(profile):
 
 def _serialized_owner(profile, *, weight_dtype=None):
     """One real layer/head covers composition while limiting conversion cost."""
-    vision_args = profile.to_vision_model_args()
-    vision_args.pop("profile")
+    vision_args = {} if profile is None else profile.to_vision_model_args()
+    vision_args.pop("profile", None)
     config = PTQConfig(
         activation=affine(DType.int(16)),
         weight=affine(weight_dtype or DType.int(16)),
@@ -318,8 +330,8 @@ class TestGemma4VisionPatchCompaction(unittest.TestCase):
             torch.testing.assert_close(compact_tokens, padded_tokens, atol=0, rtol=0)
             self.generated_tokens = compact_tokens.tolist()
 
-    def test_static_and_previous_compact_vision_boundaries(self):
-        """Compare old masked compact math with the model-level static contract."""
+    def test_compact_vision_boundaries_are_independent_of_export_profile(self):
+        """Compare compact eager math with and without an export specialization default."""
         self.mask_metrics = {}
         for dtype, quantized in (
             (torch.float32, False),
@@ -535,18 +547,488 @@ class TestGemma4VisionPatchCompaction(unittest.TestCase):
                 circle.TensorType.TensorType.UINT4,
                 {tensor.tensor_type for tensor in runtime.program.tensors},
             )
-            actual = runtime.run(
-                [pixels.numpy()], mode=ExecutionMode.FAKE_QUANTIZE
-            ).outputs[0]
-            expected = model(pixels, positions).numpy()
-            # Eager and reference use distinct rounding implementations. Bound
-            # their accumulated difference by two final A16 output quanta.
-            output_scale = model.embed_vision.wrapped.obs_act_out._cached_scale.item()
-            np.testing.assert_allclose(actual, expected, atol=2 * output_scale, rtol=0)
+            # Earlier rounding can cross intermediate quantization thresholds;
+            # a fixed count of final-output quanta cannot bound that error.
+            # Prove each operation before propagating the final input delta.
+            self._assert_quantized_artifact_source(
+                model,
+                runtime,
+                self.profile,
+                pixels,
+                positions,
+                check_corruption=True,
+            )
+            expected, actual = self._compare_quantized_projection(
+                model, runtime, pixels, positions, pixels
+            )
             self.w4_circle_metrics = _error_metrics(
                 torch.from_numpy(expected), torch.from_numpy(actual)
             )
             self._assert_state_equal(before, model)
+
+    def test_one_checkpoint_exports_two_geometries_without_recalibration(self):
+        """Geometry specializes artifacts while the compact checkpoint stays shared."""
+        model = _serialized_owner(None, weight_dtype=DType.uint(4))
+        profile_a = self.profile
+        profile_b = replace(profile_a, patch_grid_width=2, num_visual_tokens=1)
+        model.enable_calibration()
+        with torch.no_grad():
+            model(self.pixels, self.positions)
+        model.freeze_qparams()
+        checkpoint = io.BytesIO()
+        torch.save(model, checkpoint)
+        checkpoint.seek(0)
+        model = torch.load(checkpoint, weights_only=False).eval()
+        before = _observer_state(model)
+        checkpoint_state = deepcopy(model.state_dict())
+        snapshots = []
+        examples = []
+        lengths = []
+        handle = model.vision_tower.encoder.register_forward_pre_hook(
+            lambda _module, args, kwargs: lengths.append(
+                kwargs.get("inputs_embeds", args[0] if args else None).shape[1]
+            ),
+            with_kwargs=True,
+        )
+        try:
+            for profile in (profile_a, profile_b):
+                pixels, positions = _inputs(profile)
+                compact, _ = profile.compact_inputs(pixels, positions)
+                with torch.no_grad(), tempfile.TemporaryDirectory() as directory:
+                    output = Path(directory)
+                    _export_gemma4_vision_stages(
+                        gemma_model=model,
+                        qvision=model.vision_tower,
+                        profile=profile,
+                        pixel_values=pixels,
+                        pixel_position_ids=positions,
+                        text_hidden_size=4,
+                        artifact_tag="q",
+                        output_dir=output,
+                        granularity="monolithic",
+                        spatial_pooling=True,
+                        strict=False,
+                    )
+                    document = CircleDocument.load(output / "vision_prefill.q.circle")
+                    self.assertFalse(document.verify().issues)
+                    runtime = CircleReferenceRuntime(document)
+                    self.assertEqual(
+                        runtime.program.tensor(runtime.program.inputs[0]).shape[1],
+                        profile.graph_num_patches,
+                    )
+                    self._assert_quantized_artifact_source(
+                        model,
+                        runtime,
+                        profile,
+                        compact,
+                        profile.build_image_position_ids(compact=True),
+                    )
+                    expected, actual = self._compare_quantized_projection(
+                        model, runtime, pixels, positions, compact
+                    )
+                    self.assertEqual(actual.shape, (profile.num_visual_tokens, 4))
+                    self._assert_state_equal(before, model)
+                    self.assertEqual(model.state_dict().keys(), checkpoint_state.keys())
+                    adapter = build_gemma4_vision_prefill_export_module(
+                        model,
+                        pixel_position_ids=profile.build_image_position_ids(
+                            compact=True
+                        ),
+                        static_profile=profile,
+                        spatial_pooling=True,
+                    )
+                    snapshots.append((adapter, compact, torch.from_numpy(expected)))
+                    examples.append((pixels, positions, torch.from_numpy(expected)))
+            with torch.no_grad():
+                for adapter, compact, expected in snapshots:
+                    torch.testing.assert_close(
+                        adapter(compact), expected, atol=0, rtol=0
+                    )
+                for pixels, positions, expected in examples:
+                    torch.testing.assert_close(
+                        model(pixels, positions), expected, atol=0, rtol=0
+                    )
+        finally:
+            handle.remove()
+        self.assertEqual(
+            lengths, [profile_a.graph_num_patches, profile_b.graph_num_patches] * 2
+        )
+        restored = _serialized_owner(None, weight_dtype=DType.uint(4))
+        restored.load_state_dict(model.state_dict())
+        checkpoint = io.BytesIO()
+        torch.save(model, checkpoint)
+        checkpoint.seek(0)
+        whole = torch.load(checkpoint, weights_only=False)
+        with torch.no_grad():
+            for pixels, positions, expected in examples:
+                torch.testing.assert_close(
+                    restored(pixels, positions), expected, atol=0, rtol=0
+                )
+                torch.testing.assert_close(
+                    whole(pixels, positions), expected, atol=0, rtol=0
+                )
+        self._assert_state_equal(before, restored)
+        self._assert_state_equal(before, whole)
+
+    def test_incompatible_frozen_extent_rejects_before_any_vision_artifact(self):
+        from tico.quantization.wrapq.observers.minmax import MinMaxObserver
+        from tico.quantization.wrapq.qscheme import QScheme
+
+        model = _serialized_owner(None)
+        model.vision_tower.encoder.wrapped.obs_position_cos = MinMaxObserver(
+            name="encoder.position_cos",
+            dtype=DType.int(16),
+            qscheme=QScheme.PER_CHANNEL_SYMM,
+            channel_axis=1,
+        )
+        model.enable_calibration()
+        with torch.no_grad():
+            model(self.pixels, self.positions)
+        model.freeze_qparams()
+        before = _observer_state(model)
+        smaller = replace(self.profile, patch_grid_width=2, num_visual_tokens=1)
+        pixels, positions = _inputs(smaller)
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch(
+                "tico.quantization.recipes.export.gemma4._convert_and_save",
+                side_effect=AssertionError("conversion started before preflight"),
+            ),
+        ):
+            output = Path(directory) / "artifacts"
+            with self.assertRaisesRegex(ValueError, "per-tensor or feature-axis"):
+                _export_gemma4_vision_stages(
+                    gemma_model=model,
+                    qvision=model.vision_tower,
+                    profile=smaller,
+                    pixel_values=pixels,
+                    pixel_position_ids=positions,
+                    text_hidden_size=4,
+                    artifact_tag="q",
+                    output_dir=output,
+                    granularity="encoder",
+                    spatial_pooling=True,
+                    strict=False,
+                )
+            self.assertFalse(output.exists())
+        self._assert_state_equal(before, model)
+
+    def test_cached_specialization_rejects_mode_drift_before_collecting(self):
+        from tico.quantization.wrapq.observers.base import ObserverBase
+
+        compact, positions = self.profile.compact_inputs(self.pixels, self.positions)
+        for quantized in (False, True):
+            model = _serialized_owner(None)
+            if quantized:
+                model.enable_calibration()
+                with torch.no_grad():
+                    model(compact, positions)
+                model.freeze_qparams()
+            adapter = build_gemma4_vision_prefill_export_module(
+                model,
+                pixel_position_ids=positions,
+                static_profile=self.profile,
+            )
+            model.enable_calibration()
+            before = _observer_state(model)
+            with ExitStack() as stack:
+                collections = [
+                    stack.enter_context(
+                        patch.object(observer, "collect", wraps=observer.collect)
+                    )
+                    for observer in model.modules()
+                    if isinstance(observer, ObserverBase)
+                ]
+                with self.assertRaisesRegex(RuntimeError, "mode|unavailable"):
+                    adapter(compact)
+                for collection in collections:
+                    collection.assert_not_called()
+            self._assert_state_equal(before, model)
+
+    def _assert_quantized_artifact_source(
+        self, model, runtime, profile, pixels, positions, *, check_corruption=False
+    ):
+        """Check every saved operation on its exact preceding source operands."""
+        original = build_gemma4_vision_prefill_export_module(
+            model,
+            pixel_position_ids=positions,
+            static_profile=profile,
+            spatial_pooling=True,
+        )
+        stage = SimpleNamespace(
+            runtime=runtime,
+            execution_mode=ExecutionMode.FAKE_QUANTIZE,
+            input_spec=ModelInputSpec(runtime.program.document.to_bytes()),
+        )
+        program = torch.export.export(original, (pixels,), strict=False)
+        checked = assert_stage_numerical_reference(
+            stage, original, (pixels,), exported_program=program
+        )
+        self.assertTrue(checked)
+        if check_corruption:
+            self._assert_vision_reference_rejects_corruption(
+                stage, original, program, pixels
+            )
+
+    def _assert_vision_reference_rejects_corruption(
+        self, stage, original, program, pixels
+    ):
+        from tico.circle.runtime.quantization import quantized_range
+
+        runtime = stage.runtime
+        trace = runtime.run([pixels], mode=stage.execution_mode, trace=True)
+        assert trace.tensor_values is not None
+        targets = {
+            name: next(op for op in runtime.program.operators if op.name == name)
+            for name in (
+                "BATCH_MATMUL",
+                "SOFTMAX",
+                "AVERAGE_POOL_2D",
+                "FULLY_CONNECTED",
+                "NEG",
+            )
+        }
+        cases = {name: operator.outputs[0] for name, operator in targets.items()}
+        for name, producer in (
+            ("attention_scale", targets["BATCH_MATMUL"]),
+            ("pool_scale", targets["AVERAGE_POOL_2D"]),
+        ):
+            cases[name] = next(
+                op.outputs[0]
+                for op in runtime.program.operators
+                if op.name == "MUL" and op.inputs[0] == producer.outputs[0]
+            )
+        linear = targets["FULLY_CONNECTED"]
+        cases.update(
+            weight=linear.inputs[1],
+            bias=linear.inputs[2],
+            neg_input=targets["NEG"].inputs[0],
+        )
+        for name, index in cases.items():
+            with self.subTest(corrupted_boundary=name):
+                values = dict(trace.tensor_values)
+                tensor = runtime.program.tensor(index)
+                grid = tensor.quantization
+                corrupted = values[index].copy()
+                previous = float(corrupted.flat[0])
+                if grid is None:
+                    corrupted.flat[0] += np.float32(1 + abs(previous))
+                else:
+                    scale, zero = np.float32(grid.scale[0]), grid.zero_point[0]
+                    low, high = quantized_range(tensor.tensor_type)
+                    low_value = np.float32((low - zero) * scale)
+                    high_value = np.float32((high - zero) * scale)
+                    corrupted.flat[0] = (
+                        low_value
+                        if abs(previous - low_value) > abs(previous - high_value)
+                        else high_value
+                    )
+                values[index] = corrupted
+                with self.assertRaises(AssertionError):
+                    assert_stage_numerical_reference(
+                        stage,
+                        original,
+                        (pixels,),
+                        exported_program=program,
+                        trace_values=values,
+                    )
+        for name, index, error in (
+            ("bias_qparams", linear.inputs[2], "Wrong saved bias scale product"),
+            (
+                "neg_input_qparams",
+                targets["NEG"].inputs[0],
+                # A shared split output can reject the bad grid before the
+                # source FQ-to-NEG consumer edge is reached.
+                "Wrong saved NEG input scale|Off-grid saved boundary getitem",
+            ),
+        ):
+            tensor = runtime.program.tensor(index)
+            grid = tensor.quantization
+            assert grid is not None
+            wrong_grid = replace(grid, scale=tuple(value * 2 for value in grid.scale))
+            wrong_tensor = replace(
+                tensor, contract=replace(tensor.contract, quantization=wrong_grid)
+            )
+            tensors = tuple(
+                wrong_tensor if saved.index == index else saved
+                for saved in runtime.program.tensors
+            )
+            with (
+                self.subTest(corrupted_boundary=name),
+                patch.object(runtime.program, "tensors", tensors),
+            ):
+                with self.assertRaisesRegex(AssertionError, error):
+                    assert_stage_numerical_reference(
+                        stage, original, (pixels,), exported_program=program
+                    )
+        index = targets["SOFTMAX"].outputs[0]
+        values = dict(trace.tensor_values)
+        off_grid = values[index].copy()
+        off_grid.flat[0] = np.nextafter(off_grid.flat[0], np.float32(np.inf))
+        values[index] = off_grid
+        with (
+            self.subTest(corrupted_boundary="off_grid_softmax"),
+            self.assertRaisesRegex(AssertionError, "Off-grid"),
+        ):
+            assert_stage_numerical_reference(
+                stage,
+                original,
+                (pixels,),
+                exported_program=program,
+                trace_values=values,
+            )
+
+    def _compare_quantized_projection(self, model, runtime, pixels, positions, compact):
+        """Bound FC differences from actual upstream rounding and its output grid."""
+        projection_inputs = {}
+        observer = model.embed_vision.wrapped.obs_act_in
+        original_fq = observer.fake_quant
+
+        def capture_eager(tensor):
+            result = original_fq(tensor)
+            projection_inputs["eager"] = result.detach().numpy().copy()
+            return result
+
+        with patch.object(observer, "fake_quant", side_effect=capture_eager):
+            expected = model(pixels, positions).numpy()
+        fc = next(
+            op
+            for op in reversed(runtime.program.operators)
+            if op.name == "FULLY_CONNECTED"
+        )
+        execute = runtime._execute_operator
+
+        def capture_circle(operator, values, execution_mode):
+            if operator.index == fc.index:
+                projection_inputs["circle"] = values[operator.inputs[0]].copy()
+                projection_inputs["weight"] = values[operator.inputs[1]].copy()
+            return execute(operator, values, execution_mode)
+
+        with patch.object(runtime, "_execute_operator", side_effect=capture_circle):
+            actual = runtime.run(
+                [compact.numpy()], mode=ExecutionMode.FAKE_QUANTIZE
+            ).outputs[0]
+        lhs = projection_inputs["circle"].astype(np.float64)
+        rhs = projection_inputs["eager"].astype(np.float64)
+        weight = np.abs(projection_inputs["weight"].astype(np.float64))
+        self.assertEqual(weight.shape, (4, 8))
+        delta = np.abs(lhs - rhs)
+        output_quantum = model.embed_vision.wrapped.obs_act_out._cached_scale.item()
+        # |dY| <= |dX| |Wq| + one output rounding quantum. Each FP32
+        # length-K dot product contributes its standard gamma_K roundoff.
+        epsilon = torch.finfo(torch.float32).eps
+        gamma = lhs.shape[-1] * epsilon / (1 - lhs.shape[-1] * epsilon)
+        bound = delta @ weight.T + output_quantum
+        bound += gamma * ((np.abs(lhs) + np.abs(rhs)) @ weight.T)
+        self.assertTrue(np.all(np.abs(actual.astype(np.float64) - expected) <= bound))
+        return expected, actual
+
+    def test_native_calibrated_checkpoint_exports_both_named_geometries(self):
+        """Real deployment patch counts specialize one native-calibrated checkpoint."""
+        self.named_profile_metrics = {}
+        initial_rng = torch.get_rng_state()
+        for quantized in (False, True):
+            torch.set_rng_state(initial_rng)
+            config = _make_vision_config(
+                hidden_size=8,
+                intermediate_size=16,
+                num_hidden_layers=1,
+                num_attention_heads=1,
+                num_key_value_heads=1,
+                head_dim=8,
+                patch_size=16,
+                pooling_kernel_size=3,
+                position_embedding_size=128,
+            )
+            model = TinyVisionOwner(
+                vision_config=config,
+                qcfg=PTQConfig(
+                    activation=affine(DType.int(16)), weight=affine(DType.uint(4))
+                ),
+            ).eval()
+            if quantized:
+                model.enable_calibration()
+                with torch.no_grad():
+                    for height, width in ((6, 6), (6, 9)):
+                        native = Gemma4StaticVisionProfile(
+                            name="native_calibration",
+                            visual_start_idx=0,
+                            num_visual_tokens=height * width // 9,
+                            max_soft_tokens=280,
+                            patch_grid_height=height,
+                            patch_grid_width=width,
+                            patch_size=16,
+                            pooling_kernel_size=3,
+                        )
+                        model(
+                            torch.rand(
+                                1, native.graph_num_patches, native.patch_vector_size
+                            ),
+                            native.build_image_position_ids(compact=True),
+                        )
+                model.freeze_qparams()
+            before = _observer_state(model)
+            shapes = []
+            evaluation_rng = torch.Generator().manual_seed(1193)
+            for name in ("e2b_66x36_264", "e2b_57x42_266"):
+                profile = get_gemma4_static_vision_profile(name)
+                pixels, positions = _inputs(profile, generator=evaluation_rng)
+                compact, _ = profile.compact_inputs(pixels, positions)
+                with torch.no_grad(), tempfile.TemporaryDirectory() as directory:
+                    output = Path(directory)
+                    tag = "q" if quantized else "f32"
+                    _export_gemma4_vision_stages(
+                        gemma_model=model,
+                        qvision=model.vision_tower,
+                        profile=profile,
+                        pixel_values=pixels,
+                        pixel_position_ids=positions,
+                        text_hidden_size=4,
+                        artifact_tag=tag,
+                        output_dir=output,
+                        granularity="monolithic",
+                        spatial_pooling=True,
+                        strict=False,
+                    )
+                    document = CircleDocument.load(
+                        output / f"vision_prefill.{tag}.circle"
+                    )
+                    self.assertFalse(document.verify().issues)
+                    runtime = CircleReferenceRuntime(document)
+                    graph = runtime.program
+                    self.assertEqual(
+                        graph.tensor(graph.inputs[0]).shape,
+                        (1, profile.graph_num_patches, 768),
+                    )
+                    for tensor in graph.tensors:
+                        self.assertNotIn("mask", tensor.name)
+                        self.assertNotIn(profile.num_patches, tensor.shape)
+                    if quantized:
+                        self._assert_quantized_artifact_source(
+                            model,
+                            runtime,
+                            profile,
+                            compact,
+                            profile.build_image_position_ids(compact=True),
+                        )
+                        expected, actual = self._compare_quantized_projection(
+                            model, runtime, pixels, positions, compact
+                        )
+                    else:
+                        expected = model(pixels, positions).numpy()
+                        actual = runtime.run(
+                            [compact.numpy()], mode=ExecutionMode.NATIVE
+                        ).outputs[0]
+                        np.testing.assert_allclose(
+                            actual, expected, atol=1e-5, rtol=1e-5
+                        )
+                    self.assertEqual(actual.shape, (profile.num_visual_tokens, 4))
+                    shapes.append((profile.graph_num_patches, actual.shape[0]))
+                    self.named_profile_metrics[f"{tag}/{name}"] = _error_metrics(
+                        torch.from_numpy(expected), torch.from_numpy(actual)
+                    )
+                    self._assert_state_equal(before, model)
+            self.assertEqual(shapes, [(2376, 264), (2394, 266)])
 
     def test_serialized_circle_all_granularities(self):
         """Inspect actual tensor/operator contracts and execute saved pipelines."""
@@ -578,26 +1060,13 @@ class TestGemma4VisionPatchCompaction(unittest.TestCase):
                         ),
                         tempfile.TemporaryDirectory() as tmpdir,
                         torch.no_grad(),
-                        ExitStack() as dormant_sites,
                     ):
                         encoder = model.vision_tower.encoder.wrapped
-                        inactive = [encoder.obs_attention_mask]
+                        self.assertFalse(hasattr(encoder, "obs_attention_mask"))
                         for layer in encoder.layers:
                             attention = layer.wrapped.self_attn.wrapped
-                            inactive.extend(
-                                (attention.obs_attn_mask, attention.obs_mask_add)
-                            )
-                        for observer in inactive:
-                            for method in ("fake_quant", "require_frozen"):
-                                dormant_sites.enter_context(
-                                    patch.object(
-                                        observer,
-                                        method,
-                                        side_effect=AssertionError(
-                                            "inactive static mask observer"
-                                        ),
-                                    )
-                                )
+                            self.assertFalse(hasattr(attention, "obs_attn_mask"))
+                            self.assertFalse(hasattr(attention, "obs_mask_add"))
                         output = Path(tmpdir)
                         _export_gemma4_vision_stages(
                             gemma_model=model,

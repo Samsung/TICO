@@ -300,26 +300,27 @@ The built-in execution semantics remain:
 | Gemma4 | Full prompt prefill, then exactly the configured number of greedy generated-token cached decodes (default 0), including after EOS. Existing padding, logical position, cache and native/static capacity checks apply. |
 | Gemma4 Assistant | One full FP-target assisted generation per prompt, calling the prepared assistant's wrapped module. The aggregate assistant-call cap resets per pass and is checked after each completed prompt, before yielding the next. The target is reused across passes; hooks/settings are cleaned up and evaluation controls target retention. |
 
-Gemma4's static profile selects fixed preprocessing and compact vision at model
-preparation. The common `Gemma4StaticProcessor` supplies canonical compact
-calibration inputs, including sensitivity inputs; raw HF/GPTQ callbacks validate
-and compact external samples before transfer, and wrapped PTQ ordinary forward
-enforces the same contract. GPTQ stage/layer replay derives from compact captured
-features. Persistent sensitivity caches require matching contract provenance.
-Models without a profile preserve generic padded preprocessing and execution.
+Gemma4 installs universal compact vision at load time, before GPTQ collection,
+replay or sensitivity analysis. PTQ uses the same per-image/frame compaction
+before patch embedding. Native HF preprocessing remains the default, including
+variable geometry, ordered multiple images and native video budgets. Persistent
+sensitivity caches require matching execution/preprocessing provenance; stale or
+absent sidecars require recomputation.
 
-The same helper resizes source PIL images with the processor's RGB conversion
-and resampling policy, temporarily disables adaptive resize with exception-safe
-restoration, and keeps HF normalization, patchification and placeholders.
-Evaluation uses it for static image benchmarks and ordered multi-image eager
-inputs. Static Video-MME/native video processing is rejected explicitly because
-its independent per-frame patch budget is incompatible; generic video remains
-supported. The existing MMMU builder supports one image, so static samples with
-additional images raise rather than being silently skipped. Text-only calibration
-and evaluation remain unchanged, and benchmark prompt lengths/placeholder
-positions are independent of deployment fusion layout.
-See the [Gemma4 vision contract](../export/gemma4_artifacts.md#static-model-execution-and-host-validation)
-for geometry validation, versioned checkpoint provenance and migration.
+Optional `calibration.image_height/image_width` explicitly resizes calibration
+PIL images through the common exception-safe helper. Legacy explicit
+`model_args.vision.image_height/image_width` remains an applied fallback, with
+conflicts rejected. `export.vision.profile` specializes deployment only and
+cannot force calibration/evaluation preprocessing; old `model_args.vision.profile`
+is rejected with location guidance. The runtime can use the fixed deployment
+processor independently.
+
+Benchmark policies are preserved, including explicit LLaVA resize options, MMMU
+multi-image skips and Video-MME's native 70-token/630-patch per-frame budget.
+Text-only calibration/evaluation and dynamic prompt/placeholder positions are
+unchanged. Checkpoints declare `compact-mask-free-v2`; older vision checkpoints
+require fresh preparation/calibration, without automatic migration. See the
+[universal vision contract](../export/gemma4_artifacts.md#universal-model-execution-and-host-validation).
 
 A report counts callback invocations (samples/prompts), which can differ from
 internal prefill/decode or assistant draft-call counts. No report file or new

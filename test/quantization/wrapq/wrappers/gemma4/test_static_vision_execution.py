@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Static profiles declare compact computation for the model lifecycle."""
+"""Every vision model validates and compacts native rectangular image grids."""
 
 import io
 import unittest
@@ -23,8 +23,10 @@ from unittest import mock
 import torch
 
 from tico.quantization.config.ptq import PTQConfig
-from tico.quantization.config.specs import no_quant
+from tico.quantization.config.specs import affine, no_quant
+from tico.quantization.wrapq.dtypes import DType
 from tico.quantization.wrapq.observers.base import ObserverBase
+from tico.quantization.wrapq.qscheme import QScheme
 from tico.quantization.wrapq.wrappers.gemma4.quant_vision_model import (
     QuantGemma4VisionModel,
 )
@@ -110,7 +112,7 @@ class TestStaticVisionExecution(unittest.TestCase):
                 collector.assert_not_called()
 
     def test_ordinary_forward_always_compacts_and_accepts_canonical_compact(self):
-        """Both public input forms select the same profile-defined computation."""
+        """Both public input forms select the same compact computation."""
         expected = self._assert_encoder_length(
             self.model, self.pixels, self.positions, 4
         )
@@ -126,9 +128,26 @@ class TestStaticVisionExecution(unittest.TestCase):
             positions[:, 0] = positions[:, 1]
             pixels = self.pixels[:, : positions.shape[1]]
             self._assert_no_observation(
-                lambda: self.model(pixels, positions), ValueError, "does not match"
+                lambda: self.model(pixels, positions), ValueError, "row-major"
             )
-        self.assertFalse(self.model._static_vision_calibrated)
+
+    def test_supported_integer_coordinates_use_embedding_index_dtype(self):
+        with torch.no_grad():
+            expected = self.model(
+                self.pixels[:, :4], self.positions[:, :4]
+            ).last_hidden_state
+            for dtype in (
+                torch.int8,
+                torch.int16,
+                torch.int32,
+                torch.int64,
+                torch.uint8,
+            ):
+                with self.subTest(dtype=dtype):
+                    actual = self.model(
+                        self.pixels[:, :4], self.positions[:, :4].to(dtype)
+                    ).last_hidden_state
+                    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
     def test_all_images_validate_before_any_observation(self):
         self.model.enable_calibration()
@@ -136,7 +155,7 @@ class TestStaticVisionExecution(unittest.TestCase):
         positions = self.positions.expand(2, -1, -1).clone()
         positions[1, 0] = -1
         self._assert_no_observation(
-            lambda: self.model(pixels, positions), ValueError, "does not match"
+            lambda: self.model(pixels, positions), ValueError, "prefix"
         )
 
     def test_multi_image_execution_preserves_order_and_batch_one(self):
@@ -163,7 +182,98 @@ class TestStaticVisionExecution(unittest.TestCase):
             )
         torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
-    def test_roundtrip_retains_static_execution(self):
+    def test_variable_rectangles_and_mixed_images_preserve_counts_and_order(self):
+        pixels = torch.randn(3, 20, self.profile.patch_vector_size)
+        position_rows = []
+        for height, width in ((2, 2), (2, 4), (4, 4)):
+            index = torch.arange(height * width)
+            valid = torch.stack((index % width, index // width), dim=-1)
+            position_rows.append(
+                torch.cat((valid, torch.full((20 - len(valid), 2), -1)))
+            )
+        positions = torch.stack(position_rows)
+        with (
+            torch.no_grad(),
+            mock.patch.object(
+                self.model.encoder, "forward", wraps=self.model.encoder.forward
+            ) as encoder,
+        ):
+            actual = self.model(pixels, positions).last_hidden_state
+        self.assertEqual(
+            [call.kwargs["inputs_embeds"].shape[:2] for call in encoder.call_args_list],
+            [(1, 4), (1, 8), (1, 16)],
+        )
+        self.assertTrue(
+            all(
+                call.kwargs["attention_mask"] is None for call in encoder.call_args_list
+            )
+        )
+        with torch.no_grad():
+            expected = torch.cat(
+                [
+                    self.model(
+                        pixels[i : i + 1], positions[i : i + 1]
+                    ).last_hidden_state
+                    for i in range(3)
+                ]
+            )
+        self.assertEqual(actual.shape, (7, 32))
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+        self.assertFalse(hasattr(self.model, "static_vision_profile"))
+
+    def test_invalid_range_pooling_and_coordinate_types_are_rejected(self):
+        self.model.enable_calibration()
+        for message, positions, pixels in (
+            ("integer", self.positions.float(), self.pixels),
+            ("nonempty", torch.full_like(self.positions, -1), self.pixels),
+            (
+                "padding",
+                torch.tensor(
+                    [
+                        [
+                            [0, 0],
+                            [1, 0],
+                            [0, 1],
+                            [1, 1],
+                            [-1, 0],
+                            [-1, -1],
+                            [-1, -1],
+                            [-1, -1],
+                        ]
+                    ]
+                ),
+                self.pixels,
+            ),
+            (
+                "divisible",
+                torch.tensor(
+                    [
+                        [
+                            [0, 0],
+                            [1, 0],
+                            [-1, -1],
+                            [-1, -1],
+                            [-1, -1],
+                            [-1, -1],
+                            [-1, -1],
+                            [-1, -1],
+                        ]
+                    ]
+                ),
+                self.pixels,
+            ),
+        ):
+            with self.subTest(message=message):
+                self._assert_no_observation(
+                    lambda: self.model(pixels, positions), ValueError, message
+                )
+        index = torch.arange(20)
+        positions = torch.stack((index % 10, index // 10), dim=-1).unsqueeze(0)
+        self._assert_no_observation(
+            lambda: self.model(torch.randn(1, 20, 48), positions), ValueError, "range"
+        )
+
+    def test_roundtrip_retains_compact_execution(self):
         state = deepcopy(self.model.state_dict())
         buffer = io.BytesIO()
         torch.save(self.model, buffer)
@@ -175,15 +285,14 @@ class TestStaticVisionExecution(unittest.TestCase):
             self._assert_encoder_length(model, self.pixels, self.positions, 4)
         self.assertFalse(any("static_execution" in key for key in state))
 
-    def test_calibration_uses_one_contract_and_reset_clears_readiness(self):
+    def test_calibration_uses_one_contract_for_both_input_forms(self):
         self.model.enable_calibration()
         with torch.no_grad():
             self.model(self.pixels, self.positions)
             self.model(*self.profile.compact_inputs(self.pixels, self.positions))
-        self.assertTrue(self.model._static_vision_calibrated)
         self.assertFalse(hasattr(self.model, "_vision_calibration_kind"))
-        self.model.enable_calibration()
-        self.assertFalse(self.model._static_vision_calibrated)
+        self.model.freeze_qparams()
+        self.model.require_compact_vision_contract()
 
     def test_no_quant_vision_does_not_require_runtime_statistics(self):
         model = QuantGemma4VisionModel(
@@ -196,33 +305,72 @@ class TestStaticVisionExecution(unittest.TestCase):
         ).eval()
         model.enable_calibration()
         model.freeze_qparams()
-        model.require_static_compact_calibration(self.profile)
+        model.require_compact_vision_contract()
         self._assert_encoder_length(model, self.pixels, self.positions, 4)
 
-    def test_failed_encoder_does_not_create_readiness(self):
-        self.model.enable_calibration()
-        with mock.patch.object(
-            self.model.encoder, "forward", side_effect=RuntimeError("encoder failed")
+    def test_sequence_axis_observers_reject_new_extents_with_guidance(self):
+        index = torch.arange(8)
+        positions = torch.stack((index % 4, index // 4), dim=-1).unsqueeze(0)
+        for path, axis in (
+            ("patch_embedder.act_in", 1),
+            ("patch_embedder.input_proj.act_in", 1),
+            ("pooler.pool_weight", 2),
+            ("pooler.pool_matmul_out", 1),
         ):
-            with self.assertRaisesRegex(RuntimeError, "encoder failed"):
-                self.model(self.pixels, self.positions)
-        self.assertFalse(self.model._static_vision_calibrated)
+            for quantized in (False, True):
+                with self.subTest(path=path, quantized=quantized):
+                    qcfg = PTQConfig(
+                        overrides={
+                            path: affine(
+                                DType.int(16),
+                                qscheme=QScheme.PER_CHANNEL_SYMM,
+                                channel_axis=axis,
+                            )
+                        }
+                    )
+                    model = QuantGemma4VisionModel(
+                        vision_fixture.TestQuantGemma4VisionModel._make_vision_model(
+                            self.config
+                        ),
+                        qcfg=qcfg,
+                    ).eval()
+                    model.enable_calibration()
+                    with torch.no_grad():
+                        model(self.pixels, self.positions)
+                    if quantized:
+                        model.freeze_qparams()
+                    with self.assertRaisesRegex(RuntimeError, "feature/head-axis"):
+                        model(self.pixels, positions)
 
-    def test_checkpoint_rejects_legacy_or_changed_contract(self):
-        for change in ("legacy", "version", "geometry"):
+    def test_feature_axis_observers_reuse_variable_geometry(self):
+        qcfg = PTQConfig(
+            overrides={
+                "patch_embedder.act_in": affine(
+                    DType.int(16), qscheme=QScheme.PER_CHANNEL_SYMM, channel_axis=-1
+                )
+            }
+        )
+        model = QuantGemma4VisionModel(
+            vision_fixture.TestQuantGemma4VisionModel._make_vision_model(self.config),
+            qcfg=qcfg,
+        ).eval()
+        index = torch.arange(8)
+        positions = torch.stack((index % 4, index // 4), dim=-1).unsqueeze(0)
+        model.enable_calibration()
+        with torch.no_grad():
+            model(self.pixels, self.positions)
+            model(self.pixels, positions)
+        model.freeze_qparams()
+        self._assert_encoder_length(model, self.pixels, positions, 8)
+
+    def test_checkpoint_rejects_every_old_contract(self):
+        for contract in (None, "generic", "static-mask-free-v1", {"version": 1}):
             state = deepcopy(self.model.state_dict())
-            if change == "legacy":
-                state["_extra_state"].pop("vision_execution_contract")
-            elif change == "version":
-                state["_extra_state"]["vision_execution_contract"]["version"] = 0
-            else:
-                state["_extra_state"]["vision_execution_contract"]["profile"][
-                    "patch_grid_width"
-                ] = 99
+            state["_extra_state"]["vision_execution_contract"] = contract
             with (
-                self.subTest(change=change),
+                self.subTest(contract=contract),
                 self.assertRaisesRegex(
-                    RuntimeError, "Reprepare, recalibrate and regenerate"
+                    RuntimeError, "reprepare, recalibrate and regenerate"
                 ),
             ):
                 self._make_model().load_state_dict(state)
@@ -233,7 +381,7 @@ class TestStaticVisionExecution(unittest.TestCase):
         torch.save(self.model, checkpoint)
         checkpoint.seek(0)
         with self.assertRaisesRegex(
-            RuntimeError, "Reprepare, recalibrate and regenerate"
+            RuntimeError, "reprepare, recalibrate and regenerate"
         ):
             torch.load(checkpoint, weights_only=False)
 
@@ -241,12 +389,12 @@ class TestStaticVisionExecution(unittest.TestCase):
         state = deepcopy(self.model.state_dict())
         state.pop("_extra_state")
         with self.assertRaisesRegex(
-            RuntimeError, "Missing Gemma4 static vision quantization contract"
+            RuntimeError, "Missing Gemma4 compact vision checkpoint contract"
         ):
             self._make_model().load_state_dict(state, strict=False)
 
     def test_model_contract_cannot_be_changed_after_preparation(self):
-        self.model.static_vision_profile = None
+        self.model._vision_execution_contract = "legacy"
         with self.assertRaisesRegex(RuntimeError, "Incompatible.*contract"):
             self.model(self.pixels, self.positions)
 

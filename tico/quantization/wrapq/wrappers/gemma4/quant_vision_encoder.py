@@ -24,9 +24,6 @@ from tico.quantization.wrapq.utils.utils import join_name
 from tico.quantization.wrapq.wrappers.gemma4.export_adapters import (
     Gemma4VisionEncoderPrefillExportAdapter,
 )
-from tico.quantization.wrapq.wrappers.gemma4.static_vision_profile import (
-    has_gemma4_static_vision_profile,
-)
 from tico.quantization.wrapq.wrappers.ptq_wrapper import PTQWrapper
 from tico.quantization.wrapq.wrappers.quant_module_base import QuantModuleBase
 from tico.quantization.wrapq.wrappers.registry import try_register
@@ -37,35 +34,17 @@ if TYPE_CHECKING:
 
 @try_register("transformers.models.gemma4.modeling_gemma4.Gemma4VisionEncoder")
 class QuantGemma4VisionEncoder(QuantModuleBase):
-    """PTQ wrapper for the Gemma4 vision encoder with fixed ``seq_len`` support.
+    """Mask-free vision encoder for variable compact image geometries.
 
-    The wrapper provides two forward paths:
-
-    * **``forward``** — dynamic evaluation path used during calibration and
-      accuracy evaluation.  It computes ``position_embeddings`` via
-      ``Gemma4VisionRotaryEmbedding`` and the bidirectional attention mask
-      internally, matching the Hugging Face ``Gemma4VisionEncoder`` API.
-
-    * **``forward_export``** — static export path used for ``torch.export``
-      tracing.  It reads pre-computed ``position_embeddings`` and
-      optional ``attention_mask`` from registered buffers, avoiding dynamic
-      shape-dependent computation inside the graph. Valid-only static geometry
-      has no mask template or mask computation.
-
-    When the layers use the ``sdpa`` attention layout, both paths hand the
-    layers a ``(B, S)`` keep vector instead of the 4-D additive mask. Padding
-    is then excluded per key only: valid patches are unchanged, while padding
-    query rows attend the valid keys and remain outputs that no consumer reads.
-    With a static vision profile, the model boundary supplies compact inputs and
-    this encoder accepts no mask or active mask observer.
+    Eager forward gathers RoPE for already validated compact coordinates. Export
+    prepares fixed RoPE buffers; neither path accepts padding or an attention mask.
     """
 
+    _VISION_EXECUTION_CONTRACT = "compact-mask-free-v2"
     cos_table: torch.Tensor
     sin_table: torch.Tensor
     position_embeddings_cos_template: torch.Tensor
     position_embeddings_sin_template: torch.Tensor
-    attention_mask_template: Optional[torch.Tensor]
-    key_valid_template: Optional[torch.Tensor]
 
     def __init__(
         self,
@@ -76,11 +55,11 @@ class QuantGemma4VisionEncoder(QuantModuleBase):
     ):
         fp_encoder = cast("Gemma4VisionEncoder", fp_encoder)
         super().__init__(qcfg, fp_name=fp_name)
-        self._static_vision = has_gemma4_static_vision_profile(self.qcfg.model_args)
-        if self._static_vision and "attention_mask" in self.qcfg.overrides:
+        if "attention_mask" in self.qcfg.overrides:
             raise ValueError(
-                "Static Gemma4 vision has no active attention_mask observer. Remove the override and reprepare and recalibrate."
+                "Gemma4 compact vision has no attention_mask observer. Remove the override and reprepare and recalibrate."
             )
+        self._vision_execution_contract = self._VISION_EXECUTION_CONTRACT
         self.module = fp_encoder
         self.config = fp_encoder.config
         self.rotary_emb = fp_encoder.rotary_emb
@@ -97,7 +76,6 @@ class QuantGemma4VisionEncoder(QuantModuleBase):
 
         mk = self._make_obs
         self.obs_act_in = mk("act_in")
-        self.obs_attention_mask = mk("attention_mask")
         self.obs_position_cos = mk("position_embeddings_cos")
         self.obs_position_sin = mk("position_embeddings_sin")
         self.obs_encoder_out = mk("encoder_out")
@@ -105,27 +83,65 @@ class QuantGemma4VisionEncoder(QuantModuleBase):
         # Register RoPE tables for `forward`
         self._register_rope_tables()
 
+    def __getstate__(self):
+        state = super().__getstate__().copy()
+        state["_buffers"] = {
+            key: value
+            for key, value in state["_buffers"].items()
+            if key
+            not in {
+                "position_embeddings_cos_template",
+                "position_embeddings_sin_template",
+            }
+        }
+        return state
+
     def __setstate__(self, state):
         super().__setstate__(state)
-        if "_static_vision" not in state:
-            if has_gemma4_static_vision_profile(self.qcfg.model_args):
-                raise RuntimeError(
-                    "Legacy static Gemma4 vision checkpoint: reprepare, recalibrate and regenerate the checkpoint."
-                )
-            self._static_vision = False
+        if (
+            getattr(self, "_vision_execution_contract", None)
+            != self._VISION_EXECUTION_CONTRACT
+        ):
+            raise RuntimeError(
+                "Unsupported Gemma4 vision checkpoint; reprepare, recalibrate and regenerate the checkpoint."
+            )
+
+    def _load_from_state_dict(
+        self,
+        state_dict,
+        prefix,
+        local_metadata,
+        strict,
+        missing_keys,
+        unexpected_keys,
+        error_msgs,
+    ):
+        if prefix + "_extra_state" not in state_dict:
+            raise RuntimeError(
+                "Missing Gemma4 compact vision contract; reprepare, recalibrate and regenerate the checkpoint."
+            )
+        super()._load_from_state_dict(
+            state_dict,
+            prefix,
+            local_metadata,
+            strict,
+            missing_keys,
+            unexpected_keys,
+            error_msgs,
+        )
 
     def get_extra_state(self):
         state = super().get_extra_state()
-        state["vision_execution_contract"] = (
-            "static-mask-free-v1" if self._static_vision else "generic"
-        )
+        state["vision_execution_contract"] = self._VISION_EXECUTION_CONTRACT
         return state
 
     def set_extra_state(self, state):
-        expected = "static-mask-free-v1" if self._static_vision else "generic"
-        if state.get("vision_execution_contract", "generic") != expected:
+        if (
+            not isinstance(state, dict)
+            or state.get("vision_execution_contract") != self._VISION_EXECUTION_CONTRACT
+        ):
             raise RuntimeError(
-                "Incompatible Gemma4 vision execution contract: reprepare, recalibrate and regenerate the checkpoint."
+                "Unsupported Gemma4 vision checkpoint; reprepare, recalibrate and regenerate the checkpoint."
             )
         super().set_extra_state(state)
 
@@ -179,8 +195,9 @@ class QuantGemma4VisionEncoder(QuantModuleBase):
         """
         all_cos, all_sin = [], []
         for i in range(2):
-            # Clamp negative positions (padding markers) to 0 for safe gather
-            dim_pos = pixel_position_ids[:, :, i].clamp(min=0)  # [B, S]
+            dim_pos = pixel_position_ids[
+                :, :, i
+            ]  # [B, S], validated compact coordinates
             all_cos.append(self.cos_table[dim_pos])
             all_sin.append(self.sin_table[dim_pos])
         cos = torch.cat(all_cos, dim=-1).to(dtype=dtype)  # [B, S, head_dim]
@@ -206,48 +223,15 @@ class QuantGemma4VisionEncoder(QuantModuleBase):
         return layouts == {"sdpa"}
 
     @staticmethod
-    def _make_key_valid(pixel_position_ids: torch.Tensor) -> Optional[torch.Tensor]:
-        """Return the ``(B, S)`` uint8 keep vector, or ``None`` without padding.
-
-        Padding patches are marked with ``(-1, -1)`` position ids.
-        """
-        valid = pixel_position_ids[:, :, 0] >= 0
-        if bool(valid.all()):
-            return None
-        return valid.to(torch.uint8)
-
-    def _make_bidirectional_mask(
-        self,
-        pixel_position_ids: torch.Tensor,
-        dtype: torch.dtype = torch.float32,
-    ) -> torch.Tensor:
-        """Create a 4D additive bidirectional attention mask with padding support.
-
-        Equivalent to ``create_bidirectional_mask`` from HuggingFace
-        ``masking_utils``, but computed directly from ``pixel_position_ids``
-        where padding patches are marked with ``(-1, -1)``.
-
-        The mask is additive: ``0.0`` for valid↔valid pairs,
-        ``attention_invalid_logits_value`` (e.g. ``-1e9``) for any pair
-        involving a padding position.
-
-        Args:
-            pixel_position_ids: Patch positions as (x, y) coordinates,
-                shaped ``(B, S, 2)``.  Padding patches have (-1, -1).
-            dtype: Target dtype for the output tensors.
-
-        Returns:
-            Additive attention mask shaped ``(B, 1, S, S)``.
-        """
-        # Valid patches have position_ids >= 0; padding has -1.
-        # Use float arithmetic instead of boolean ops (& / ~).
-        valid = (pixel_position_ids[:, :, 0] >= 0).to(dtype)  # (B, S) 1.0 or 0.0
-        # Pairwise: both query and key must be valid → 1.0, else 0.0
-        mask_2d = valid.unsqueeze(2) * valid.unsqueeze(1)  # (B, S, S)
-        # Convert to additive mask: 0.0 for valid, fill_value for invalid.
-        fill_value = float(self.qcfg.attention_mask_fill_value)
-        attention_mask = (1.0 - mask_2d) * fill_value  # (B, S, S)
-        return attention_mask.unsqueeze(1)  # (B, 1, S, S)
+    def _validate_compact_positions(pixel_position_ids: torch.Tensor) -> None:
+        if pixel_position_ids.ndim != 3 or pixel_position_ids.shape[-1] != 2:
+            raise ValueError(
+                "Gemma4 vision encoder requires compact pixel_position_ids with shape (B,S,2)."
+            )
+        if not torch.compiler.is_compiling() and bool((pixel_position_ids < 0).any()):
+            raise ValueError(
+                "Gemma4 vision encoder requires compact coordinates without padding; use the vision model host boundary."
+            )
 
     # ------------------------------------------------------------------
     # Dynamic evaluation forward
@@ -256,16 +240,15 @@ class QuantGemma4VisionEncoder(QuantModuleBase):
     def forward(
         self,
         inputs_embeds: torch.Tensor,
-        attention_mask: Optional[torch.Tensor],
+        attention_mask: Optional[torch.Tensor] = None,
         pixel_position_ids: torch.Tensor | None = None,
         **kwargs,
     ) -> torch.Tensor:
-        """Run the vision encoder with dynamic RoPE and mask computation.
+        """Run the vision encoder with dynamic RoPE on compact coordinates.
 
         This path mirrors the Hugging Face ``Gemma4VisionEncoder`` forward and
-        is used during calibration and accuracy evaluation.  It computes
-        ``position_embeddings`` as ``Gemma4VisionRotaryEmbedding`` and the
-        bidirectional attention mask internally.
+        is used during calibration and accuracy evaluation. It gathers position
+        embeddings for the compact coordinates without constructing a mask.
 
         Args:
             inputs_embeds: Input patch embeddings shaped ``(B, S, hidden_size)``.
@@ -281,12 +264,14 @@ class QuantGemma4VisionEncoder(QuantModuleBase):
         """
         # Compute position_embeddings dynamically from lookup tables using
         # the actual pixel_position_ids for this batch.
-        if self._static_vision and attention_mask is not None:
+        if attention_mask is not None:
             raise ValueError(
-                "Static Gemma4 vision encoder is mask-free; compact processor padding at the vision model boundary."
+                "Gemma4 vision encoder is mask-free; compact processor padding at the vision model boundary."
             )
         if pixel_position_ids is None:
             raise ValueError("Gemma4 vision encoder requires pixel_position_ids.")
+        if not kwargs.pop("_positions_validated", False):
+            self._validate_compact_positions(pixel_position_ids)
         cos, sin = self._gather_position_embeddings(
             pixel_position_ids, dtype=inputs_embeds.dtype
         )
@@ -296,46 +281,12 @@ class QuantGemma4VisionEncoder(QuantModuleBase):
         sin = self._fq(sin, self.obs_position_sin)
         position_embeddings = (cos, sin)
 
-        if attention_mask is None:
-            if (
-                self._mode is Mode.CALIB
-                and not self._static_vision
-                and not self.uses_sdpa_attention()
-            ):
-                # Preserve generic unmasked calibration observer readiness.
-                # This view is observation-only, never a deployment operand.
-                batch_size, seq_len, _ = inputs_embeds.shape
-                self._fq(
-                    inputs_embeds.new_zeros(()).expand(batch_size, 1, seq_len, seq_len),
-                    self.obs_attention_mask,
-                )
-        elif self.uses_sdpa_attention():
-            # The fused operator consumes the keep vector itself. A 4-D
-            # additive mask is forwarded for eager evaluation only.
-            if attention_mask.ndim == 2:
-                attention_mask = attention_mask.to(torch.uint8)
-        else:
-            # Compute bidirectional attention mask with padding support.
-            # Convert 2D boolean mask (True=valid) from the HF API to a
-            # 4D additive mask that the encoder layers expect.
-            # Use float arithmetic to avoid unsupported bitwise ops.
-            if attention_mask.ndim == 2:
-                valid = attention_mask.to(inputs_embeds.dtype)  # (B, S) 1.0 or 0.0
-                mask_2d = valid.unsqueeze(2) * valid.unsqueeze(1)  # (B, S, S)
-                fill_value = float(self.qcfg.attention_mask_fill_value)
-                attention_mask = ((1.0 - mask_2d) * fill_value).unsqueeze(
-                    1
-                )  # (B, 1, S, S)
-
-            # Observe attention mask
-            attention_mask = self._fq(attention_mask, self.obs_attention_mask)
-
         hidden_states = self._fq(inputs_embeds, self.obs_act_in)
 
         for layer in self.layers:
             hidden_states = layer(
                 hidden_states,
-                attention_mask=attention_mask,
+                attention_mask=None,
                 position_embeddings=position_embeddings,
                 **kwargs,
             )
@@ -352,8 +303,8 @@ class QuantGemma4VisionEncoder(QuantModuleBase):
     ) -> torch.Tensor:
         """Run the vision encoder using pre-computed static templates.
 
-        This path uses ``position_embeddings`` and ``attention_mask`` from
-        pre-computed templates that were materialised by
+        This path uses position embeddings from pre-computed templates
+        that were materialised by
         ``as_export_module``.  It contains no dynamic shape-dependent
         computation and is safe for ``torch.export`` tracing.
 
@@ -375,25 +326,12 @@ class QuantGemma4VisionEncoder(QuantModuleBase):
         )
         position_embeddings = (cos, sin)
 
-        # Precomputed attention mask: a constant keep vector for the fused
-        # operator (absent when no patch is padding), an additive mask otherwise.
-        attention_mask: Optional[torch.Tensor]
-        if self.uses_sdpa_attention():
-            attention_mask = self.key_valid_template
-        elif self.attention_mask_template is not None:
-            attention_mask = self._fq(
-                self.attention_mask_template,
-                self.obs_attention_mask,
-            )
-        else:
-            attention_mask = None
-
         hidden_states = self._fq(inputs_embeds, self.obs_act_in)
 
         for layer in self.layers:
             hidden_states = layer(
                 hidden_states,
-                attention_mask=attention_mask,
+                attention_mask=None,
                 position_embeddings=position_embeddings,
             )
 
@@ -411,9 +349,7 @@ class QuantGemma4VisionEncoder(QuantModuleBase):
     ) -> nn.Module:
         """Return a static export adapter for the requested execution mode.
 
-        ``forward_export`` uses position embeddings and attention mask from
-        pre-computed templates (``position_embeddings_cos_template`` /
-        ``sin_template`` and ``attention_mask_template``).
+        ``forward_export`` uses fixed RoPE templates and no mask.
 
         Args:
             mode: Export mode (only ``"prefill"`` is supported).
@@ -442,33 +378,18 @@ class QuantGemma4VisionEncoder(QuantModuleBase):
         template_dtype = next(self.module.parameters()).dtype
         if pixel_position_ids is None:
             raise ValueError("Gemma4 vision encoder requires pixel_position_ids.")
-        if self._static_vision and self._make_key_valid(pixel_position_ids) is not None:
-            raise ValueError(
-                "Static Gemma4 vision encoder export requires compact positions without padding."
-            )
+        self._validate_compact_positions(pixel_position_ids)
         cos, sin = self._gather_position_embeddings(
             pixel_position_ids,
             dtype=template_dtype,
         )
-        self.register_buffer("position_embeddings_cos_template", cos)
-        self.register_buffer("position_embeddings_sin_template", sin)
+        self.register_buffer("position_embeddings_cos_template", cos, persistent=False)
+        self.register_buffer("position_embeddings_sin_template", sin, persistent=False)
 
         if self.uses_sdpa_attention():
-            self.register_buffer(
-                "key_valid_template", self._make_key_valid(pixel_position_ids)
-            )
             for layer in self.layers:
                 encoder_layer = cast(Any, cast(PTQWrapper, layer).wrapped)
                 encoder_layer.self_attn.wrapped.prepare_static_export()
-        else:
-            # Resolve mask absence from static coordinates before tracing.
-            # Generic padded exports continue to bake their additive mask.
-            attention_mask = (
-                None
-                if self._make_key_valid(pixel_position_ids) is None
-                else self._make_bidirectional_mask(pixel_position_ids, dtype=cos.dtype)
-            )
-            self.register_buffer("attention_mask_template", attention_mask)
 
         return Gemma4VisionEncoderPrefillExportAdapter(self)
 
@@ -478,13 +399,9 @@ class QuantGemma4VisionEncoder(QuantModuleBase):
 
     def _all_observers(self) -> tuple[ObserverBase, ...]:
         """Return observers owned directly by this wrapper."""
-        observers = [self.obs_act_in]
-        if not self._static_vision and not self.uses_sdpa_attention():
-            # The fused operator takes a raw keep vector, not a quantized mask.
-            observers.append(self.obs_attention_mask)
-        observers += [
+        return (
+            self.obs_act_in,
             self.obs_position_cos,
             self.obs_position_sin,
             self.obs_encoder_out,
-        ]
-        return tuple(observers)
+        )

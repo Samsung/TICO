@@ -21,6 +21,7 @@ from tqdm.auto import tqdm
 
 from tico.quantization.algorithm.gemma4_gptq.gptq import GPTQ
 from tico.quantization.algorithm.gemma4_gptq.utils import (
+    _num_cached_batches,
     append_batch_to_cache,
     build_module_name_map,
     extract_primary_output,
@@ -136,6 +137,12 @@ class Gemma4GPTQQuantizer(BaseQuantizer):
             The model whose forward is temporarily replaced with an
             input-caching wrapper.
         """
+
+        from tico.quantization.wrapq.wrappers.gemma4.vision_compaction import (
+            install_gemma4_compact_vision,
+        )
+
+        install_gemma4_compact_vision(model)
 
         def model_forward_wrapper(_model, *m_args, **m_kwargs):
             assert isinstance(self.config, Gemma4GPTQConfig)
@@ -970,9 +977,26 @@ class Gemma4GPTQQuantizer(BaseQuantizer):
             for key, value in cached_kwargs.items():
                 stage_kwargs[key][-1] = value
 
+            if vision_only:
+                # One processor batch can contain several images or frames,
+                # each entering this stage with its own compact length.
+                return orig_forward(*args, **kwargs)
             raise StopReplay
 
+        vision = None
+        if vision_only:
+            assert isinstance(self.config, Gemma4GPTQConfig)
+            vision = model.get_submodule(self.config.vision_tower_attr)
         target_module.forward = types.MethodType(capture_forward, target_module)
+        vision_stop = None
+        if vision is not None:
+
+            def stop_after_vision(_module, _args, _output):
+                # All images/frames have entered the first block; text layers
+                # cannot contribute to this vision-stage capture.
+                raise StopReplay
+
+            vision_stop = vision.register_forward_hook(stop_after_vision)
 
         # Use separate vision cache for vision-only quantization
         if vision_only:
@@ -1004,8 +1028,10 @@ class Gemma4GPTQQuantizer(BaseQuantizer):
                     pass
         finally:
             target_module.forward = orig_forward
+            if vision_stop is not None:
+                vision_stop.remove()
 
-        return stage_args, stage_kwargs, num_batches
+        return stage_args, stage_kwargs, _num_cached_batches(stage_args, stage_kwargs)
 
     # ------------------------------------------------------------------
     # Device / dtype helpers

@@ -81,7 +81,7 @@ class TestGemma4VisionEncoderWithPostExport(unittest.TestCase):
         model, _, pixels, before = helper._build(quantized=quantized, padded=True)
         bundle = build_gemma4_vision_split_export_bundle(
             model,
-            pixel_position_ids=_profile().build_image_position_ids(),
+            pixel_position_ids=_profile().build_image_position_ids(compact=True),
             output_dtype=pixels.dtype,
             spatial_pooling=spatial_pooling,
         )
@@ -171,6 +171,7 @@ class TestGemma4VisionEncoderWithPostExport(unittest.TestCase):
             with torch.no_grad():
                 model(pixels, positions)
             model.freeze_qparams()
+        pixels, positions = profile.compact_inputs(pixels, positions)
         before = encoder_test._observer_state(model)
         bundle = build_gemma4_vision_split_export_bundle(
             model,
@@ -228,7 +229,7 @@ class TestGemma4VisionEncoderWithPostExport(unittest.TestCase):
             pooled = bundle.pooler(encoded)
             self.assertEqual(
                 pooled.shape,
-                (1, profile.max_soft_tokens, model.vision_tower.config.hidden_size),
+                (1, profile.num_visual_tokens, model.vision_tower.config.hidden_size),
             )
             self.assertEqual(
                 torch.count_nonzero(pooled[:, profile.num_visual_tokens :]).item(), 0
@@ -330,7 +331,7 @@ class TestGemma4VisionEncoderWithPostExport(unittest.TestCase):
                     context = encoder_test._context(bundle)
                     encoded = bundle.encoder(hidden, *context)
                     pooled = bundle.pooler(encoded)
-                    self.assertEqual(pooled.shape, (1, 2, 8))
+                    self.assertEqual(pooled.shape, (1, 1, 8))
                     four_stages = bundle.post_projection(pooled)
                     two_stages = composite(hidden, *context)
                     self.assertEqual(two_stages.shape, (1, 4))
