@@ -388,6 +388,14 @@ def quant_min_max(dtype: str):
         raise NotImplementedError(f"NYI dtype: {dtype}")
 
 
+_QUANT_STORAGE_DTYPE = {"uint4": "uint8"}
+
+
+def quant_storage_dtype(dtype: str) -> torch.dtype:
+    """Return the PyTorch storage dtype for a logical quantization dtype."""
+    return getattr(torch, _QUANT_STORAGE_DTYPE.get(dtype, dtype))
+
+
 def get_quant_dtype(qmin: int, qmax: int):
     """
     Returns the string representation of the quantized data type based on qmin and qmax.
