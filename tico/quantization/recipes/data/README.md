@@ -30,6 +30,7 @@ A data builder should not:
 ```text
 recipes/data/
 ├── README.md
+├── artifacts.py        # content-addressed calibration-set save/load/verify/rebatch
 ├── dataset_config.py # calibration dataset configuration normalization
 ├── dataset_usage.py  # dataset roles, provenance, and benchmark overlap policy
 ├── llm.py            # text-only calibration input builders
@@ -84,6 +85,67 @@ def build_wikitext_calibration_inputs(
 
 This style makes call sites readable and makes it clear which config fields the
 builder actually uses.
+
+## Calibration artifacts
+
+`artifacts.py` persists a complete calibration input set together with its
+content-addressed identity and dataset provenance, so a cached set can be
+replayed later only when it is exactly the set that was saved:
+
+```python
+from tico.quantization.recipes.data.artifacts import (
+    save_calibration_artifact,
+    load_calibration_artifact,
+)
+
+artifact = save_calibration_artifact(
+    "calibration_inputs.pt",
+    samples,
+    provenance=usage,               # a DatasetUsage instance or a mapping
+    builder_options={"seq_len": 2048},
+)
+samples = load_calibration_artifact("calibration_inputs.pt", expected=artifact)
+```
+
+**Order and composition stability are semantic.** Dataset-wide observers (see
+`wrapq/observers/` and the [WrapQ guide](../../wrapq/README.md)) accumulate
+FP64 statistics summed over the whole calibration set and freeze their qparam
+grid at the last delivered batch. The runner may also revisit each site once
+per collection pass (`CalibrationReport.runtime_passes == 2` for two-step
+observers), so every runtime pass must see the complete set. A replay that is
+truncated, partially saved, reordered, or quietly repaired can therefore
+select a different clipping grid while looking "identical".
+
+For that reason the toolkit is deliberately strict:
+
+- The caller's sample order is preserved verbatim on save — never sorted,
+  never deduplicated.
+- `load_calibration_artifact` recomputes every per-sample digest and never
+  repairs a mismatch: truncation, reordering, in-place mutation, and dtype or
+  shape changes all raise `CalibrationArtifactError`, naming the first
+  offending index.
+- Passing `expected=` (a previously returned `CalibrationArtifact`) also
+  compares the combined digest, sample count, and provenance, so the error
+  tells you *which* cached set you actually hit.
+- Non-finite (NaN/Inf) tensors and unsupported sample value types are rejected
+  at save time, naming the sample index and key path.
+- `rebatch_calibration_samples` repartitions along the batch axis (dim 0)
+  only: each row keeps exactly the same calibration window, the global row
+  order is preserved, and by default the final smaller chunk is kept so the
+  complete set still replays (`drop_remainder=False`).
+
+Provenance must travel with the artifact: per-sample filtering (for example
+PPL-based selection) changes the observer grid, not just staleness, so a saved
+set is only meaningful together with its dataset identity. Pass the resolved
+`DatasetUsage` instances (or mappings matching `to_config()`) as `provenance`.
+
+The payload is a single `.pt` file written atomically and loaded with
+`torch.load(..., weights_only=True)`; the supported sample value types are
+`torch.Tensor` (any dtype, including `bfloat16`), mappings, lists, tuples,
+`bool`, `int`, `float`, `str`, and `None`.
+
+This is builder-layer only: no `calibration:` config keys exist yet, and
+wiring the artifact into a calibration stage is a follow-up change.
 
 ## Dataset roles and benchmark safety
 
