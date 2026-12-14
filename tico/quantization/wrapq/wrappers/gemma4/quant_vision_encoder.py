@@ -45,8 +45,9 @@ class QuantGemma4VisionEncoder(QuantModuleBase):
 
     * **``forward_export``** — static export path used for ``torch.export``
       tracing.  It reads pre-computed ``position_embeddings`` and
-      ``attention_mask`` from registered buffers, avoiding any dynamic
-      shape-dependent computation inside the graph.
+      optional ``attention_mask`` from registered buffers, avoiding dynamic
+      shape-dependent computation inside the graph. Valid-only static geometry
+      has no mask template or mask computation.
 
     When the layers use the ``sdpa`` attention layout, both paths hand the
     layers a ``(B, S)`` keep vector instead of the 4-D additive mask. Padding
@@ -58,7 +59,7 @@ class QuantGemma4VisionEncoder(QuantModuleBase):
     sin_table: torch.Tensor
     position_embeddings_cos_template: torch.Tensor
     position_embeddings_sin_template: torch.Tensor
-    attention_mask_template: torch.Tensor
+    attention_mask_template: Optional[torch.Tensor]
     key_valid_template: Optional[torch.Tensor]
 
     def __init__(
@@ -221,7 +222,7 @@ class QuantGemma4VisionEncoder(QuantModuleBase):
     def forward(
         self,
         inputs_embeds: torch.Tensor,
-        attention_mask: torch.Tensor,
+        attention_mask: Optional[torch.Tensor],
         pixel_position_ids: torch.Tensor | None = None,
         **kwargs,
     ) -> torch.Tensor:
@@ -235,6 +236,7 @@ class QuantGemma4VisionEncoder(QuantModuleBase):
         Args:
             inputs_embeds: Input patch embeddings shaped ``(B, S, hidden_size)``.
             attention_mask: Optional 2-D attention mask shaped ``(B, S)``.
+                ``None`` means every patch is valid; callers own that validation.
             pixel_position_ids: Optional 2-D pixel position ids shaped
                 ``(B, S, 2)``.  Hugging Face name for the same tensor.
             **kwargs: Additional keyword arguments forwarded to each encoder
@@ -256,7 +258,16 @@ class QuantGemma4VisionEncoder(QuantModuleBase):
         sin = self._fq(sin, self.obs_position_sin)
         position_embeddings = (cos, sin)
 
-        if self.uses_sdpa_attention():
+        if attention_mask is None:
+            if self._mode is Mode.CALIB and not self.uses_sdpa_attention():
+                # Retain #1191's compact calibration statistics and ownership.
+                # This view is observation-only, never a deployment operand.
+                batch_size, seq_len, _ = inputs_embeds.shape
+                self._fq(
+                    inputs_embeds.new_zeros(()).expand(batch_size, 1, seq_len, seq_len),
+                    self.obs_attention_mask,
+                )
+        elif self.uses_sdpa_attention():
             # The fused operator consumes the keep vector itself. A 4-D
             # additive mask is forwarded for eager evaluation only.
             if attention_mask.ndim == 2:
@@ -327,11 +338,13 @@ class QuantGemma4VisionEncoder(QuantModuleBase):
         attention_mask: Optional[torch.Tensor]
         if self.uses_sdpa_attention():
             attention_mask = self.key_valid_template
-        else:
+        elif self.attention_mask_template is not None:
             attention_mask = self._fq(
                 self.attention_mask_template,
                 self.obs_attention_mask,
             )
+        else:
+            attention_mask = None
 
         hidden_states = self._fq(inputs_embeds, self.obs_act_in)
 
@@ -402,9 +415,12 @@ class QuantGemma4VisionEncoder(QuantModuleBase):
                 encoder_layer = cast(Any, cast(PTQWrapper, layer).wrapped)
                 encoder_layer.self_attn.wrapped.prepare_static_export()
         else:
-            attention_mask = self._make_bidirectional_mask(
-                pixel_position_ids,
-                dtype=cos.dtype,
+            # Resolve mask absence from static coordinates before tracing.
+            # Generic padded exports continue to bake their additive mask.
+            attention_mask = (
+                None
+                if self._make_key_valid(pixel_position_ids) is None
+                else self._make_bidirectional_mask(pixel_position_ids, dtype=cos.dtype)
             )
             self.register_buffer("attention_mask_template", attention_mask)
 

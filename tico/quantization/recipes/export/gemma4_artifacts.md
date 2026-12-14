@@ -342,12 +342,12 @@ come from the loaded model rather than the E2B example values below.
 |---|---|
 | `vision_prefill.q.circle` | Monolithic vision tower plus `embed_vision` projection. Input `pixel_values` `[1, 2376, 768]`, output visual tokens `[264, 1536]`. |
 | `vision_patch_embedder.q.circle` | Split stage 1: patch embedding plus the baked positional embedding, output `[1, 2376, 768]`. |
-| `vision_encoder.q.circle` | `encoder` stage 2: all encoder layers in model order in one graph. Inputs are `hidden_states`, `attention_mask`, `position_embeddings_cos`, `position_embeddings_sin`; output `hidden_states` `[1, 2376, 768]`. |
-| `vision_encoder_with_post.q.circle` | `encoder_with_post` stage 2: the complete encoder stack, pooler, and full post projection. Same four encoder inputs; final `visual_embeds` output `[264, 1536]`. |
-| `vision_encoder_layer_00..15.q.circle` | Split stage 2: the 16 vision encoder layers. Each takes `hidden_states` and the three tensors stored in `vision_context.pt`. |
+| `vision_encoder.q.circle` | `encoder` stage 2: all encoder layers in model order in one graph. Inputs are `hidden_states`, `position_embeddings_cos`, `position_embeddings_sin`; output `hidden_states` `[1, 2376, 768]`. |
+| `vision_encoder_with_post.q.circle` | `encoder_with_post` stage 2: the complete encoder stack, pooler, and full post projection. Same three encoder inputs; final `visual_embeds` output `[264, 1536]`. |
+| `vision_encoder_layer_00..15.q.circle` | Split stage 2: the 16 vision encoder layers. Each takes `hidden_states` and the two RoPE tensors stored in `vision_context.pt`. |
 | `vision_pooler.q.circle` | Split stage 3: pools 2376 valid patches into 264 visual tokens. |
 | `vision_post_projection.q.circle` | Split stage 4: reshapes the 264 pooled tokens, applies configured standardization and `embed_vision`, output `[264, 1536]`. |
-| `vision_context.pt` | Raw external context for the encoder stack or each split encoder layer: additive `attention_mask` `(1, 1, 2376, 2376)` and RoPE `cos`/`sin` `(1, 2376, 64)`. Stored once instead of embedded in encoder graphs. |
+| `vision_context.pt` | Raw external context for the encoder stack or each split encoder layer: RoPE `cos`/`sin` `(1, 2376, 64)` only; no additive mask. Stored once instead of embedded in encoder graphs. |
 | `vision_pipeline.json` | Split pipeline manifest: granularity, stage order, layer metadata, tensor shapes/dtypes, boundary observer/qparam contracts, and the `vision_context.pt` reference. |
 | `vision_profile.json` | Static image profile `e2b_66x36_264`: 1056x576 image, 36x66 patch grid, processor capacity 2520 (2376 valid plus 144 padding), graph sequence 2376, 264 visual tokens, and separate processor/graph position-ID hashes. |
 | `effective_export_config.yaml` | Resolved configuration of the export run (`gemma4_export.yaml` plus `--checkpoint` and `--model`). |
@@ -355,14 +355,15 @@ come from the loaded model rather than the E2B example values below.
 `encoder` writes exactly the four vision Circle files `vision_patch_embedder`,
 `vision_encoder`, `vision_pooler`, and `vision_post_projection`, plus the context
 and manifest. It does not write `vision_prefill` or `vision_encoder_layer_*`.
-`monolithic` skips all split files. Use a separate output directory when
+`monolithic` skips the split Circle/context files and writes a schema-v3
+pipeline manifest with one stage, no external context and empty shared inputs. Use a separate output directory when
 changing granularity so artifacts from an earlier export do not remain beside
 the new files.
 
-With `model_args.vision.attention.layout: sdpa` the compact encoder stages
-omit `key_valid` because every graph patch is valid. They take no
-`attention_mask` input, and `vision_context.pt` and the manifest's shared
-inputs list only the compact RoPE tensors. Likewise, with
+Compact encoder stages use the same mask-free ABI for unrolled and SDPA
+attention: every graph patch is valid. Unrolled attention omits mask generation,
+broadcast, quantization and addition; SDPA continues to omit `key_valid`.
+`vision_context.pt` and the manifest's shared inputs list only compact RoPE tensors. Likewise, with
 `model_args.attention.prefill_layout: sdpa` the `decoder_layer_prefill_*`
 graphs take no attention mask input, while `decoder_layer_decode_*` are
 unchanged. Both options also apply to an existing quantized checkpoint at
@@ -373,7 +374,7 @@ The four-stage execution order is:
 ```text
 vision_patch_embedder(pixel_values)
   -> hidden_states
-vision_encoder(hidden_states, attention_mask, position_embeddings_cos, position_embeddings_sin)
+vision_encoder(hidden_states, position_embeddings_cos, position_embeddings_sin)
   -> hidden_states
 vision_pooler(hidden_states)
   -> pooled_hidden_states
@@ -382,11 +383,11 @@ vision_post_projection(pooled_hidden_states)
 ```
 
 Load the context with `torch.load("vision_context.pt", weights_only=True)`.
-Eager adapters take its three raw tensors in the encoder input order shown
+Eager adapters take its two raw RoPE tensors in the encoder input order shown
 above. For a
 static profile with `S` patches, vision hidden width `H`, and attention head
-dimension `D`, encoder input/output hidden states have shape `[1, S, H]`, the
-mask `[1, 1, S, S]`, and each RoPE tensor `[1, S, D]`. Context dtypes follow the
+dimension `D`, encoder input/output hidden states have shape `[1, S, H]`
+and each RoPE tensor `[1, S, D]`. Context dtypes follow the
 prepared encoder compute dtype and are recorded in `shared_encoder_inputs`;
 use the tensors for the matching `vision_profile.json`. For a serialized Circle,
 bind context according to its actual input dtype/qparams: float inputs use the
@@ -394,7 +395,7 @@ raw tensors, while affine integer inputs require host quantization
 (`clamp(round(value / scale) + zero_point)` to the input integer range), rather
 than an integer cast. Quantize context once and reuse it for that profile.
 
-The raw attention mask and RoPE tensors in `vision_context.pt` are runtime
+The raw RoPE tensors in `vision_context.pt` are runtime
 inputs of the encoder Circle. Quantized execution applies the encoder-owned
 context observers once before running the complete stack. Each layer retains
 its own quantization operations without extra boundaries between internal
@@ -410,7 +411,8 @@ IDs. `num_layers` describes the entire encoder stack; internal layer edges
 are not artifact boundaries. The profile, artifact tag, and context reference
 identify the corresponding tensor contract. `static_profile` embeds the profile
 geometry and position-ID hash. `compute_dtype` records hidden-state compute
-types; `shared_encoder_inputs` records the raw context types, and
+types; `shared_encoder_inputs` records raw context `dtype` and serialized
+`abi_dtype`, and
 `shared_encoder_input_observers` records their frozen grids. `quantized_export`
 selects the quantized path; each observer also records `fake_quant_enabled`.
 Eager/fake-quant tensor dtypes and
@@ -439,7 +441,7 @@ with that count.
 | `pixel_values` | `[1, 2520, 768]` | `[1, 2376, 768]` |
 | `image_position_ids` (host specialization input) | `[1, 2520, 2]` | `[1, 2376, 2]` |
 | Patch/encoder hidden states | `[1, 2520, 768]` | `[1, 2376, 768]` |
-| Additive mask, explicit attention | `[1, 1, 2520, 2520]` | `[1, 1, 2376, 2376]` |
+| Additive mask, explicit attention | `[1, 1, 2520, 2520]` | Absent |
 | Vision RoPE `cos` and `sin` | `[1, 2520, 64]` each | `[1, 2376, 64]` each |
 | Pooler output slots | 280 | 264 |
 | Projected visual embeddings | `[264, 1536]` | `[264, 1536]` |
@@ -463,11 +465,12 @@ padding is identified by coordinates rather than pixel values.
 
 `profile.build_image_position_ids(compact=True)` generates graph coordinates;
 the default continues to generate processor coordinates. The compact graph
-bakes patch positional embeddings and uses compact RoPE, masks, Q/K/V, logits,
+bakes patch positional embeddings and uses compact RoPE, Q/K/V, logits,
 residuals, and layer boundaries throughout the encoder. No dynamic boolean
 compaction runs inside the NPU graph. Padded keys did not contribute to valid
 queries in the previous masked path; removing them preserves that attention
-relationship. The explicit attention algorithm remains unchanged.
+relationship. Compact unrolled attention now also removes its all-zero mask
+addition while retaining the frozen softmax-input quantization boundary.
 
 All five granularities use this contract by default. Both pooling implementations
 use `N_valid = num_visual_tokens * pooling_kernel_size**2`; passing the processor
@@ -478,12 +481,13 @@ accepts padded inputs and removes their padded pooled outputs, even when the
 wrapper has a configured static profile. The profile does not implicitly select
 static execution for ordinary image, batched-image, or video calls.
 
-This optimization changes only vision patch padding. `visual_start_idx`, image
+These optimizations remove only vision patch padding and redundant compact
+vision masks. `visual_start_idx`, image
 placeholder count, visual-token order, multimodal fusion, text sequence length,
 text masks/positions, PLE, KV caches, and text-only execution retain their
 existing contracts. CPU patchification, projection layout, the existing static
 resolution profiles, generic HF resize policy, attention algorithms, and the
-Circle schema are unchanged.
+Circle binary schema are unchanged.
 
 ### Explicit static execution and host validation
 
@@ -512,21 +516,25 @@ repeated coordinate comparisons and device-to-host copies. Inference tensors
 without mutation counters are copied once to runtime-owned ordinary tensors.
 New or mutated external coordinates go through strict profile validation again;
 matching tensor shape alone is not a validation receipt. This host optimization
-does not change exported graph shapes, operators, schema-v2 vision metadata, or
+does not add validation operators to the exported graph or change
 frozen stage boundaries.
 
 ### Vision artifact compatibility
 
-Compact `vision_profile.json` and `vision_pipeline.json` use schema version 2
-and `input_layout: compact`. The profile records `graph_num_patches`,
+Compact `vision_profile.json` retains schema version 2 and
+`input_layout: compact`. `vision_pipeline.json` uses schema version 3 with an
+explicit mask-free attention contract. Its encoder inputs are hidden states,
+RoPE cos, RoPE sin, in that order. Schema-v2 pipelines from #1191 used an
+additional additive-mask input for unrolled attention and must be regenerated.
+Checkpoint format and profile geometry are unchanged. The profile records `graph_num_patches`,
 `graph_image_position_ids_shape`, and `graph_image_position_ids_sha256` separately
 from processor capacity and coordinates. Legacy `num_patches` and
 `image_position_ids_*` profile fields continue to describe the processor-facing
 padded tensor; explicit `processor_*` fields carry the same meaning. A hash from
 `position_ids_sha256(compact=True)` describes the compact graph specialization.
 
-The reduced sequence and pooling dimensions make old padded vision artifacts
-incompatible with compact vision context and stages. Regenerate the complete
+Old padded artifacts and schema-v2 masked compact artifacts are incompatible
+with the new mask-free vision context and stages. Regenerate the complete
 vision artifact set in a clean output directory. Export rejects conflicting
 existing vision-profile or pipeline metadata instead of silently reinterpreting
 it. A matching profile name alone does not establish compatibility: consumers
@@ -574,6 +582,43 @@ graph/calibration (Q2), keeping floating graph equivalence and quantized quality
 validation separate. A successful Circle export alone does not establish
 accuracy or target integer-backend equivalence.
 
+### Mask-free attention and frozen grids
+
+Before this follow-up to #1191, compact unrolled attention executed
+`QK -> Scale -> FQ(logits) -> Add(zero_mask) -> FQ(mask_add) -> Softmax -> PV`.
+It now executes `QK -> Scale -> FQ(logits) -> FQ(mask_add) -> Softmax -> PV`.
+`None` means absent attention mask; it never requests a generated zero mask.
+Static geometry is validated on the host before choosing this path. No tensor
+reduction or data-dependent mask test is exported.
+
+Removing addition and merging quantization boundaries are separate changes.
+Both logits grids remain: equal activation samples do not prove equal dtype,
+scale, zero point, range, granularity, axis, policy, enabled state or frozen
+provenance. Explicit overrides and MX/shape-dependent policies keep their
+original observer shapes and application order. This change implements Q1
+(mask removed, softmax-input grid preserved); it does not introduce a Q2
+observer-elision policy. Existing converter optimizations may remove a provably
+identity requantization using their existing rules.
+
+Compact-calibrated checkpoints from #1191 can be re-exported without GPTQ or
+PTQ recalibration. Export neither changes qparams nor reactivates observers.
+`_static_vision_calibration_contract` and `_vision_calibration_kind` retain
+their meanings; padded calibration still cannot authorize compact export.
+Mask observers remain owned by their original wrappers. During compact
+calibration only, zero-valued views visit their established sites to preserve
+readiness, freezing, and prior calibration statistics. They do not participate
+in compact attention computation. Inference/export create no mask tensor.
+`obs_logits`, `obs_mask_add` and `obs_softmax` still observe their actual
+activation boundaries.
+
+Generic padded eager attention still builds, quantizes and applies its mask,
+including variable image geometry, multiple images and video frames. One
+pre-existing quality limitation remains: a mask grid calibrated on compact
+zero masks alone can clamp negative padding fill to nearly zero. Executability
+of that checkpoint on padded geometry does not guarantee effective masking or
+accuracy. This follow-up preserves that state rather than silently replacing
+frozen grids. Improving generic mask calibration coverage is separate work.
+
 ### Expected operation and memory reduction
 
 For `e2b_66x36_264`, the sequence ratio is `2376 / 2520`. Operations and tensors
@@ -582,6 +627,24 @@ shrink by about 5.7%. Dense QK/PV work and attention-matrix element counts shrin
 by `1 - (2376 / 2520)**2`, about 11.1%. Pooler output slots decrease from 280 to
 264. These ratios follow the selected profile rather than hardcoded graph
 lengths, and apply to the corresponding dimensions for other static profiles.
+
+Mask removal is additional to those padding reductions. Let `S` be compact
+patch count, `H` the loaded vision config's attention head count, and `L` its
+encoder layer count. It removes `H * L * S**2` scalar additions in the source
+unrolled path. The broadcast mask itself is shared, so persistent context saving
+is one `S**2 * element_size` tensor, not `H * L` copies. Logical mask reads can
+repeat per head/layer; actual traffic depends on compiler fusion and caching.
+For the default HF vision config (`H=12`, `L=16`) and `S=2376`, that is
+1,083,912,192 scalar additions. One mask occupies 21.53 MiB FP32, 10.77 MiB
+BF16/INT16, or 5.38 MiB UINT8. RoPE context remains unchanged. Do not count
+`both`'s alternate monolithic and split artifact sets as one execution.
+
+Existing TICO O1 can fold an embedded all-zero FP32 mask addition in monolithic
+export. Removing the source operand still avoids creating it and removes the
+external mask ABI in split graphs. Operator-count savings therefore depend on
+granularity, frozen grids and optimizer settings, rather than always equaling
+the source operation count. This observation says nothing about an NPU
+compiler's independent optimization.
 
 These are theoretical reductions, not measured NPU latency or peak memory.
 Serialized Circle inspection establishes the exported dimensions and operators;
@@ -619,13 +682,12 @@ existing settings. Export does not remove artifacts from earlier runs.
 ```text
 vision_patch_embedder(pixel_values)
   -> hidden_states
-vision_encoder_with_post(hidden_states, attention_mask, position_embeddings_cos, position_embeddings_sin)
+vision_encoder_with_post(hidden_states, position_embeddings_cos, position_embeddings_sin)
   -> visual_embeds
 ```
 
-The four inputs follow the encoder contract above: hidden states `[1, S, H]`,
-mask `[1, 1, S, S]`, and each RoPE tensor `[1, S, D]`. Mask and RoPE remain
-external inputs from `vision_context.pt`. The output is final visual embeddings
+The three inputs follow the encoder contract above: hidden states `[1, S, H]`
+and each RoPE tensor `[1, S, D]`. RoPE remains an external input from `vision_context.pt`. The output is final visual embeddings
 `[V, T]`, where `V` is the valid pooled-token count and `T` the text hidden width.
 The complete post projection retains reshape, related observers, configured
 standardization, dtype conversion, and `embed_vision`. Compact pooling has no
@@ -634,7 +696,7 @@ Its output semantics match the existing four-stage and monolithic paths.
 
 The manifest contains exactly two stages, `patch_embedder` and
 `encoder_with_post`, with one artifact boundary connecting them. `num_layers`
-records the whole encoder stack; the four inputs, final output, profile, and
+records the whole encoder stack; the three inputs, final output, profile, and
 external context reference describe its contract. Encoder-to-pooler and
 pooler-to-post-projection connections are internal operations. All existing
 frozen observer applications remain, including repeated quantizers at those

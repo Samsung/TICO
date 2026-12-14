@@ -326,6 +326,58 @@ class TestGemma4StaticVisionExportProfile(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "does not match"):
             StaticGemma4Runtime._get_or_create_vision_prefill(runtime, padded_ids)
 
+    def test_runtime_real_compact_attention_has_no_mask(self) -> None:
+        """The runtime's canonical builder selects the mask-free static path."""
+        from test.quantization.recipes.export.test_gemma4_vision_patch_compaction import (
+            _has_gemma4_vision,
+            _profile,
+            _serialized_owner,
+        )
+
+        if not _has_gemma4_vision():
+            self.skipTest("transformers Gemma4 vision is unavailable")
+        rng = torch.get_rng_state()
+        self.addCleanup(torch.set_rng_state, rng)
+        torch.manual_seed(1191)
+        profile = _profile()
+        model = _serialized_owner(profile)
+        runtime = cast(
+            StaticGemma4Runtime,
+            SimpleNamespace(
+                _wrapped_model=model,
+                device=torch.device("cpu"),
+                vision_prefill=None,
+                vision_profile=profile,
+            ),
+        )
+        encoder = model.vision_tower.encoder.wrapped
+        seen = []
+        handle = encoder.layers[0].wrapped.self_attn.register_forward_pre_hook(
+            lambda _module, _args, kwargs: seen.append(kwargs["attention_mask"]),
+            with_kwargs=True,
+        )
+        self.addCleanup(handle.remove)
+        positions = profile.build_image_position_ids(compact=True)
+        pixels = torch.rand(1, profile.graph_num_patches, profile.patch_vector_size)
+        with (
+            mock.patch.object(
+                encoder,
+                "_make_bidirectional_mask",
+                side_effect=AssertionError("static runtime generated a mask"),
+            ),
+            torch.no_grad(),
+        ):
+            module = StaticGemma4Runtime._get_or_create_vision_prefill(
+                runtime, positions
+            )
+            first = module(pixels)
+            second = StaticGemma4Runtime._get_or_create_vision_prefill(
+                runtime, positions
+            )(pixels)
+        self.assertEqual(seen, [None, None])
+        self.assertIsNone(encoder.attention_mask_template)
+        torch.testing.assert_close(first, second, atol=0, rtol=0)
+
     def test_runtime_rejects_legacy_quantized_vision_before_building(self) -> None:
         """Loading legacy padded qparams cannot silently specialize a compact graph."""
         vision_model = object.__new__(QuantGemma4VisionModel)

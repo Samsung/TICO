@@ -353,7 +353,9 @@ class QuantGemma4VisionModel(QuantModuleBase):
         # Encoder
         output = self.encoder(
             inputs_embeds=inputs_embeds,
-            attention_mask=~padding_positions,  # encoder expects True=valid
+            attention_mask=(
+                None if calibration_profile is not None else ~padding_positions
+            ),  # None is established by the static host geometry contract.
             pixel_position_ids=pixel_position_ids,
             **kwargs,
         )

@@ -1135,8 +1135,9 @@ still reject explicitly.
 
 Gemma4's unrolled attention uses rank-3 QK, Softmax and PV tensors. Only mask
 addition keeps the `[B, g, T, S]` head view so that a shared `[B, 1, Tm, S]`
-mask broadcasts without being concatenated. `obs_mask_add` retains that rank-4
-boundary; its result is flattened before Softmax. Here `g = Hq / Hkv`.
+mask broadcasts without being concatenated. Compact static vision omits the
+mask and its addition. `obs_mask_add` still retains that rank-4
+boundary and frozen grid, even with no mask; its result is flattened before Softmax. Here `g = Hq / Hkv`.
 
 `obs_attn_out` observes and fake-quantizes the grouped PV output `[B, g*T, D]`
 once per KV group in both CALIB and QUANT, including `g=1`. Head splitting is
@@ -1228,7 +1229,12 @@ within a type.
 encoder. Vision attention is bidirectional, so padding is the only mask: the
 encoder hands its layers a `(B, S)` keep vector instead of the additive
 `(B, 1, S, S)` mask, and `obs_attention_mask` is unused. The compact fixed-geometry
-static path has no padding and omits `key_valid`. Generic padded static adapters
+static path has no padding and omits `key_valid`. Compact unrolled attention
+also uses no mask. It retains both `obs_logits` and `obs_mask_add` quantization
+boundaries for existing checkpoints and explicit overrides. Mask observers are
+visited only during compact calibration for lifecycle compatibility; they
+produce no compact inference/export operations. See the
+[mask-free attention contract](../recipes/export/gemma4_artifacts.md#mask-free-attention-and-frozen-grids). Generic padded static adapters
 can still bake a constant keep vector. Padding keys are excluded for every
 query in the padded eager path; padding query rows still attend the valid keys,
 which only changes outputs that no

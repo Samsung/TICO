@@ -561,7 +561,7 @@ class TestQuantGemma4VisionEncoder(unittest.TestCase):
         self.assertTrue(torch.isfinite(output).all())
 
     def test_as_export_module_supports_bfloat16_compute_dtype(self):
-        """BF16 export should keep static RoPE and mask templates in BF16."""
+        """BF16 export keeps RoPE dtype and omits the unnecessary valid-only mask."""
         fp_encoder = _make_encoder(self.cfg).to(dtype=torch.bfloat16)
         q_encoder = QuantGemma4VisionEncoder(fp_encoder).eval()
         pixel_position_ids = _vision_position_ids(1, self.seq_len)
@@ -579,10 +579,7 @@ class TestQuantGemma4VisionEncoder(unittest.TestCase):
             q_encoder.position_embeddings_sin_template.dtype,
             torch.bfloat16,
         )
-        self.assertEqual(
-            q_encoder.attention_mask_template.dtype,
-            torch.bfloat16,
-        )
+        self.assertIsNone(q_encoder.attention_mask_template)
 
         inputs_embeds = torch.randn(
             1,

@@ -371,7 +371,6 @@ class TestGemma4VisionEncoderWithPostExport(unittest.TestCase):
                     tuple(exported.graph_signature.user_inputs),
                     (
                         "hidden_states",
-                        "attention_mask",
                         "position_embeddings_cos",
                         "position_embeddings_sin",
                     ),
@@ -445,7 +444,6 @@ class TestGemma4VisionEncoderWithPostExport(unittest.TestCase):
             composite_graph.inputs,
             (
                 bundle.encoder.input_observer,
-                bundle.encoder.attention_mask_observer,
                 bundle.encoder.position_cos_observer,
                 bundle.encoder.position_sin_observer,
             ),
@@ -518,7 +516,6 @@ class TestGemma4VisionEncoderWithPostExport(unittest.TestCase):
                         [entry["name"] for entry in stage["inputs"]],
                         [
                             "hidden_states",
-                            "attention_mask",
                             "position_embeddings_cos",
                             "position_embeddings_sin",
                         ],
@@ -535,7 +532,6 @@ class TestGemma4VisionEncoderWithPostExport(unittest.TestCase):
                     context = tuple(
                         context_dict[name]
                         for name in (
-                            "attention_mask",
                             "position_embeddings_cos",
                             "position_embeddings_sin",
                         )
@@ -547,7 +543,23 @@ class TestGemma4VisionEncoderWithPostExport(unittest.TestCase):
                     for document in circles:
                         document.verify()
                     graphs = [document.model.subgraphs[0] for document in circles]
-                    self.assertEqual(len(graphs[1].inputs), 4)
+                    self.assertEqual(len(graphs[1].inputs), 3)
+                    for index, contract in enumerate(
+                        manifest["shared_encoder_inputs"], 1
+                    ):
+                        self.assertEqual(contract["dtype"], "float32")
+                        self.assertEqual(
+                            contract["abi_dtype"], "int16" if quantized else "float32"
+                        )
+                        tensor = graphs[1].tensors[graphs[1].inputs[index]]
+                        self.assertEqual(
+                            tensor.type,
+                            (
+                                circle_schema.TensorType.TensorType.INT16
+                                if quantized
+                                else circle_schema.TensorType.TensorType.FLOAT32
+                            ),
+                        )
                     for index in graphs[1].inputs:
                         self.assertTrue(
                             any(

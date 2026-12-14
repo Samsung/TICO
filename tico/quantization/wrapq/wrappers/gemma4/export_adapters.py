@@ -679,9 +679,9 @@ class Gemma4VisionEncoderLayerPrefillExportAdapter(nn.Module):
 
     Input contract:
         ``hidden_states`` has shape ``(1, S, vision_hidden_size)``.
-        ``attention_mask`` is a static additive or keep mask broadcastable to
-        ``(1, heads, S, S)``. ``position_embeddings`` is the ``(cos, sin)`` tuple
-        for the fixed patch layout.
+        ``attention_mask`` is ``None`` for compact vision, or a static additive
+        or keep mask for padded vision. ``position_embeddings`` is the
+        ``(cos, sin)`` tuple for the fixed patch layout.
 
     Output contract:
         Returns output patch states with shape ``(1, S, vision_hidden_size)``.
@@ -694,7 +694,7 @@ class Gemma4VisionEncoderLayerPrefillExportAdapter(nn.Module):
     def forward(
         self,
         hidden_states: torch.Tensor,
-        attention_mask: torch.Tensor,
+        attention_mask: Optional[torch.Tensor],
         position_embeddings: Tuple[torch.Tensor, torch.Tensor],
     ) -> torch.Tensor:
         """Run a static vision encoder-layer prefill graph."""
@@ -709,9 +709,9 @@ class Gemma4VisionEncoderPrefillExportAdapter(nn.Module):
     """Export adapter for the full Gemma4 vision encoder in prefill mode.
 
     The adapter calls ``forward_export`` on the wrapped encoder, which reads
-    pre-computed ``position_embeddings`` and ``attention_mask`` from registered
-    buffers.  These buffers are materialised by ``as_export_module`` before the
-    adapter is created.
+    pre-computed RoPE from registered buffers. Compact profiles have no mask;
+    directly prepared padded profiles retain a static mask. Preparation selects
+    this contract before the adapter is created.
 
     Input contract:
         ``inputs_embeds`` has shape ``(1, S, vision_hidden_size)``.

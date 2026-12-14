@@ -414,15 +414,23 @@ class QuantGemma4VisionAttention(QuantModuleBase):
         k_len: int,
         device: torch.device,
         dtype: torch.dtype,
-    ) -> torch.Tensor:
-        """Build an additive attention mask for vision attention logits."""
+    ) -> Optional[torch.Tensor]:
+        """Normalize an additive mask, with ``None`` meaning no masking.
+
+        Compact calibration retains the legacy zero-mask observation without
+        applying or quantizing a mask. The expanded scalar preserves rank and
+        channel extents without allocating a quadratic tensor. Frozen deployment
+        never creates this calibration-only view.
+        """
         if attention_mask is None:
-            mask = torch.zeros(
-                (batch_size, 1, q_len, k_len),
-                device=device,
-                dtype=dtype,
-            )
-            return self._fq(mask, self.obs_attn_mask)
+            if self._mode is Mode.CALIB:
+                self._fq(
+                    torch.zeros((), device=device, dtype=dtype).expand(
+                        batch_size, 1, q_len, k_len
+                    ),
+                    self.obs_attn_mask,
+                )
+            return None
 
         attention_mask = attention_mask.to(device)
         if attention_mask.dtype in (
@@ -470,7 +478,7 @@ class QuantGemma4VisionAttention(QuantModuleBase):
         query_states: torch.Tensor,
         key_states: torch.Tensor,
         value_states: torch.Tensor,
-        attention_mask: torch.Tensor,
+        attention_mask: Optional[torch.Tensor],
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Run grouped-query vision attention without materializing repeated K/V."""
         batch_size, num_heads, q_len, _ = query_states.shape
@@ -500,7 +508,11 @@ class QuantGemma4VisionAttention(QuantModuleBase):
                 self.obs_scale,
             )
             logits_i = self._fq(logits_i * scale, self.obs_logits)
-            logits_i = self._fq(logits_i + attention_mask, self.obs_mask_add)
+            if attention_mask is not None:
+                logits_i = logits_i + attention_mask
+            # Keep the established softmax-input grid: frozen logits and
+            # mask_add observers may have independent policies or overrides.
+            logits_i = self._fq(logits_i, self.obs_mask_add)
 
             attn_i = torch.softmax(logits_i, dim=-1, dtype=torch.float32).to(
                 query_states.dtype
@@ -646,7 +658,7 @@ class QuantGemma4VisionAttention(QuantModuleBase):
                 ``Gemma4VisionRotaryEmbedding``. Each table is expected to be
                 shaped ``(B, S, head_dim)``.
             attention_mask: Optional additive or keep mask broadcastable to
-                ``(B, heads, S, S)``.
+                ``(B, heads, S, S)``. ``None`` means no mask and no mask addition.
             position_ids: Accepted for Hugging Face call compatibility. Gemma4
                 vision RoPE is always 2-D, so this tensor is not inspected.
 

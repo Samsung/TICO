@@ -32,7 +32,10 @@ from tico.circle import CircleDocument
 from tico.circle.runtime import ExecutionMode, run_circle
 from tico.quantization.config.ptq import PTQConfig
 from tico.quantization.config.specs import affine
-from tico.quantization.recipes.export.gemma4 import _export_gemma4_vision_stages
+from tico.quantization.recipes.export.gemma4 import (
+    _export_gemma4_vision_stages,
+    _vision_shared_input_contracts,
+)
 from tico.quantization.wrapq.dtypes import DType
 from tico.quantization.wrapq.mode import Mode
 from tico.quantization.wrapq.observers.base import ObserverBase
@@ -117,7 +120,6 @@ class TinyVisionOwner(QuantModuleBase):
 
 def _context(bundle):
     return (
-        bundle.attention_mask,
         bundle.position_embeddings_cos,
         bundle.position_embeddings_sin,
     )
@@ -241,7 +243,6 @@ class TestGemma4VisionEncoderExport(unittest.TestCase):
         observers = (
             encoder.obs_position_cos,
             encoder.obs_position_sin,
-            encoder.obs_attention_mask,
             encoder.obs_act_in,
             encoder.layers[1].wrapped.obs_act_in,
             encoder.obs_encoder_out,
@@ -254,9 +255,15 @@ class TestGemma4VisionEncoderExport(unittest.TestCase):
                 )
                 for obs in observers
             ]
+            mask_spy = stack.enter_context(
+                patch.object(
+                    encoder.obs_attention_mask, "fake_quant", side_effect=AssertionError
+                )
+            )
             bundle.encoder(hidden, *_context(bundle))
             for spy in spies:
                 self.assertEqual(spy.call_count, 1)
+            self.assertEqual(mask_spy.call_count, 0)
         self._assert_observer_state(before, model)
 
     def test_no_quant_does_not_call_boundary_observers(self):
@@ -266,7 +273,6 @@ class TestGemma4VisionEncoderExport(unittest.TestCase):
         hidden = bundle.patch_embedder(pixels)
         observers = (
             bundle.encoder.input_observer,
-            bundle.encoder.attention_mask_observer,
             bundle.encoder.position_cos_observer,
             bundle.encoder.position_sin_observer,
             bundle.encoder.encoder_output_observer,
@@ -280,7 +286,7 @@ class TestGemma4VisionEncoderExport(unittest.TestCase):
             bundle.encoder(hidden, *_context(bundle))
 
     def test_real_torch_export_preserves_context_and_all_layers(self):
-        """Mask and both RoPE tensors remain used runtime inputs in one graph."""
+        """Only hidden states and RoPE remain runtime inputs in one graph."""
         for quantized in (False, True):
             with self.subTest(quantized=quantized):
                 model, bundle, pixels, before = self._build(quantized=quantized)
@@ -291,7 +297,6 @@ class TestGemma4VisionEncoderExport(unittest.TestCase):
                     tuple(exported.graph_signature.user_inputs),
                     (
                         "hidden_states",
-                        "attention_mask",
                         "position_embeddings_cos",
                         "position_embeddings_sin",
                     ),
@@ -366,7 +371,6 @@ class TestGemma4VisionEncoderExport(unittest.TestCase):
             context_args = tuple(
                 context[name]
                 for name in (
-                    "attention_mask",
                     "position_embeddings_cos",
                     "position_embeddings_sin",
                 )
@@ -409,18 +413,21 @@ class TestGemma4VisionEncoderExport(unittest.TestCase):
                 document = CircleDocument.from_bytes(circle.circle_binary)
                 document.verify()
                 graphs.append(document.model.subgraphs[0])
-            self.assertEqual(len(graphs[1].inputs), 4)
+            self.assertEqual(len(graphs[1].inputs), 3)
             encoder = model.vision_tower.encoder.wrapped
             for index, observer in enumerate(
                 (
                     encoder.obs_act_in,
-                    encoder.obs_attention_mask,
                     encoder.obs_position_cos,
                     encoder.obs_position_sin,
                 )
             ):
                 tensor = graphs[1].tensors[graphs[1].inputs[index]]
                 self.assertEqual(tensor.type, circle_schema.TensorType.TensorType.INT16)
+                if index:
+                    context_contract = _vision_shared_input_contracts(bundle)[index - 1]
+                    self.assertEqual(context_contract["dtype"], "float32")
+                    self.assertEqual(context_contract["abi_dtype"], "int16")
                 np.testing.assert_array_equal(
                     tensor.quantization.scale,
                     observer.frozen_state.scale.reshape(-1).numpy(),
