@@ -478,7 +478,9 @@ evaluation. GPTQ collection, reconstruction, replay and sensitivity see the same
 compact features as PTQ. Text-only calibration and cached decode retain their
 behavior. Persistent sensitivity caches require matching contract/preprocessing
 provenance; absent/stale sidecars require recomputation. Existing in-memory GPTQ
-caches clear at normal lifecycle boundaries.
+caches clear at normal lifecycle boundaries. See the
+[GPTQ dispatch/offload contract](../../algorithm/gemma4_gptq/README.md#dispatch-hooks-and-offload)
+for hook-managed replay and serialization limits.
 
 `static_execution()`, its ContextVar, `_vision_calibration_kind`,
 `_static_vision_calibration_contract` and generic/compact mixing checks are

@@ -14,13 +14,122 @@
 
 """Compact eager vision for the raw HF model used by GPTQ and FP evaluation."""
 
+from contextlib import contextmanager
 from functools import partial
-from typing import Any, cast
+from typing import Any, Callable, cast, Iterator
 
 import torch
 from torch import nn
 
 from tico.quantization.wrapq.wrappers.gemma4.utils import compact_gemma4_vision_inputs
+
+
+def forward_computation_slot(module: nn.Module) -> tuple[str, Callable[..., Any]]:
+    """Locate computation without bypassing an attached Accelerate hook.
+
+    Accelerate's supported outer partial dynamically calls ``_old_forward``.
+    Validate its installed implementation before touching that slot; a custom
+    outer wrapper may have captured a different computation in its closure.
+    Unhooked models require no Accelerate dependency.
+    """
+    has_hook = hasattr(module, "_hf_hook")
+    has_old = hasattr(module, "_old_forward")
+    if not has_hook and not has_old:
+        return "forward", module.forward
+    message = (
+        "Unsupported Accelerate forward configuration on "
+        f"{type(module).__name__}. Preserve the standard add_hook_to_module "
+        "wrapper, or remove/reapply custom forward wrappers before Gemma4 preparation."
+    )
+    if not has_hook or not has_old:
+        raise RuntimeError(message)
+    try:
+        from accelerate.hooks import add_hook_to_module, ModelHook
+    except ImportError as exc:
+        raise RuntimeError(
+            message + " Accelerate is required for this hooked module."
+        ) from exc
+    outer = module.forward
+    hook = getattr(module, "_hf_hook")
+    computation = getattr(module, "_old_forward")
+    if (
+        not isinstance(hook, ModelHook)
+        or not isinstance(outer, partial)
+        or outer.args != (module,)
+        or outer.keywords
+        or getattr(outer.func, "__code__", None) is None
+        or outer.func.__code__
+        not in getattr(getattr(add_hook_to_module, "__code__", None), "co_consts", ())
+        or not callable(computation)
+        or computation is outer
+        or (
+            isinstance(computation, partial)
+            and getattr(computation.func, "__code__", None)
+            == getattr(outer.func, "__code__", None)
+        )
+    ):
+        raise RuntimeError(message)
+    return "_old_forward", computation
+
+
+def validate_gemma4_gptq_hooks(model: nn.Module) -> None:
+    """Reject unsupported hooks/offloaded weights before GPTQ changes state.
+
+    Compact eager inference can retain Accelerate offload hooks. GPTQ rewrites
+    weights and uses controlled early exits, which cannot safely update an
+    offload weights_map or guarantee Accelerate's normal post-forward cleanup.
+    """
+    for module in model.modules():
+        if hasattr(module, "_hf_hook") or hasattr(module, "_old_forward"):
+            forward_computation_slot(module)
+            from accelerate.hooks import CpuOffload, SequentialHook
+
+            pending = [module._hf_hook]
+            seen = set()
+            while pending:
+                hook = pending.pop()
+                if id(hook) in seen:
+                    continue
+                seen.add(id(hook))
+                if isinstance(hook, CpuOffload) or bool(
+                    getattr(hook, "offload", False)
+                ):
+                    raise RuntimeError(
+                        "Gemma4 GPTQ does not support Accelerate weight offloading. "
+                        "Materialize weights and remove offload hooks before preparation."
+                    )
+                if isinstance(hook, SequentialHook):
+                    pending.extend(hook.hooks)
+        if any(
+            tensor.device.type == "meta"
+            for tensor in (
+                *module.parameters(recurse=False),
+                *module.buffers(recurse=False),
+            )
+        ):
+            raise RuntimeError(
+                "Gemma4 GPTQ requires materialized weights and buffers; load meta/offloaded tensors "
+                "onto their execution devices before preparation."
+            )
+
+
+@contextmanager
+def temporary_forward_computation(
+    module: nn.Module, replacement: Callable[..., Any]
+) -> Iterator[None]:
+    """Temporarily intercept computation and restore exact attribute ownership."""
+    attribute, original = forward_computation_slot(module)
+    if not callable(replacement):
+        raise TypeError("Gemma4 forward computation replacement must be callable.")
+    owned = attribute in module.__dict__
+    setattr(module, attribute, replacement)
+    try:
+        yield
+    finally:
+        if owned:
+            setattr(module, attribute, original)
+        else:
+            delattr(module, attribute)
 
 
 def _compact_hf_encoder_forward(
@@ -89,15 +198,32 @@ def install_gemma4_compact_vision(model: nn.Module) -> None:
     """Keep raw HF topology while using compact vision in calibration/replay.
 
     Module-local partials are pickle-safe and avoid changing HF classes globally.
-    Calling this repeatedly is harmless. PTQ wrappers retain their own forward.
+    Hooked modules keep their forward wrapper and hook object. Calling this
+    repeatedly is harmless. PTQ wrappers retain their own forward.
     """
     from transformers.models.gemma4.modeling_gemma4 import Gemma4VisionModel
 
     if not isinstance(model, nn.Module):
         return
+    # Preflight the complete set before installing either tower or encoder:
+    # an unsupported later hook must not leave earlier modules partly rewritten.
+    replacements = []
     for vision in model.modules():
         if isinstance(vision, Gemma4VisionModel):
-            vision.forward = partial(_compact_hf_vision_forward, vision)
-            cast(Any, vision.encoder).forward = partial(
-                _compact_hf_encoder_forward, vision.encoder
-            )
+            for target, implementation in (
+                (vision, _compact_hf_vision_forward),
+                (vision.encoder, _compact_hf_encoder_forward),
+            ):
+                attribute, current = forward_computation_slot(target)
+                if (
+                    isinstance(current, partial)
+                    and current.func is implementation
+                    and current.args == (target,)
+                    and not current.keywords
+                ):
+                    continue
+                replacements.append(
+                    (target, attribute, partial(implementation, target))
+                )
+    for target, attribute, computation in replacements:
+        setattr(target, attribute, computation)

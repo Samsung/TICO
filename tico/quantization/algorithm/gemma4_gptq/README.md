@@ -27,8 +27,9 @@ layer. Gemma4 breaks those assumptions:
 
 1. **`prepare(model, config)`** — replaces `model.forward` with a wrapper that
    caches the *raw* model inputs (args/kwargs) and returns `None` without
-   running the model. Batches containing `pixel_values` are additionally stored
-   in a separate vision cache.
+   running the model or its dispatch hooks. Batches containing `pixel_values`
+   or `pixel_values_videos`, including mixed image/video requests, also enter
+   the vision cache. This is intentionally pure input collection, not inference.
 2. **Calibration** — you call `model(...)` on your calibration batches (both
    vision-language and text-only). Nothing is executed; inputs are only
    recorded.
@@ -36,9 +37,12 @@ layer. Gemma4 breaks those assumptions:
    components via the config's attribute paths, then quantizes stage by stage:
 
    1. `vision.patch_embed` — raw replay of vision batches, hooks collect stats.
-   2. `vision.blocks` — first-block entry inputs are captured by replaying
-      vision batches, then each block is quantized and re-forwarded layerwise
-      (as in classic GPTQ).
+   2. `vision.blocks` — replay vision batches and capture every first-block
+      invocation, including all images and video frames in a mixed request.
+      Continue through every vision branch, then stop before the resolved
+      language model (`language_model_attr`), rather than stopping at the first
+      vision invocation. Quantize and re-forward each block layerwise using
+      those ordered compact inputs (as in classic GPTQ).
    3. `vision.pooler` — raw replay of vision batches.
    4. `vision.multimodal_embedder` — raw replay of vision batches.
    5. `text.layers` — first-layer entry inputs are captured from *all* batches,
@@ -57,6 +61,48 @@ As with the generic implementation, GPTQ performs **fake quantization** (weights
 stay float, snapped to the grid), and the per-module `Quantizer` objects are
 attached as `model.quantizers` (keyed by fully qualified module name) for reuse
 by a subsequent real quantization step (e.g. `wrapq` / PTQ).
+
+### Dispatch hooks and offload
+
+Vision stage-entry capture uses a prepended PyTorch forward pre-hook at the
+caller boundary. It records inputs before existing module-local PyTorch and
+Accelerate pre-transforms, while allowing the stage's normal forward and
+post-transforms to run. Layerwise replay applies those transforms once again to the original
+caller inputs, preserving invocation order, each compact sequence length and
+its RoPE tensors. The captured count is the number of stage invocations, not raw
+requests. It does not replace the target stage's forward slot. The
+language-model stopper is also a prepended pre-hook, so vision collection sees
+every image/video branch without executing the text decoder. Text-entry capture
+intercepts the computation slot temporarily while preserving outer dispatch.
+
+The compact installer preserves Accelerate's outer `forward` callable and
+`_hf_hook` object. For a supported standard Accelerate wrapper it replaces only
+`_old_forward`, which that wrapper dispatches dynamically. It validates the full
+replacement set first, rejects unsupported custom wrapper shapes and is
+idempotent. Unhooked modules use their ordinary computation slot; Accelerate
+remains optional, with local CPU integration coverage using version 1.16.0.
+
+Materialized models with supported dispatch hooks can use GPTQ. During the pure
+input-cache phase only, the top-level caching forward intentionally executes no
+computation or dispatch and returns `None`; conversion restores the exact saved
+outer callable before replay. This temporary cache interception is distinct
+from the compact installer's preservation of inference hooks.
+
+GPTQ rejects active weight offloading before installation, cache interception or
+weight mutation: this includes `AlignDevicesHook(offload=True)`, `CpuOffload`,
+active hooks nested in `SequentialHook`, and meta parameters. `StopReplay` exits
+can bypass Accelerate post-forward cleanup: the post-forward call is not protected
+by `finally`. GPTQ also has no offload `weights_map` write-back algorithm to
+preserve rewritten weights. Materialize weights and explicitly detach offload hooks before GPTQ.
+These restrictions belong to GPTQ replay/weight updates: ordinary raw compact
+eager inference retains supported CPU offload hooks and their normal lifecycle.
+
+Native Accelerate-hooked whole-module pickling is unsupported; upstream local
+hook closures can already fail serialization without compaction. Use
+`state_dict` with reconstructed hooks, an unhooked whole-module checkpoint, or
+explicit native hook detachment (for example `remove_hook_from_module`) before
+whole-module serialization. The installer never strips hooks implicitly to make
+a model pickleable.
 
 ### Configuration (`Gemma4GPTQConfig`)
 
@@ -113,7 +159,7 @@ config = Gemma4GPTQConfig(
 prepare(model, config, inplace=True)
 
 # 2. Calibration: mix of vision-language and text-only batches.
-#    Vision batches (with pixel_values) calibrate the vision tower;
+#    Image/video batches calibrate the vision tower;
 #    all batches calibrate the text decoder.
 for messages in calibration_conversations:
     inputs = processor.apply_chat_template(
