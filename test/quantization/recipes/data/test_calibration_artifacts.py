@@ -184,20 +184,38 @@ class TestBfloat16Digest(unittest.TestCase):
         )
 
     def test_empty_and_zero_dim_tensor_digests(self):
-        empty = torch.zeros(0, 3)
+        # Empty tensors contribute no payload bytes at all, so their digest must
+        # stay distinct through the dtype/shape header alone.
         self.assertEqual(
-            calibration_sample_digest(empty),
+            calibration_sample_digest(torch.zeros(0, 3)),
             calibration_sample_digest(torch.zeros(0, 3)),
         )
-        # A 0-dim tensor digests without special-casing (its 8 raw bytes).
-        self.assertEqual(
-            calibration_sample_digest(torch.tensor(2.0)),
-            calibration_sample_digest(torch.tensor(2.0)),
+        self.assertNotEqual(
+            calibration_sample_digest(torch.zeros(0, 3)),
+            calibration_sample_digest(torch.zeros(0, 3, dtype=torch.int64)),
         )
+        self.assertNotEqual(
+            calibration_sample_digest(torch.zeros(0, 3)),
+            calibration_sample_digest(torch.zeros(0, 4)),
+        )
+        # A 0-dim tensor digests without special-casing: its single element's
+        # raw bytes (4 for float32) plus the dtype/shape header.
         self.assertNotEqual(
             calibration_sample_digest(torch.tensor(2.0)),
             calibration_sample_digest(torch.tensor(3.0)),
         )
+        self.assertNotEqual(
+            calibration_sample_digest(torch.tensor(2.0)),
+            calibration_sample_digest(torch.tensor([2.0])),
+        )
+        self.assertNotEqual(
+            calibration_sample_digest(torch.tensor(2.0)),
+            calibration_sample_digest(torch.tensor(2.0, dtype=torch.bfloat16)),
+        )
+        save_calibration_artifact(self.path, [torch.zeros(0, 3), torch.tensor(2.0)])
+        loaded = load_calibration_artifact(self.path)
+        self.assertEqual(tuple(loaded[0].shape), (0, 3))
+        self.assertEqual(loaded[1].dim(), 0)
 
 
 class TestLoadRejections(unittest.TestCase):
@@ -342,6 +360,22 @@ class TestMetadataRejections(unittest.TestCase):
                 self.path, self.samples, builder_options=bad_options
             )
         self.assertIn("frozenset", str(ctx.exception))
+
+    def test_path_inside_tuple_key_is_rejected(self):
+        """A tuple key must not smuggle a non-loadable element past the gate."""
+        bad_options: dict[Any, Any] = {(Path("/k"), 1): 1}
+        with self.assertRaises(CalibrationArtifactError) as ctx:
+            save_calibration_artifact(
+                self.path, self.samples, builder_options=bad_options
+            )
+        self.assertIn("Path", str(ctx.exception))
+        self.assertIn("tuple key", str(ctx.exception))
+
+    def test_scalar_tuple_key_round_trips(self):
+        good_options: dict[Any, Any] = {("seq", 128): True}
+        save_calibration_artifact(self.path, self.samples, builder_options=good_options)
+        loaded = load_calibration_artifact(self.path)
+        self.assertEqual(len(loaded), 1)
 
     def test_supported_metadata_round_trips(self):
         save_calibration_artifact(
@@ -510,6 +544,26 @@ class TestRebatch(unittest.TestCase):
         self.assertTrue(torch.equal(batch["input_ids"][0], samples[0]["input_ids"][0]))
         self.assertTrue(torch.equal(batch["input_ids"][2], samples[1]["input_ids"][0]))
         self.assertEqual(batch["model_tag"], "qwen")
+
+    def test_mapping_rebatch_carries_none_valued_key(self):
+        """A key whose shared value is None must not reach the tensor path."""
+        samples: list[dict[str, Any]] = [
+            {
+                "input_ids": torch.arange(4, dtype=torch.int64).reshape(2, 2)
+                + 10 * index,
+                "pixel_values": None,
+            }
+            for index in range(2)
+        ]
+        rebatched = rebatch_calibration_samples(samples, batch_size=2)
+        self.assertEqual(len(rebatched), 2)
+        for batch in rebatched:
+            self.assertEqual(sorted(batch), ["input_ids", "pixel_values"])
+            self.assertIsNone(batch["pixel_values"])
+        # Each sample holds two rows, so batch N is exactly sample N here; the
+        # point of the test is that the None key survives the repartition.
+        self.assertTrue(torch.equal(rebatched[0]["input_ids"], samples[0]["input_ids"]))
+        self.assertTrue(torch.equal(rebatched[1]["input_ids"], samples[1]["input_ids"]))
 
     def test_row_multiset_is_unchanged(self):
         samples = [

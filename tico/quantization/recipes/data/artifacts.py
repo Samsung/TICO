@@ -94,6 +94,27 @@ def _describe_key_path(key_path: Sequence[Any]) -> str:
     return "".join(parts)
 
 
+def _validate_artifact_key(key: Any, *, where: str) -> None:
+    """
+    Reject a mapping key that ``torch.load(..., weights_only=True)`` would
+    refuse, so a payload is never saved that could not be loaded back.
+
+    Tuple keys are allowed, but their elements are validated recursively so a
+    non-loadable object cannot hide inside an otherwise loadable tuple key.
+    """
+    if isinstance(key, tuple):
+        for element in key:
+            _validate_artifact_key(element, where=f"{where} (inside a tuple key)")
+        return
+    # bool must be tested through int: bool is a subclass of int.
+    if not isinstance(key, (str, int, float, type(None))):
+        raise CalibrationArtifactError(
+            f"Unsupported artifact key type {type(key).__name__} at {where}. "
+            "Keys, and every element of a tuple key, must round-trip through "
+            "torch.load(..., weights_only=True)."
+        )
+
+
 def _tensor_digest_bytes(tensor: torch.Tensor) -> bytes:
     """
     Return the raw byte content of a canonical CPU tensor.
@@ -241,14 +262,13 @@ def _canonicalize_value(
     if isinstance(value, Mapping):
         canon: dict[Any, Any] = {}
         for key in value.keys():
-            if not isinstance(key, (str, int, float, bool, tuple, type(None))):
-                raise CalibrationArtifactError(
-                    f"Unsupported calibration sample key type "
-                    f"{type(key).__name__} at sample index {sample_index}, "
-                    f"key path {_describe_key_path(key_path)}. Sample mapping "
-                    "keys must round-trip through torch.load(..., "
-                    "weights_only=True)."
-                )
+            _validate_artifact_key(
+                key,
+                where=(
+                    f"sample index {sample_index}, key path "
+                    f"{_describe_key_path(key_path)}"
+                ),
+            )
             canon[key] = _canonicalize_value(
                 value[key], sample_index=sample_index, key_path=(*key_path, key)
             )
@@ -304,12 +324,7 @@ def _validate_metadata_value(value: Any, *, where: str) -> None:
         return
     if isinstance(value, Mapping):
         for key in value.keys():
-            if not isinstance(key, (str, int, float, bool, tuple, type(None))):
-                raise CalibrationArtifactError(
-                    f"Unsupported artifact metadata key type "
-                    f"{type(key).__name__} at {where}. Keys must round-trip "
-                    "through torch.load(..., weights_only=True)."
-                )
+            _validate_artifact_key(key, where=f"{where} key {key!r}")
             _validate_metadata_value(value[key], where=f"{where}[{key!r}]")
         return
     if isinstance(value, (list, tuple)):
@@ -344,12 +359,7 @@ def _normalize_provenance_entry(entry: Any) -> dict[str, Any]:
             "DatasetUsage instance)."
         )
     for key in record.keys():
-        if not isinstance(key, (str, int, float, bool, tuple, type(None))):
-            raise CalibrationArtifactError(
-                f"Unsupported artifact metadata key type "
-                f"{type(key).__name__} in provenance entry. Keys must "
-                "round-trip through torch.load(..., weights_only=True)."
-            )
+        _validate_artifact_key(key, where="provenance entry")
         _validate_metadata_value(record[key], where=f"provenance entry key {key!r}")
     return record
 
@@ -650,16 +660,22 @@ def _row_digests(samples: Sequence[Any], *, kind: str) -> list[str]:
     return rows
 
 
-def _merge_mapping_value(values: Sequence[Any], *, key: Any) -> Any | None:
+# Marks a mapping key whose values are all tensors and therefore belong to the
+# tensor merge path. ``None`` cannot play this role: a key whose identical
+# shared value legitimately *is* ``None`` must be carried over verbatim.
+_TENSOR_PATH = object()
+
+
+def _merge_mapping_value(values: Sequence[Any], *, key: Any) -> Any:
     """
-    Merge one non-tensor mapping key across samples for rebatching.
+    Merge one mapping key across samples for rebatching.
 
     Values that are identical across every sample are carried over verbatim;
-    anything else cannot be merged and is rejected. Returns ``None`` when the
-    values are tensors (handled by the tensor merge path).
+    anything else cannot be merged and is rejected. Returns ``_TENSOR_PATH``
+    when the values are tensors (handled by the tensor merge path).
     """
     if all(isinstance(value, torch.Tensor) for value in values):
-        return None
+        return _TENSOR_PATH
     first = values[0]
     for value in values[1:]:
         # Compare types exactly (bool is an int subclass; True == 1 would
@@ -789,14 +805,15 @@ def _rebatch_mappings(
     merged_values: dict[Any, Any] = {}
     for key in keys:
         merged = _merge_mapping_value([sample[key] for sample in samples], key=key)
-        if merged is not None:
+        if merged is not _TENSOR_PATH:
             merged_values[key] = merged
     for key in keys:
         if key in merged_values:
             continue
-        # Unreachable guards omitted: _row_digests -> _mapping_batch_size
-        # already rejects non-tensor values for the key and 0-dim tensors
-        # before _rebatch_mappings runs.
+        # Only tensor-valued keys reach this path: every identical non-tensor
+        # value was carried over verbatim above (a differing or mixed-type value
+        # was rejected there), and 0-dimensional tensors were already rejected by
+        # _row_digests -> _mapping_batch_size before this function ran.
         values = [sample[key] for sample in samples]
         shapes = {tuple(value.shape[1:]) for value in values}
         if len(shapes) > 1:
