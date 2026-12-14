@@ -34,6 +34,13 @@ from tico.utils.mx.dtypes import (
 )
 from tico.utils.validate_args_kwargs import QuantizePerTensorArgs
 
+_AFFINE_QUANTIZE_RANGES = {
+    circle.TensorType.TensorType.UINT4: ((0, 15),),
+    circle.TensorType.TensorType.UINT8: ((0, 255),),
+    # Some frameworks use -32767 as quant_min of int16.
+    circle.TensorType.TensorType.INT16: ((-32768, 32767), (-32767, 32767)),
+}
+
 
 def _require_matching_qparam(
     node: torch.fx.Node,
@@ -85,13 +92,12 @@ class QuantizePerTensorDefaultVisitor(NodeVisitor):
         output_tensor: circle.Tensor.TensorT = self.graph.get_tensor(node)
         _require_matching_qparam(node, output_tensor, scale, zero_p)
 
-        if output_tensor.type == circle.TensorType.TensorType.UINT4:
-            assert quant_min == 0 and quant_max == 15
-        elif output_tensor.type == circle.TensorType.TensorType.UINT8:
-            assert quant_min == 0 and quant_max == 255
-        elif output_tensor.type == circle.TensorType.TensorType.INT16:
-            # Some frameworks use -32767 as quant_min of int16
-            assert quant_min in (-32768, -32767) and quant_max == 32767
+        allowed_ranges = _AFFINE_QUANTIZE_RANGES.get(output_tensor.type)
+        if allowed_ranges is not None and (quant_min, quant_max) not in allowed_ranges:
+            raise RuntimeError(
+                f"Quantize range mismatch for node {node.name!r}: "
+                f"got [{quant_min}, {quant_max}], expected one of {allowed_ranges}."
+            )
 
         inputs = [tensor]
         outputs: List[torch.fx.Node | circle.Tensor.TensorT] = [node]
