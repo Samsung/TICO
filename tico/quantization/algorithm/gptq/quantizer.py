@@ -20,7 +20,7 @@ from typing import Any, Callable, cast, Dict, List, Optional
 import torch
 from tqdm.auto import tqdm
 
-from tico.quantization.algorithm.gptq.gptq import GPTQ
+from tico.quantization.algorithm.gptq.gptq import GPTQ, SampleWeightError
 from tico.quantization.algorithm.gptq.utils import (
     find_layers,
     gather_single_batch_from_dict,
@@ -318,15 +318,22 @@ class GPTQQuantizer(BaseQuantizer):
                 # Hook to collect (inp, out) for GPTQ. The per-batch weight
                 # is resolved from GPTQConfig.sample_weights by batch index
                 # (the hook closure only knows the module name, so the
-                # replay loop publishes the current batch weight in a
-                # holder). None keeps the exact unweighted path.
-                batch_weight = [None]
+                # replay loop publishes the current (batch index, weight)
+                # pair in a holder). None keeps the exact unweighted path.
+                batch_weight = [(-1, None)]
 
                 def add_batch(name):
                     def _hook(_, inp, out):
-                        gptq[name].add_batch(
-                            inp[0].data, out.data, weight=batch_weight[0]
-                        )
+                        batch_idx_, weight = batch_weight[0]
+                        try:
+                            gptq[name].add_batch(inp[0].data, out.data, weight=weight)
+                        except SampleWeightError as e:
+                            # The raise site only sees the tensor; attach
+                            # which sample_weights entry (and module) is bad.
+                            raise ValueError(
+                                f"sample_weights[{batch_idx_}] for module "
+                                f"{name!r}: {e}"
+                            ) from e
 
                     return _hook
 
@@ -347,12 +354,16 @@ class GPTQQuantizer(BaseQuantizer):
                         unit="batch",
                         disable=not gptq_conf.show_progress,
                     ):
-                        # Publish the current batch's weight for the hooks
-                        # registered above (one entry per calibration batch).
+                        # Publish the current batch's (index, weight) pair
+                        # for the hooks registered above (one entry per
+                        # calibration batch).
                         batch_weight[0] = (
-                            sample_weights[batch_idx]
-                            if sample_weights is not None
-                            else None
+                            batch_idx,
+                            (
+                                sample_weights[batch_idx]
+                                if sample_weights is not None
+                                else None
+                            ),
                         )
                         cache_args_batch = gather_single_batch_from_list(
                             self.cache_args, batch_idx
@@ -516,11 +527,19 @@ class GPTQQuantizer(BaseQuantizer):
         # Hook to collect (inp, out) for GPTQ. Same per-batch weight holder
         # pattern as the layer loop in convert() (see _resolve_sample_weights).
         sample_weights = self._resolve_sample_weights(gptq_conf)
-        batch_weight = [None]
+        batch_weight = [(-1, None)]
 
         def add_batch():
             def _hook(_, inp, out):
-                gptq.add_batch(inp[0].data, out.data, weight=batch_weight[0])
+                batch_idx_, weight = batch_weight[0]
+                try:
+                    gptq.add_batch(inp[0].data, out.data, weight=weight)
+                except SampleWeightError as e:
+                    # The raise site only sees the tensor; attach which
+                    # sample_weights entry is bad.
+                    raise ValueError(
+                        f"sample_weights[{batch_idx_}] for lm_head: {e}"
+                    ) from e
 
             return _hook
 
@@ -546,7 +565,8 @@ class GPTQQuantizer(BaseQuantizer):
                 disable=not gptq_conf.show_progress,
             ):
                 batch_weight[0] = (
-                    sample_weights[batch_idx] if sample_weights is not None else None
+                    batch_idx,
+                    sample_weights[batch_idx] if sample_weights is not None else None,
                 )
                 hidden_states = gather_single_batch_from_list(
                     self.cache_args, batch_idx

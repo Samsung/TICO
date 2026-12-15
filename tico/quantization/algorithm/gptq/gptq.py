@@ -195,6 +195,15 @@ def _bucket_actorder_diag(
     return torch.round(diag_H / precision) * precision
 
 
+class SampleWeightError(ValueError):
+    """Invalid per-batch sample weight (see ``_apply_sample_weight``).
+
+    Subclasses :class:`ValueError` so direct ``add_batch`` callers keep the
+    documented contract; the quantizer's hook wrappers catch this type to
+    attach the ``sample_weights[b]`` entry index and module name context.
+    """
+
+
 def _apply_sample_weight(inp: torch.Tensor, weight) -> torch.Tensor:
     """Return ``inp`` scaled so its outer product becomes ``w · x xᵀ``.
 
@@ -204,6 +213,10 @@ def _apply_sample_weight(inp: torch.Tensor, weight) -> torch.Tensor:
     row ``r`` gets weight ``w[r]``). A scalar ``1.0`` (and ``None``, handled
     by the caller) short-circuits to the exact unweighted input so the
     default path stays bit-identical.
+
+    Raises:
+        SampleWeightError: If the weight is invalid for ``inp`` (not scalar
+            or 1-D, wrong length, negative, or non-finite).
     """
     if isinstance(weight, torch.Tensor):
         if weight.dim() == 0:
@@ -211,19 +224,24 @@ def _apply_sample_weight(inp: torch.Tensor, weight) -> torch.Tensor:
             weight = weight.item()
         else:
             if weight.dim() != 1:
-                raise ValueError(
+                raise SampleWeightError(
                     "per-batch sample weight must be a scalar or a 1-D "
                     f"tensor. got {weight.dim()} dims"
                 )
             if weight.numel() != inp.shape[0]:
-                raise ValueError(
+                raise SampleWeightError(
                     "per-row sample weight length "
                     f"({weight.numel()}) must match the batch input's "
                     f"first dimension ({inp.shape[0]})"
                 )
+            # Compute sqrt where the weight lives (fp32) and only then cast
+            # to the input's dtype/device: sqrt at fp16/bf16 precision would
+            # lose accuracy for low-precision calibration paths. Only the
+            # non-default weighted path is affected.
             sqrt_w = (
-                weight.to(device=inp.device, dtype=inp.dtype)
+                weight.to(torch.float32)
                 .sqrt()
+                .to(device=inp.device, dtype=inp.dtype)
                 .view(-1, *([1] * (inp.dim() - 1)))
             )
             return inp * sqrt_w
@@ -231,7 +249,9 @@ def _apply_sample_weight(inp: torch.Tensor, weight) -> torch.Tensor:
     if w == 1.0:
         return inp
     if not math.isfinite(w) or w < 0.0:
-        raise ValueError(f"sample weight must be non-negative and finite. got {w}")
+        raise SampleWeightError(
+            f"sample weight must be non-negative and finite. got {w}"
+        )
     # Scale inp (not H) by sqrt(w) in inp's dtype: (x·√w)(x·√w)ᵀ = w·x xᵀ,
     # which keeps the accumulated matrix positive semi-definite.
     return inp * math.sqrt(w)

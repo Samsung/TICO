@@ -328,6 +328,53 @@ class TestEndToEnd(unittest.TestCase):
         # the calibration batch order.
         self.assertEqual(captured, [w for w in [1.0, 2.0, 0.5, 4.0] for _ in range(2)])
 
+    @torch.inference_mode()
+    def test_tensor_entries_reach_add_batch(self):
+        # A 1-D tensor entry inside the list must survive
+        # _resolve_sample_weights (list(weights) keeps the tensor) and reach
+        # add_batch as a tensor through the hook path; scalars stay scalars.
+        conf = GPTQConfig(
+            show_progress=False,
+            sample_weights=[torch.ones(1), 2.0, torch.ones(1), 1.0],
+        )
+        model = self._calibrated_model(conf)
+
+        captured = []
+        original_add_batch = GPTQ.add_batch
+
+        def spy(self_gptq, inp, out=None, **kwargs):
+            captured.append(kwargs.get("weight"))
+            return original_add_batch(self_gptq, inp, out, **kwargs)
+
+        with mock.patch.object(GPTQ, "add_batch", spy):
+            convert(model, inplace=True)
+
+        expected = [torch.ones(1), 2.0, torch.ones(1), 1.0]
+        # Both linear modules are hooks on the same replay forward, so every
+        # batch weight appears once per module, in calibration batch order.
+        self.assertEqual(len(captured), 8)
+        for batch_idx, w in enumerate(expected):
+            for k in (2 * batch_idx, 2 * batch_idx + 1):
+                if isinstance(w, torch.Tensor):
+                    self.assertIsInstance(captured[k], torch.Tensor)
+                    self.assertTrue(torch.equal(captured[k], w))
+                else:
+                    self.assertEqual(captured[k], w)
+
+    def test_per_row_mismatch_error_names_entry_and_module(self):
+        # A bad per-row tensor entry deep inside the replay must be reported
+        # with its sample_weights index and the offending module name.
+        conf = GPTQConfig(
+            show_progress=False,
+            sample_weights=[1.0, 2.0, torch.ones(7), 1.0],
+        )
+        model = self._calibrated_model(conf)
+        with self.assertRaisesRegex(
+            ValueError,
+            r"sample_weights\[2\] for module '[^']*m\.0'.*first dimension \(1\)",
+        ):
+            convert(model, inplace=True)
+
     def test_convert_runs_with_grad_disabled(self):
         # Regression pin: convert() must keep its @torch.no_grad() (the
         # layer-major replay must never build autograd graphs against

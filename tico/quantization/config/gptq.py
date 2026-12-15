@@ -15,7 +15,7 @@
 import inspect
 import math
 from dataclasses import dataclass, field, fields
-from typing import Any, Callable, TYPE_CHECKING, Union
+from typing import Any, Callable, Sequence, TYPE_CHECKING, Union
 
 import torch
 import torch.nn as nn
@@ -131,9 +131,10 @@ class GPTQConfig(BaseConfig):
     # set compression, where a K-Means representative sample carries its
     # cluster size so the compressed-set Hessian is not biased, and
     # re-weighting sources in a mixed multi-dataset calibration without
-    # changing the set composition. One entry per calibration batch: either
-    # a non-negative finite scalar (scales that batch's x xᵀ contribution)
-    # or a 1-D non-negative finite floating tensor of length
+    # changing the set composition. The value is either a bare 1-D tensor
+    # (the per-batch scalar shorthand) or a sequence (list/tuple) whose
+    # entries are non-negative finite scalars (float or int) or 1-D
+    # non-negative finite floating tensors of length
     # inp.shape[0] (sqrt-weighted onto the input before the reshape that
     # merges batch and sequence into rows, so every token of row r gets
     # weight w[r]). A bare 1-D tensor is accepted as the per-batch scalar
@@ -144,7 +145,7 @@ class GPTQConfig(BaseConfig):
     # batches; this is checked when Hessian collection starts (the config
     # cannot know the batch count). None (the default) keeps the exact
     # unweighted behavior.
-    sample_weights: list[float] | torch.Tensor | None = None
+    sample_weights: Sequence[float | int | torch.Tensor] | torch.Tensor | None = None
 
     # use this option to stabilize GPTQ for deep models
     use_orig_model_inference: bool = False
