@@ -185,7 +185,6 @@ class GPTQQuantizer(BaseQuantizer):
 
         return model
 
-    @torch.no_grad()
     def _resolve_sample_weights(self, gptq_conf: GPTQConfig) -> Optional[list]:
         """Resolve per-batch sample weights once before Hessian collection.
 
@@ -211,6 +210,7 @@ class GPTQQuantizer(BaseQuantizer):
             )
         return weights
 
+    @torch.no_grad()
     def convert(self, model):
         """
         Perform GPTQ quantization using cached first-layer inputs.

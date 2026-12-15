@@ -328,6 +328,29 @@ class TestEndToEnd(unittest.TestCase):
         # the calibration batch order.
         self.assertEqual(captured, [w for w in [1.0, 2.0, 0.5, 4.0] for _ in range(2)])
 
+    def test_convert_runs_with_grad_disabled(self):
+        # Regression pin: convert() must keep its @torch.no_grad() (the
+        # layer-major replay must never build autograd graphs against
+        # requires_grad weights — the decorator was once lost while a helper
+        # was inserted above it). This test deliberately does NOT apply
+        # inference_mode, so the grad flag recorded inside the add_batch spy
+        # reflects convert()'s own grad state.
+        conf = GPTQConfig(show_progress=False)
+        model = self._calibrated_model(conf)
+
+        grad_flags = []
+        original_add_batch = GPTQ.add_batch
+
+        def spy(self_gptq, inp, out=None, **kwargs):
+            grad_flags.append(torch.is_grad_enabled())
+            return original_add_batch(self_gptq, inp, out, **kwargs)
+
+        with mock.patch.object(GPTQ, "add_batch", spy):
+            convert(model, inplace=True)
+
+        self.assertTrue(grad_flags)
+        self.assertFalse(any(grad_flags))
+
     @torch.inference_mode()
     def test_length_mismatch_names_both_counts(self):
         # One weight for four captured batches: the error must name both
