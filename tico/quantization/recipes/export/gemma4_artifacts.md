@@ -315,7 +315,7 @@ kernels.
 | `layer` | Patch embedder, one graph per encoder layer, pooler, and post projection. |
 | `both` | The `monolithic` and `layer` forms together. It does not add the `encoder` graph. |
 
-The Python API default remains `monolithic`; the E2B/E4B export YAML presets
+The Python API default is `layer`; the E2B/E4B export YAML presets
 retain `both`. Select `encoder` through the existing generic override:
 
 ```bash

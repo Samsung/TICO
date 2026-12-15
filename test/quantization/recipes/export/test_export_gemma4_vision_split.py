@@ -658,7 +658,7 @@ class TestGemma4VisionSplitRecipe(unittest.TestCase):
         ]
         for tag in ("q", "f32"):
             for granularity, stems in (
-                (None, ["vision_prefill"]),
+                (None, split),
                 ("monolithic", ["vision_prefill"]),
                 ("layer", split),
                 ("both", ["vision_prefill", *split]),
@@ -734,13 +734,15 @@ class TestGemma4VisionSplitRecipe(unittest.TestCase):
                                 self.assertIs(kwargs["config"], config)
                                 self.assertTrue(kwargs["strict"])
                         self.assertTrue((out / "vision_profile.json").exists())
-                        if granularity in (None, "monolithic"):
+                        if granularity == "monolithic":
                             self.assertFalse((out / "vision_pipeline.json").exists())
                             continue
                         manifest = json.loads(
                             (out / "vision_pipeline.json").read_text()
                         )
-                        self.assertEqual(manifest["granularity"], granularity)
+                        self.assertEqual(
+                            manifest["granularity"], granularity or "layer"
+                        )
                         expected_monolithic = (
                             f"vision_prefill.{tag}.circle"
                             if granularity == "both"

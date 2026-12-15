@@ -198,8 +198,8 @@ prefill-only variant.
 graphs), `encoder_with_post` (a separate patch graph and one combined graph for
 the entire encoder stack, pooler, and full post projection),
 `layer` (one graph per encoder layer plus those three stages), or
-`both` (monolithic and layer forms). The Python API default remains
-`monolithic`; the E2B/E4B export presets retain `both`.
+`both` (monolithic and layer forms). The Python API default is
+`layer`; the E2B/E4B export presets retain `both`.
 `export.vision.spatial_pooling` (default `true`) exports the default static
 profile's pooler as AveragePool; `false` keeps the pooling MatMul. This setting
 applies to all five granularities, including `encoder_with_post`.

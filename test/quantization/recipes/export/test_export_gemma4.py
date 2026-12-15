@@ -318,6 +318,7 @@ class TestGemma4PerLayerExport(unittest.TestCase):
                     ) as save_host,
                 ):
                     gemma_export.export_gemma4_per_layer(
+                        vision_granularity="monolithic",
                         q_model=export_model,
                         max_seq_len=4,
                         output_dir=tmpdir,
@@ -484,6 +485,7 @@ class TestGemma4PerLayerExport(unittest.TestCase):
         ):
             with self.assertRaisesRegex(RuntimeError, "capability.*multimodal_fusion"):
                 gemma_export.export_gemma4_per_layer(
+                    vision_granularity="monolithic",
                     q_model=export_model,
                     max_seq_len=4,
                     output_dir=tmpdir,
@@ -532,6 +534,7 @@ class TestGemma4PerLayerExport(unittest.TestCase):
             ),
         ):
             gemma_export.export_gemma4_per_layer(
+                vision_granularity="monolithic",
                 q_model=torch.nn.Identity(),
                 max_seq_len=4,
                 output_dir=tmpdir,
@@ -664,6 +667,7 @@ class TestGemma4PerLayerExport(unittest.TestCase):
             ),
         ):
             gemma_export.export_gemma4_per_layer(
+                vision_granularity="monolithic",
                 q_model=torch.nn.Identity(),
                 max_seq_len=4,
                 output_dir=tmpdir,
@@ -714,6 +718,7 @@ class TestGemma4PerLayerExport(unittest.TestCase):
             manifest_path = gemma_export.Path(tmpdir) / "text_pipeline.json"
             manifest_path.write_text('{"stale": true}')
             gemma_export.export_gemma4_per_layer(
+                vision_granularity="monolithic",
                 q_model=torch.nn.Identity(),
                 max_seq_len=4,
                 output_dir=tmpdir,
@@ -755,6 +760,7 @@ class TestGemma4PerLayerExport(unittest.TestCase):
             manifest_path.write_text('{"stale": true}')
             with self.assertRaisesRegex(RuntimeError, "conversion failed"):
                 gemma_export.export_gemma4_per_layer(
+                    vision_granularity="monolithic",
                     q_model=export_model,
                     max_seq_len=4,
                     output_dir=tmpdir,
@@ -795,6 +801,7 @@ class TestGemma4PerLayerExport(unittest.TestCase):
             _patch_small_ple_table(estimated_bytes),
         ):
             gemma_export.export_gemma4_per_layer(
+                vision_granularity="monolithic",
                 q_model=torch.nn.Identity(),
                 max_seq_len=4,
                 output_dir=tmpdir,
@@ -880,6 +887,7 @@ class TestGemma4PerLayerExport(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             with self.assertRaisesRegex(ValueError, "ple_embedding format"):
                 gemma_export.export_gemma4_per_layer(
+                    vision_granularity="monolithic",
                     q_model=torch.nn.Identity(),
                     max_seq_len=4,
                     output_dir=tmpdir,
@@ -915,6 +923,7 @@ class TestGemma4PerLayerExport(unittest.TestCase):
             ) as save_table,
         ):
             gemma_export.export_gemma4_per_layer(
+                vision_granularity="monolithic",
                 q_model=model,
                 max_seq_len=4,
                 output_dir=directory,
@@ -1002,6 +1011,7 @@ class TestGemma4PerLayerExport(unittest.TestCase):
                 patch.object(gemma_export, "save_gemma4_ple_embedding_artifact"),
             ):
                 gemma_export.export_gemma4_per_layer(
+                    vision_granularity="monolithic",
                     q_model=model,
                     max_seq_len=4,
                     output_dir=directory,
@@ -1045,6 +1055,7 @@ class TestGemma4PerLayerExport(unittest.TestCase):
             ):
                 with self.assertRaisesRegex(ValueError, "shared .pt host lookup"):
                     gemma_export.export_gemma4_per_layer(
+                        vision_granularity="monolithic",
                         q_model=torch.nn.Identity(),
                         max_seq_len=4,
                         output_dir=directory,
@@ -1065,6 +1076,7 @@ class TestGemma4PerLayerExport(unittest.TestCase):
                 ),
             ):
                 gemma_export.export_gemma4_per_layer(
+                    vision_granularity="monolithic",
                     q_model=torch.nn.Identity(),
                     max_seq_len=4,
                     output_dir="unused",
@@ -1073,6 +1085,7 @@ class TestGemma4PerLayerExport(unittest.TestCase):
                 )
         with self.assertRaisesRegex(ValueError, "requires export.prefill_decode=true"):
             gemma_export.export_gemma4_per_layer(
+                vision_granularity="monolithic",
                 q_model=torch.nn.Identity(),
                 max_seq_len=4,
                 output_dir="unused",
@@ -1110,6 +1123,7 @@ class TestGemma4PerLayerExport(unittest.TestCase):
                 ),
             ):
                 gemma_export.export_gemma4_per_layer(
+                    vision_granularity="monolithic",
                     q_model=model,
                     max_seq_len=4,
                     output_dir=directory,
@@ -1163,7 +1177,7 @@ class TestGemma4PerLayerExport(unittest.TestCase):
             prefill_decode=True,
             decode_kv_policy="compact_sliding_v1",
             strict=True,
-            vision_granularity="monolithic",
+            vision_granularity="layer",
             spatial_pooling=True,
             ple_embedding_format="auto",
             ple_prefill_split=True,

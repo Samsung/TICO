@@ -938,9 +938,7 @@ class Gemma4Adapter(ModelAdapter):
                 ),
                 strict=bool(export_cfg.get("strict", False)),
                 spatial_pooling=vision_export_cfg.get("spatial_pooling", True),
-                vision_granularity=str(
-                    vision_export_cfg.get("granularity", "monolithic")
-                ),
+                vision_granularity=str(vision_export_cfg.get("granularity", "layer")),
                 ple_embedding_format=str(
                     export_cfg.get("ple_embedding_format", "auto")
                 ),
