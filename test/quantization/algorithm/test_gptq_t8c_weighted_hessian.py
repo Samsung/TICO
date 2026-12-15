@@ -38,8 +38,9 @@ from tico.quantization.config.qwen3_vl_gptq import Qwen3VLGPTQConfig
 from tico.quantization.recipes.utils import filter_dataclass_kwargs
 
 
-def _bits(t: torch.Tensor) -> torch.Tensor:
+def _bits(t: torch.Tensor | None) -> torch.Tensor:
     """Return the raw float32 bit pattern of a tensor (bit-identity check)."""
+    assert t is not None, "H must have been accumulated by add_batch"
     return t.detach().cpu().contiguous().view(torch.int32)
 
 
@@ -78,9 +79,9 @@ class TestSampleWeightsConfig(unittest.TestCase):
 
     def test_rejects_bad_container(self):
         with self.assertRaises(TypeError):
-            GPTQConfig(sample_weights=3.0).validate()
+            GPTQConfig(sample_weights=3.0).validate()  # type: ignore[arg-type]
         with self.assertRaises(TypeError):
-            GPTQConfig(sample_weights="1.0 2.0").validate()
+            GPTQConfig(sample_weights="1.0 2.0").validate()  # type: ignore[arg-type]
 
     def test_rejects_bool_entry(self):
         # bool is a subclass of int and would silently act as 0.0/1.0.
@@ -99,7 +100,7 @@ class TestSampleWeightsConfig(unittest.TestCase):
 
     def test_rejects_non_numeric_entry(self):
         with self.assertRaises(ValueError):
-            GPTQConfig(sample_weights=[1.0, "0.5"]).validate()
+            GPTQConfig(sample_weights=[1.0, "0.5"]).validate()  # type: ignore[list-item]
 
     def test_rejects_2d_tensor_entry(self):
         with self.assertRaises(ValueError):
@@ -195,9 +196,9 @@ class TestWeightedHessianCore(unittest.TestCase):
         expected = 2.0 * (x1.double().t() @ x1.double()) + 0.5 * (
             x2.double().t() @ x2.double()
         )
-        self.assertTrue(
-            torch.allclose(g.H, expected.to(g.H.dtype), rtol=1e-5, atol=1e-5)
-        )
+        H = g.H
+        assert H is not None
+        self.assertTrue(torch.allclose(H, expected.to(H.dtype), rtol=1e-5, atol=1e-5))
         self.assertEqual(g.nsamples, 2)
 
     def test_per_row_tensor_entry_equals_per_row_scalars(self):
@@ -214,7 +215,10 @@ class TestWeightedHessianCore(unittest.TestCase):
         g_tensor.add_batch(x, None, weight=w)
         for r in range(3):
             g_scalar.add_batch(x[r : r + 1], None, weight=w[r].item())
-        self.assertTrue(torch.allclose(g_tensor.H, g_scalar.H, rtol=1e-6, atol=1e-6))
+        H_tensor = g_tensor.H
+        H_scalar = g_scalar.H
+        assert H_tensor is not None and H_scalar is not None
+        self.assertTrue(torch.allclose(H_tensor, H_scalar, rtol=1e-6, atol=1e-6))
         self.assertEqual(g_tensor.nsamples, 3)
         self.assertEqual(g_tensor.nsamples, g_scalar.nsamples)
 
@@ -229,9 +233,9 @@ class TestWeightedHessianCore(unittest.TestCase):
         g.add_batch(x, None, weight=w)
         weighted = x.double() * w.double().sqrt().unsqueeze(1)
         expected = weighted.t() @ weighted
-        self.assertTrue(
-            torch.allclose(g.H, expected.to(g.H.dtype), rtol=1e-5, atol=1e-5)
-        )
+        H = g.H
+        assert H is not None
+        self.assertTrue(torch.allclose(H, expected.to(H.dtype), rtol=1e-5, atol=1e-5))
 
     def test_zero_weight_excludes_batch(self):
         torch.manual_seed(5)
@@ -355,11 +359,12 @@ class TestEndToEnd(unittest.TestCase):
         self.assertEqual(len(captured), 8)
         for batch_idx, w in enumerate(expected):
             for k in (2 * batch_idx, 2 * batch_idx + 1):
+                captured_w = captured[k]
                 if isinstance(w, torch.Tensor):
-                    self.assertIsInstance(captured[k], torch.Tensor)
-                    self.assertTrue(torch.equal(captured[k], w))
+                    assert isinstance(captured_w, torch.Tensor)
+                    self.assertTrue(torch.equal(captured_w, w))
                 else:
-                    self.assertEqual(captured[k], w)
+                    self.assertEqual(captured_w, w)
 
     def test_per_row_mismatch_error_names_entry_and_module(self):
         # A bad per-row tensor entry deep inside the replay must be reported
