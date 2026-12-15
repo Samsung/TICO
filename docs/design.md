@@ -694,7 +694,7 @@ A Circle `CONCATENATION` copies integer codes, so the exported operator uses one
 quantization domain (dtype, scale, zero point) on every input and its output. This
 rule applies to every concat axis and to every module origin, including
 width-direction `tico.ops.Concat`; there is no per-axis exception. For affine
-`uint8`/`int16` per-tensor domains, legalization makes each required domain change
+`uint8`/`int16`/`uint4` per-tensor domains, legalization makes each required domain change
 explicit with a `QUANTIZE`:
 
 - Identical input and output domains need no conversion. Observer `min`/`max`
@@ -709,7 +709,7 @@ explicit with a `QUANTIZE`:
 - An input that is itself a requantization keeps that earlier rounding and saturation
   step; the concat conversion is chained after it, never merged into it.
 
-Fully annotated domains outside this scope (per-channel or non-`uint8`/`int16`
+Fully annotated domains outside this scope (per-channel or non-`uint8`/`int16`/`uint4`
 affine grids) are rejected explicitly, and incompletely annotated or MX concats keep
 their existing contracts. Running the legalization again does not add operators.
 
