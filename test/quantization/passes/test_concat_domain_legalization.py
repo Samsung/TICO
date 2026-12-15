@@ -305,16 +305,21 @@ class ConcatDomainLegalizationPassTest(unittest.TestCase):
         self._assert_stable(exported)
 
     def test_unsupported_granularity_is_rejected_explicitly(self) -> None:
-        per_channel = QuantParam(
-            scale=[0.125, 0.25], zero_point=[0, 0], quantized_dimension=0, dtype="uint8"
-        )
-        exported, _, _ = self._prepare(
-            WidthConcatModule(),
-            (per_channel, _qp("uint8", 0.125, 128)),
-            _qp("uint8", 0.125, 128),
-        )
-        with self.assertRaisesRegex(NotYetSupportedError, "per-tensor affine"):
-            InsertQuantizeOnDtypeMismatch().call(exported)
+        for dtype in ("uint8", "uint4"):
+            with self.subTest(dtype=dtype):
+                per_channel = QuantParam(
+                    scale=[0.125, 0.25],
+                    zero_point=[0, 0],
+                    quantized_dimension=0,
+                    dtype=dtype,
+                )
+                exported, _, _ = self._prepare(
+                    WidthConcatModule(),
+                    (per_channel, _qp("uint8", 0.125, 128)),
+                    _qp("uint8", 0.125, 128),
+                )
+                with self.assertRaisesRegex(NotYetSupportedError, "per-tensor affine"):
+                    InsertQuantizeOnDtypeMismatch().call(exported)
 
     def test_propagation_preserves_established_domains_for_every_direction(
         self,
