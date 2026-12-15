@@ -18,6 +18,7 @@
 
 # https://github.com/IST-DASLab/gptq/blob/2d65066/gptq.py
 
+import math
 import time
 from typing import Any, Optional
 
@@ -194,6 +195,48 @@ def _bucket_actorder_diag(
     return torch.round(diag_H / precision) * precision
 
 
+def _apply_sample_weight(inp: torch.Tensor, weight) -> torch.Tensor:
+    """Return ``inp`` scaled so its outer product becomes ``w · x xᵀ``.
+
+    The sqrt-multiply happens on the raw collector input, before the
+    reshape/transpose that merges batch and sequence into rows, so a 1-D
+    tensor weight broadcasts across all dims except dim 0 (every token of
+    row ``r`` gets weight ``w[r]``). A scalar ``1.0`` (and ``None``, handled
+    by the caller) short-circuits to the exact unweighted input so the
+    default path stays bit-identical.
+    """
+    if isinstance(weight, torch.Tensor):
+        if weight.dim() == 0:
+            # 0-dim tensor: scalar in tensor form.
+            weight = weight.item()
+        else:
+            if weight.dim() != 1:
+                raise ValueError(
+                    "per-batch sample weight must be a scalar or a 1-D "
+                    f"tensor. got {weight.dim()} dims"
+                )
+            if weight.numel() != inp.shape[0]:
+                raise ValueError(
+                    "per-row sample weight length "
+                    f"({weight.numel()}) must match the batch input's "
+                    f"first dimension ({inp.shape[0]})"
+                )
+            sqrt_w = (
+                weight.to(device=inp.device, dtype=inp.dtype)
+                .sqrt()
+                .view(-1, *([1] * (inp.dim() - 1)))
+            )
+            return inp * sqrt_w
+    w = float(weight)
+    if w == 1.0:
+        return inp
+    if not math.isfinite(w) or w < 0.0:
+        raise ValueError(f"sample weight must be non-negative and finite. got {w}")
+    # Scale inp (not H) by sqrt(w) in inp's dtype: (x·√w)(x·√w)ᵀ = w·x xᵀ,
+    # which keeps the accumulated matrix positive semi-definite.
+    return inp * math.sqrt(w)
+
+
 class GPTQ:
     def __init__(self, layer):
         self.layer = layer
@@ -213,7 +256,19 @@ class GPTQ:
         self.nsamples = 0
         self.quantizer: Quantizer = Quantizer()
 
-    def add_batch(self, inp: torch.Tensor, out: Any):
+    def add_batch(self, inp: torch.Tensor, out: Any, *, weight=None):
+        # Weighted Hessian accumulation (GPTQConfig.sample_weights): scale
+        # the raw input by sqrt(weight) before the reshape/transpose that
+        # flattens to [rows, columns], so that (x·√w)(x·√w)ᵀ = w·x xᵀ per
+        # row. For a scalar weight this scales the whole batch contribution;
+        # for a 1-D tensor weight of length inp.shape[0] every token of row
+        # r gets weight w[r]. Weights are raw multiplicative coefficients --
+        # there is no implicit normalization -- and GPTQ's update is
+        # invariant to a uniform scale of H (damping is derived from
+        # mean(diag(H))), so callers need not renormalize. nsamples below
+        # keeps counting raw (unweighted) rows.
+        if weight is not None:
+            inp = _apply_sample_weight(inp, weight)
         if len(inp.shape) == 2:
             inp = inp.unsqueeze(0)
         tmp = inp.shape[0]

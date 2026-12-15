@@ -122,12 +122,14 @@ class Gemma4GPTQConfig(GPTQConfig):
         super().validate()
 
         # The stage-walking Gemma4 quantizer runs its own vendored GPTQ
-        # implementation and never forwards the stabilizer knobs or
-        # chunk_size to configure()/fasterquant(), so a non-default value
-        # would be silently ignored. Reject instead of silently ignoring.
+        # implementation and never forwards the stabilizer knobs, chunk_size
+        # or sample_weights to configure()/fasterquant()/add_batch(), so a
+        # non-default value would be silently ignored. Reject instead of
+        # silently ignoring.
         self._reject_unsupported_knobs(
             "Gemma4 GPTQ",
             "These options are only applied by the classic GPTQConfig " "quantizer.",
+            knobs=self._STABILIZER_AND_PERF_KNOBS + ("sample_weights",),
         )
 
         if self.model_type != "gemma4":

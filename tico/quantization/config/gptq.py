@@ -126,6 +126,26 @@ class GPTQConfig(BaseConfig):
     # previous sort. Inert unless `actorder` is enabled.
     actorder_precision: float | None = None
 
+    # Per-calibration-batch weights for weighted Hessian accumulation
+    # (H = Σ_b w_b · x_b x_bᵀ). Opt-in; the primary use case is calibration
+    # set compression, where a K-Means representative sample carries its
+    # cluster size so the compressed-set Hessian is not biased, and
+    # re-weighting sources in a mixed multi-dataset calibration without
+    # changing the set composition. One entry per calibration batch: either
+    # a non-negative finite scalar (scales that batch's x xᵀ contribution)
+    # or a 1-D non-negative finite floating tensor of length
+    # inp.shape[0] (sqrt-weighted onto the input before the reshape that
+    # merges batch and sequence into rows, so every token of row r gets
+    # weight w[r]). A bare 1-D tensor is accepted as the per-batch scalar
+    # shorthand. Weights are raw multiplicative coefficients — there is no
+    # implicit normalization — and GPTQ's update is invariant to a uniform
+    # scale of H (damping is derived from mean(diag(H))), so callers need
+    # not renormalize. The length must be >= the number of calibration
+    # batches; this is checked when Hessian collection starts (the config
+    # cannot know the batch count). None (the default) keeps the exact
+    # unweighted behavior.
+    sample_weights: list[float] | torch.Tensor | None = None
+
     # use this option to stabilize GPTQ for deep models
     use_orig_model_inference: bool = False
 
@@ -172,6 +192,73 @@ class GPTQConfig(BaseConfig):
                 raise ValueError(
                     f"actorder_precision must be a positive finite number or "
                     f"None. got {self.actorder_precision}"
+                )
+        if self.sample_weights is not None:
+            self._validate_sample_weights(self.sample_weights)
+
+    @staticmethod
+    def _validate_sample_weights(sample_weights: Any) -> None:
+        """Validate the ``sample_weights`` knob (see the field comment).
+
+        Raises:
+            TypeError: If ``sample_weights`` is neither a list/tuple of
+                valid entries, nor a 1-D tensor, nor None.
+            ValueError: If an entry is a bool, non-numeric, negative,
+                non-finite, or a non-1-D / non-floating tensor.
+        """
+        if isinstance(sample_weights, torch.Tensor):
+            # Bare 1-D tensor: the per-batch scalar shorthand.
+            if sample_weights.dim() != 1:
+                raise ValueError(
+                    "sample_weights must be 1-D when given as a tensor. "
+                    f"got {sample_weights.dim()} dims"
+                )
+            if not sample_weights.is_floating_point():
+                raise ValueError(
+                    "sample_weights must have a floating-point dtype when "
+                    f"given as a tensor. got {sample_weights.dtype}"
+                )
+            return
+        if not isinstance(sample_weights, (list, tuple)):
+            raise TypeError(
+                "sample_weights must be a list of scalar or 1-D tensor "
+                "entries, a 1-D torch.Tensor, or None. got "
+                f"{type(sample_weights)}"
+            )
+        for idx, entry in enumerate(sample_weights):
+            if isinstance(entry, bool):
+                # bool is a subclass of int and would silently act as 0/1.
+                raise ValueError(
+                    f"sample_weights[{idx}] must be a non-negative finite "
+                    f"number or a 1-D tensor. got bool"
+                )
+            if isinstance(entry, torch.Tensor):
+                if entry.dim() != 1:
+                    raise ValueError(
+                        f"sample_weights[{idx}] must be a 1-D tensor (one "
+                        "weight per row of the batch input). got "
+                        f"{entry.dim()} dims"
+                    )
+                if not entry.is_floating_point():
+                    raise ValueError(
+                        f"sample_weights[{idx}] must have a floating-point "
+                        f"dtype. got {entry.dtype}"
+                    )
+                if not bool(torch.isfinite(entry).all()) or bool((entry < 0).any()):
+                    raise ValueError(
+                        f"sample_weights[{idx}] entries must be non-negative "
+                        f"and finite. got {entry}"
+                    )
+                continue
+            if not isinstance(entry, (int, float)):
+                raise ValueError(
+                    f"sample_weights[{idx}] must be a non-negative finite "
+                    f"number or a 1-D tensor. got {type(entry)}"
+                )
+            if not math.isfinite(float(entry)) or float(entry) < 0.0:
+                raise ValueError(
+                    f"sample_weights[{idx}] must be non-negative and "
+                    f"finite. got {entry}"
                 )
 
     # Knobs that only the classic GPTQConfig/GPTQQuantizer path applies.
@@ -310,6 +397,8 @@ class UniversalGPTQConfig(GPTQConfig):
         # the default factory instantiates the classic GPTQ class that does
         # support them. Reject instead of silently ignoring; remove this
         # guard once GPTQProtocol carries the parameters through.
+        # sample_weights is likewise dropped: the executor calls
+        # gptq.add_batch(inp, out) with no weight parameter.
         # chunk_size is NOT rejected at config-validation time: whether the
         # knob is supported depends on the per-module quantizer resolved from
         # the (possibly custom) gptq_factory, which is unknown here.
@@ -320,7 +409,7 @@ class UniversalGPTQConfig(GPTQConfig):
         self._reject_unsupported_knobs(
             "universal GPTQ",
             "Use GPTQConfig for the classic quantizer.",
-            knobs=("mse_tolerance", "actorder_precision"),
+            knobs=("mse_tolerance", "actorder_precision", "sample_weights"),
         )
 
         if not isinstance(self.gptq_v2_alpha, (int, float)):
