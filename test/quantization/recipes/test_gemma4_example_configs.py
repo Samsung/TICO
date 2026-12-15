@@ -136,7 +136,7 @@ class TestGemma4ExampleConfigs(unittest.TestCase):
         self.assertEqual(export["pipeline"], [])
         self.assertEqual(export["export"]["artifacts"], ["circle_per_layer"])
         self.assertTrue(export["export"]["prefill_decode"])
-        self.assertEqual(export["export"]["vision"]["granularity"], "both")
+        self.assertEqual(export["export"]["vision"]["granularity"], "layer")
 
     def test_gptq_and_ptq_weight_grids_match_for_reused_modules(self):
         """GPTQ qparams are reused by PTQ only when both use the same weight grid."""
