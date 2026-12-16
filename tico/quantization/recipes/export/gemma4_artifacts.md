@@ -49,7 +49,7 @@ python -m tico.quantization.examples.export \
 
 The presets enable GPTQ followed by PTQ, with UINT4 linear weights, INT16
 activations, UINT8 embeddings, `max_seq_len=2048`, vision profile
-`e2b_66x36_264`, and `export.vision.granularity: both`. The shapes below use
+`e2b_66x36_264`, and `export.vision.granularity: layer`. The shapes below use
 that E2B configuration. File sizes depend on the checkpoint, quantization
 policy, and serialization; inspect the generated artifacts for actual sizes.
 The artifact tag `q` marks quantized graphs; a floating-point export uses
@@ -322,8 +322,8 @@ Integer rounding can differ between target kernels.
 | `layer` | Patch embedder, one graph per encoder layer, pooler, and post projection. |
 | `both` | The `monolithic` and `layer` forms together. It does not add the `encoder` graph. |
 
-The Python API default remains `monolithic`; the E2B/E4B export YAML presets
-retain `both`. Select `encoder` through the existing generic override:
+The Python API default and the E2B/E4B export YAML presets use
+`layer`. Select `encoder` through the existing generic override:
 
 ```bash
 python -m tico.quantization.examples.export \

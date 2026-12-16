@@ -1361,7 +1361,7 @@ def export_gemma4_per_layer(
     model_args: Mapping[str, Any],
     prefill_decode: bool = True,
     strict: bool = False,
-    vision_granularity: str = "monolithic",
+    vision_granularity: str = "layer",
     spatial_pooling: bool = True,
     ple_embedding_format: str = "auto",
     ple_prefill_split: bool = False,
@@ -1373,11 +1373,11 @@ def export_gemma4_per_layer(
 
     The generated Circle set contains the configured image vision pipeline,
     dynamic token embedding, fixed-slot multimodal fusion, every text decoder
-    layer, and final norm/LM head. ``vision_granularity`` selects the existing
+    layer, and final norm/LM head. ``vision_granularity`` selects the
     monolithic vision graph, a split patch/encoder-stack/pool/post-projection
     pipeline (``encoder``), patch plus combined encoder/pool/post-projection
-    (``encoder_with_post``), per-layer encoder artifacts (``layer``), or monolithic
-    plus per-layer artifacts (``both``). Split encoders share external mask and
+    (``encoder_with_post``), per-layer encoder artifacts (``layer``, the default),
+    or monolithic plus per-layer artifacts (``both``). Split encoders share external mask and
     RoPE inputs instead of embedding duplicate profile tensors.
 
     When Per-Layer Embeddings are enabled (``hidden_size_per_layer_input > 0``)

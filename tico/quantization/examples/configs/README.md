@@ -1205,7 +1205,7 @@ Rules:
   Circle files). Select it with
   `--set export.vision.granularity=encoder_with_post`. `layer` splits each encoder
   layer instead; `both` retains monolithic plus layer export. The API default
-  is `monolithic`, while the E2B/E4B export presets keep `both`. Select the
+  and the E2B/E4B export presets use `layer`. Select the
   four-stage form with `--set export.vision.granularity=encoder`; see the
   [vision artifact contract](../../recipes/export/gemma4_artifacts.md#circle_layers-vision-pipeline).
 
