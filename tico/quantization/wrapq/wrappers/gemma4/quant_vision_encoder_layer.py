@@ -39,8 +39,9 @@ class QuantGemma4VisionEncoderLayer(QuantModuleBase):
     observers can collect and fake-quantize the outputs of the attention residual
     block and the MLP residual block.
 
-    Static runtime code should construct ``attention_mask`` and
-    ``position_embeddings`` outside this wrapper. ``position_ids`` remains in
+    Static runtime code constructs ``position_embeddings`` outside this wrapper
+    and passes ``attention_mask=None`` for validated compact geometry. Generic
+    padded calls provide an attention mask. ``position_ids`` remains in
     the public forward signature only for Hugging Face call compatibility.
     This wrapper performs fixed-shape tensor compute suitable for NPU export.
     """

@@ -1,4 +1,4 @@
-# Quantize Gemma4 E4B with PTQ and save the resulting checkpoint.
+# Quantize Gemma4 E4B with GPTQ W4 and PTQ A16, then save the checkpoint.
 model:
   family: gemma4
   name_or_path: google/gemma-4-E4B-it
@@ -25,11 +25,7 @@ calibration:
 
 model_args:
   vision:
-    # Fixed-geometry calibration compacts processor patches on the host.
-    # Recalibrate padded checkpoints before exporting compact vision graphs.
-    profile: gemma4_66x36_264
     validate_static_layout: false
-
 
 pipeline:
   - name: gptq

@@ -53,6 +53,9 @@ from tico.quantization.wrapq.wrappers.gemma4.ple_embedding_host import (
 from tico.quantization.wrapq.wrappers.gemma4.quant_text_decoder_layer import (
     QuantGemma4TextDecoderLayer,
 )
+from tico.quantization.wrapq.wrappers.gemma4.static_vision_profile import (
+    build_gemma4_static_vision_profile,
+)
 from tico.quantization.wrapq.wrappers.gemma4.utils import (
     resolve_gemma4_shared_kv_suffix,
 )
@@ -120,27 +123,24 @@ def _make_quantized_model(*, ple=False, activation_dtype=None):
                 ),
             ),
             weight=affine(DType.int(16)),
-            model_args=args,
+            model_args={"text": args["text"]},
         ),
     ).eval()
     ids = torch.ones(1, 10, dtype=torch.long)
     ids[:, :4] = 10
     _, _, vision, text = _unwrap_gemma4_components(model)
-    profile = vision.static_vision_profile
-    assert profile is not None
+    profile = build_gemma4_static_vision_profile(
+        args, vision_config=vision.config, max_seq_len=10
+    )
     pixels = torch.randn(1, profile.num_patches, profile.patch_vector_size)
     positions = profile.build_image_position_ids()
     with torch.no_grad():
-        with vision.static_execution(pixels, positions) as (
-            static_pixels,
-            static_positions,
-        ):
-            model(
-                input_ids=ids,
-                pixel_values=static_pixels,
-                image_position_ids=static_positions,
-                use_cache=True,
-            )
+        model(
+            input_ids=ids,
+            pixel_values=pixels,
+            image_position_ids=positions,
+            use_cache=True,
+        )
         external = torch.randn(1, 10, 16)
         text(
             inputs_embeds=external,
@@ -196,7 +196,7 @@ def _export_model(
 ):
     adapter = Gemma4Adapter()
     cfg = {
-        "model_args": args,
+        "model_args": {key: value for key, value in args.items() if key != "vision"},
         "export": {
             "enabled": True,
             "artifacts": ["circle_per_layer"],
@@ -206,6 +206,7 @@ def _export_model(
             "finalize_compatibility": finalize_compatibility,
             "ple_embedding_format": ple_embedding_format,
             "ple_prefill_split": split,
+            "vision": args["vision"],
         },
     }
     adapter.export(RecipeContext(cfg=cfg, adapter=adapter, model=model))

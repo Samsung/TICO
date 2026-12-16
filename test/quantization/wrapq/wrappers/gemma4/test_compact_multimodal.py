@@ -95,14 +95,14 @@ class TestCompactMultimodal(unittest.TestCase):
             copy.deepcopy(fp),
             qcfg=PTQConfig(model_args={"vision": vision_args}),
         ).eval()
-        # The explicit host scope selects static vision execution; eager text
-        # fusion and PLE retain their normal forward contract.
+        # The profile selects compact vision; eager text fusion and PLE retain
+        # their normal dynamic placeholder contract.
         compact_owner = cast(QuantGemma4Model, compact.model.wrapped)
         assert compact_owner.vision_tower is not None
         compact_vision = cast(
             QuantGemma4VisionModel, compact_owner.vision_tower.wrapped
         )
-        self.assertIsNotNone(compact_vision.static_vision_profile)
+        self.assertFalse(hasattr(compact_vision, "static_vision_profile"))
         self.assertIs(generic._mode, Mode.NO_QUANT)
         self.assertIs(compact._mode, Mode.NO_QUANT)
         self.assertEqual(compact.model.wrapped.visual_start_idx, 1)
@@ -175,17 +175,7 @@ class TestCompactMultimodal(unittest.TestCase):
                     use_cache=False,
                 )
                 baseline = generic(**inputs).logits
-                with compact_vision.static_execution(pixels, positions) as (
-                    compact_pixels,
-                    compact_positions,
-                ):
-                    candidate = compact(
-                        **{
-                            **inputs,
-                            "pixel_values": compact_pixels,
-                            "image_position_ids": compact_positions,
-                        }
-                    ).logits
+                candidate = compact(**inputs).logits
                 # FP32 attention reductions may use different GEMM shapes after
                 # compaction; 2e-5 covers roundoff as in nearby wrapper tests.
                 torch.testing.assert_close(candidate, baseline, atol=2e-5, rtol=2e-5)
@@ -208,7 +198,9 @@ class TestCompactMultimodal(unittest.TestCase):
                     atol=2e-5,
                     rtol=2e-5,
                 )
-                self.assertEqual(encoder_lengths["generic"][-1], profile.num_patches)
+                self.assertEqual(
+                    encoder_lengths["generic"][-1], profile.graph_num_patches
+                )
                 self.assertEqual(
                     encoder_lengths["compact"][-1], profile.graph_num_patches
                 )

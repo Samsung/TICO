@@ -1051,7 +1051,7 @@ class TestMmmuAdapterWiring(unittest.TestCase):
             )
             for config in configs:
                 capture = Mock()
-                namespace = dict(
+                namespace: dict[str, Any] = dict(
                     run_mmmu_evaluation=recipe.run_mmmu_evaluation,
                     ctx=SimpleNamespace(
                         model=object(), processor=object(), device="cpu"
@@ -1060,11 +1060,13 @@ class TestMmmuAdapterWiring(unittest.TestCase):
                     max_seq_len=2048,
                     verbose=False,
                 )
+                namespace["processor"] = namespace["ctx"].processor
                 with patch.object(recipe, "evaluate_and_print_mmmu", capture):
                     eval(
                         compile(ast.Expression(calls[0]), str(path), "eval"), namespace
                     )
                 kwargs = capture.call_args.kwargs
+                self.assertIs(kwargs["processor"], namespace["ctx"].processor)
                 # Mode defaults are resolved by the evaluator, never by adapters.
                 self.assertEqual(kwargs["max_new_tokens"], config.get("max_new_tokens"))
                 self.assertEqual(kwargs["prompt_mode"], config.get("prompt_mode"))

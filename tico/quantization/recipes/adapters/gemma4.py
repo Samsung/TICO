@@ -12,9 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Callable, Iterator, Mapping, Sequence
+from typing import Any, Mapping, Sequence
 
 import torch
 import tqdm
@@ -24,8 +23,9 @@ from tico.quantization import calibrate, CalibrationReport, convert, prepare
 from tico.quantization.config.gemma4_builders import build_gemma4_ptq_config
 from tico.quantization.config.gemma4_gptq import Gemma4GPTQConfig
 from tico.quantization.recipes.adapters.base import ModelAdapter
-from tico.quantization.recipes.config import stage_name_matches
+from tico.quantization.recipes.config import stage_name_matches, to_plain_data
 from tico.quantization.recipes.context import RecipeContext
+from tico.quantization.recipes.data.gemma4 import fixed_gemma4_image_processor_size
 from tico.quantization.recipes.data.vlm import build_vlm_calibration_inputs
 from tico.quantization.recipes.evaluation.cached_nll import (
     CachedNLLProtocol,
@@ -74,12 +74,6 @@ from tico.quantization.recipes.utils import (
 from tico.quantization.wrapq.wrappers.gemma4.embedding_scale_fusion import (
     fuse_gemma4_ple_embedding_scale,
     gemma4_ple_scale_fusion_enabled,
-)
-from tico.quantization.wrapq.wrappers.gemma4.static_vision_profile import (
-    build_gemma4_static_vision_profile,
-    canonicalize_gemma4_static_vision_model_args,
-    Gemma4StaticVisionProfile,
-    get_gemma4_static_vision_profile,
 )
 from tico.quantization.wrapq.wrappers.gemma4.utils import (
     assert_gemma4_dense_no_moe,
@@ -135,6 +129,7 @@ class Gemma4Adapter(ModelAdapter):
     def load_model(self, ctx: RecipeContext) -> RecipeContext:
         """Load the Gemma4 E2B/E4B model and processor."""
         cfg = ctx.cfg
+        self._calibration_image_size(cfg)
         model_cfg = cfg.get("model", {})
         runtime_cfg = cfg.get("runtime", {})
         fuse_ple_scale = gemma4_ple_scale_fusion_enabled(cfg.get("model_args", {}))
@@ -189,26 +184,34 @@ class Gemma4Adapter(ModelAdapter):
 
         ctx.artifacts["pretrained_context_length"] = model_context_length(ctx.model)
 
-        model_args = ctx.cfg.get("model_args", {})
-        if isinstance(model_args, Mapping):
-            vision_args = model_args.get("vision", {})
-            if (
-                isinstance(vision_args, Mapping)
-                and vision_args.get("profile") is not None
-            ):
-                normalized_model_args = canonicalize_gemma4_static_vision_model_args(
-                    model_args
-                )
-                max_seq_len = resolve_export_max_seq_len(ctx)
-                profile = build_gemma4_static_vision_profile(
-                    normalized_model_args,
-                    vision_config=ctx.model.config.vision_config,
-                    max_seq_len=max_seq_len,
-                )
-                profile.validate_processor(ctx.processor)
-                ctx.cfg["model_args"] = normalized_model_args
-                ctx.artifacts["gemma4_static_vision_profile"] = profile
+        from tico.quantization.wrapq.wrappers.gemma4.vision_compaction import (
+            install_gemma4_compact_vision,
+        )
+
+        install_gemma4_compact_vision(ctx.model)
         return ctx
+
+    def get_calibration_contract(self, ctx: RecipeContext) -> Mapping[str, Any]:
+        """Keep cached sensitivities tied to the supported vision computation."""
+        image_size = self._calibration_image_size(ctx.cfg)
+        processors = {}
+        for name in ("image_processor", "video_processor"):
+            component = getattr(ctx.processor, name, None)
+            to_dict = getattr(component, "to_dict", None)
+            if callable(to_dict):
+                processors[name] = to_plain_data(to_dict())
+        return {
+            "version": 2,
+            "family": self.family,
+            "model": ctx.cfg.get("model", {}).get("name_or_path"),
+            "model_revision": ctx.cfg.get("model", {}).get("revision"),
+            "vision_execution": "variable_geometry_compact_mask_free",
+            "preprocessing": (
+                "explicit_calibration_geometry" if image_size else "native_hf"
+            ),
+            "image_geometry": list(image_size) if image_size else None,
+            "processors": processors,
+        }
 
     @staticmethod
     def _disable_cache(model: Any) -> None:
@@ -229,218 +232,49 @@ class Gemma4Adapter(ModelAdapter):
             text_config.use_cache = True
 
     @staticmethod
-    def _static_calibration_image_size(
-        cfg: Mapping[str, Any],
-    ) -> tuple[int, int] | None:
-        """Return the configured static image size for calibration samples."""
-        model_args = cfg.get("model_args", {})
-        if not isinstance(model_args, Mapping):
-            return None
-
-        vision_cfg = model_args.get("vision", {})
-        if not isinstance(vision_cfg, Mapping):
-            return None
-
-        height = vision_cfg.get("image_height")
-        width = vision_cfg.get("image_width")
+    def _calibration_image_size(cfg: Mapping[str, Any]) -> tuple[int, int] | None:
+        """Resolve optional calibration resizing independently of export geometry."""
+        calibration = cfg.get("calibration", {})
+        vision = cfg.get("model_args", {}).get("vision", {})
+        if vision.get("profile") is not None:
+            raise ValueError(
+                "model_args.vision.profile no longer selects an inference contract. "
+                "Move deployment geometry to export.vision.profile; use optional "
+                "calibration.image_height/image_width for calibration resizing."
+            )
+        height = calibration.get("image_height")
+        width = calibration.get("image_width")
+        previous_height = vision.get("image_height")
+        previous_width = vision.get("image_width")
+        if previous_height is not None or previous_width is not None:
+            if height is None and width is None:
+                height, width = previous_height, previous_width
+            elif (height, width) != (previous_height, previous_width):
+                raise ValueError(
+                    "Conflicting calibration image geometry in calibration and "
+                    "model_args.vision; keep one matching image_height/image_width pair."
+                )
         if height is None and width is None:
             return None
         if height is None or width is None:
             raise ValueError(
-                "Both model_args.vision.image_height and "
-                "model_args.vision.image_width must be set for static Gemma4 "
-                "calibration resizing."
+                "Set calibration.image_height and calibration.image_width together. "
+                "Omit both for native HF image preprocessing."
             )
-
-        parsed_height = int(height)
-        parsed_width = int(width)
-        if parsed_height <= 0 or parsed_width <= 0:
-            raise ValueError(
-                "Gemma4 static calibration image dimensions must be positive: "
-                f"image_height={parsed_height}, image_width={parsed_width}."
-            )
-        return parsed_height, parsed_width
-
-    @staticmethod
-    def _calibration_vision_profile(
-        ctx: RecipeContext,
-    ) -> Gemma4StaticVisionProfile | None:
-        """Resolve the same fixed geometry used by static vision execution."""
-        profile = ctx.artifacts.get("gemma4_static_vision_profile")
-        if profile is not None:
-            return profile
-        model_args = ctx.cfg.get("model_args", {})
-        if not isinstance(model_args, Mapping):
-            return None
-        vision = model_args.get("vision", {})
-        if not isinstance(vision, Mapping):
-            return None
-        if vision.get("profile") is not None:
-            canonicalize_gemma4_static_vision_model_args(model_args)
-            return get_gemma4_static_vision_profile(str(vision["profile"]))
-        required = (
-            "visual_start_idx",
-            "num_visual_tokens",
-            "max_soft_tokens",
-            "patch_grid_height",
-            "patch_grid_width",
-        )
-        if not all(key in vision for key in required):
-            return None
-        return build_gemma4_static_vision_profile(
-            model_args,
-            vision_config=ctx.require_model().config.vision_config,
-            max_seq_len=resolve_export_max_seq_len(ctx),
-        )
-
-    @classmethod
-    def _compact_calibration_inputs(
-        cls, ctx: RecipeContext, batch: Mapping[str, Any]
-    ) -> dict[str, Any]:
-        """Validate and slice image patches on the host before statistics collection.
-
-        Text tensors and image placeholders keep their processor values. Replays
-        may already contain compact tensors; the profile validates those too.
-        """
-        inputs = dict(batch)
         if (
-            inputs.get("pixel_values") is None
-            and inputs.get("image_position_ids") is None
-        ):
-            return inputs
-        profile = cls._calibration_vision_profile(ctx)
-        if profile is None:
-            return inputs
-        pixel_values = inputs.get("pixel_values")
-        image_position_ids = inputs.get("image_position_ids")
-        if not isinstance(pixel_values, torch.Tensor) or not isinstance(
-            image_position_ids, torch.Tensor
+            isinstance(height, bool)
+            or isinstance(width, bool)
+            or not isinstance(height, int)
+            or not isinstance(width, int)
+            or height <= 0
+            or width <= 0
         ):
             raise ValueError(
-                "Static Gemma4 calibration requires tensor pixel_values and "
-                "image_position_ids together."
+                "Calibration image_height and image_width must be positive integers."
             )
-        pixel_values, image_position_ids = profile.compact_inputs(
-            pixel_values, image_position_ids
-        )
-        inputs.update(pixel_values=pixel_values, image_position_ids=image_position_ids)
-        return inputs
+        return height, width
 
-    @staticmethod
-    @contextmanager
-    def _fixed_image_processor_size(
-        processor: Any,
-        image_size: tuple[int, int] | None,
-    ) -> Iterator[Callable[[Any], Any] | None]:
-        """Resize source images explicitly and suspend HF's adaptive resize.
-
-        Gemma4 derives its resize from image aspect ratio and patch budget;
-        assigning ``image_processor.size`` does not constrain that operation.
-        HF's RGB conversion precedes resizing; normalization and patchification
-        remain in the processor.
-        """
-        if image_size is None:
-            yield None
-            return
-
-        from PIL import Image
-        from transformers.image_transforms import convert_to_rgb
-
-        image_processor = getattr(processor, "image_processor", None)
-        height, width = image_size
-        resample = getattr(image_processor, "resample", Image.Resampling.BICUBIC)
-        processor_defaults = getattr(
-            getattr(processor, "valid_processor_kwargs", None), "_defaults", {}
-        )
-        # Match the effective default passed by ProcessorMixin.__call__ to
-        # the image processor, including Gemma4Processor's RGB default.
-        do_convert_rgb = processor_defaults.get("images_kwargs", {}).get(
-            "do_convert_rgb", getattr(image_processor, "do_convert_rgb", False)
-        )
-
-        def resize_image(image):
-            if not isinstance(image, Image.Image):
-                raise TypeError(
-                    "Static Gemma4 calibration requires PIL images before preprocessing."
-                )
-            if do_convert_rgb:
-                image = convert_to_rgb(image)
-            if image.size == (width, height):
-                return image
-            return image.resize((width, height), resample=resample)
-
-        had_resize = hasattr(image_processor, "do_resize")
-        original_resize = getattr(image_processor, "do_resize", None)
-        if image_processor is None:
-            raise ValueError(
-                "Static Gemma4 calibration requires processor.image_processor."
-            )
-        image_processor.do_resize = False
-        try:
-            yield resize_image
-        finally:
-            if had_resize:
-                image_processor.do_resize = original_resize
-            else:
-                delattr(image_processor, "do_resize")
-
-    @classmethod
-    @contextmanager
-    def _calibration_execution(
-        cls, ctx: RecipeContext, model: torch.nn.Module, batch: Mapping[str, Any]
-    ) -> Iterator[dict[str, Any]]:
-        """Validate static vision once on the host and bind its exact graph input."""
-        from tico.quantization.wrapq.wrappers.gemma4.quant_vision_model import (
-            QuantGemma4VisionModel,
-        )
-
-        profile = cls._calibration_vision_profile(ctx)
-        if profile is None or (
-            batch.get("pixel_values") is None
-            and batch.get("image_position_ids") is None
-        ):
-            yield move_to_device(dict(batch), ctx.device)
-            return
-        owners = [
-            module
-            for module in model.modules()
-            if isinstance(module, QuantGemma4VisionModel)
-        ]
-        if len(owners) > 1:
-            raise ValueError(
-                "Static Gemma4 calibration requires one vision model owner."
-            )
-        if not owners:
-            # Original HF/GPTQ replay has no wrapped execution scope. Its native
-            # pooler derives output length from the compact patch sequence.
-            yield move_to_device(
-                cls._compact_calibration_inputs(ctx, batch), ctx.device
-            )
-            return
-        if getattr(owners[0], "static_vision_profile", None) != profile:
-            raise ValueError(
-                "Calibration static vision profile does not match the wrapped vision model."
-            )
-        pixels = batch.get("pixel_values")
-        positions = batch.get("image_position_ids")
-        if not isinstance(pixels, torch.Tensor) or not isinstance(
-            positions, torch.Tensor
-        ):
-            raise ValueError(
-                "Static Gemma4 calibration requires tensor pixel_values and "
-                "image_position_ids together."
-            )
-        with owners[0].static_execution(pixels, positions, device=ctx.device) as pair:
-            inputs = move_to_device(
-                {
-                    key: value
-                    for key, value in batch.items()
-                    if key not in ("pixel_values", "image_position_ids")
-                },
-                ctx.device,
-            )
-            inputs.update(pixel_values=pair[0], image_position_ids=pair[1])
-            yield inputs
+    _fixed_image_processor_size = staticmethod(fixed_gemma4_image_processor_size)
 
     def build_calibration_inputs(self, ctx: RecipeContext) -> list[dict]:
         """Build VLM calibration inputs for fixed image-text PTQ."""
@@ -455,14 +289,8 @@ class Gemma4Adapter(ModelAdapter):
                     "Gemma4 calibration context capacity / calibration.seq_len "
                     "must be larger than decode calibration steps."
                 )
-        profile = self._calibration_vision_profile(ctx)
-        image_size = (
-            (profile.image_height, profile.image_width)
-            if profile is not None
-            else self._static_calibration_image_size(ctx.cfg)
-        )
-        with self._fixed_image_processor_size(
-            ctx.processor, image_size
+        with fixed_gemma4_image_processor_size(
+            ctx.processor, self._calibration_image_size(ctx.cfg)
         ) as image_transform:
             inputs = build_vlm_calibration_inputs(
                 processor=ctx.processor,
@@ -732,8 +560,7 @@ class Gemma4Adapter(ModelAdapter):
         model.eval()
         with torch.no_grad():
             for batch in iterator:
-                with self._calibration_execution(ctx, model, batch) as inputs:
-                    model(**inputs)
+                model(**move_to_device(dict(batch), ctx.device))
 
     def calibrate_prepared_model(
         self,
@@ -758,8 +585,7 @@ class Gemma4Adapter(ModelAdapter):
             return iter(iterator)
 
         def forward_fn(prepared, batch):
-            with self._calibration_execution(ctx, prepared, batch) as inputs:
-                run_batch(prepared, inputs)
+            run_batch(prepared, move_to_device(dict(batch), ctx.device))
 
         def run_batch(prepared, batch):
             if not decode_steps:
@@ -805,6 +631,7 @@ class Gemma4Adapter(ModelAdapter):
 
     def build_ptq_config(self, ctx: RecipeContext, stage_cfg: Mapping[str, Any]):
         """Build the Gemma4 E2B/E4B PTQConfig from recipe stage settings."""
+        self._calibration_image_size(ctx.cfg)
         text_config = ctx.model.config.get_text_config()
         vision_config = ctx.model.config.vision_config
         model_args = dict(ctx.cfg.get("model_args", {}))
@@ -881,6 +708,7 @@ class Gemma4Adapter(ModelAdapter):
 
         self.validate_evaluation_config(ctx.cfg)
 
+        ctx.artifacts["evaluation_preprocessing"] = {"kind": "native_hf"}
         max_seq_len = prepare_eager_evaluation(ctx)
         n_samples = int(eval_cfg.get("n_samples", 50))
         verbose = bool(eval_cfg.get("verbose", False))
@@ -1104,6 +932,7 @@ class Gemma4Adapter(ModelAdapter):
                 strict=bool(export_cfg.get("strict", False)),
                 spatial_pooling=vision_export_cfg.get("spatial_pooling", True),
                 vision_granularity=str(vision_export_cfg.get("granularity", "layer")),
+                vision_export_config=vision_export_cfg,
                 ple_embedding_format=str(
                     export_cfg.get("ple_embedding_format", "auto")
                 ),

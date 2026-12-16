@@ -447,25 +447,8 @@ class Gemma4StaticVisionProfile:
                     f"actual={counts.tolist()}."
                 )
 
-    def validate_wrapped_model(self, wrapped_model: Any) -> None:
-        """Validate profile fields copied into a wrapped Gemma4 model."""
-        wrapped_start_idx = int(getattr(wrapped_model, "visual_start_idx"))
-        wrapped_visual_tokens = int(getattr(wrapped_model, "num_visual_tokens"))
-        if wrapped_start_idx != self.visual_start_idx:
-            raise ValueError(
-                "Wrapped Gemma4 visual_start_idx does not match the static "
-                f"profile: wrapped={wrapped_start_idx}, "
-                f"profile={self.visual_start_idx}."
-            )
-        if wrapped_visual_tokens != self.num_visual_tokens:
-            raise ValueError(
-                "Wrapped Gemma4 num_visual_tokens does not match the static "
-                f"profile: wrapped={wrapped_visual_tokens}, "
-                f"profile={self.num_visual_tokens}."
-            )
-
     def to_vision_model_args(self) -> dict[str, Any]:
-        """Return the normalized model_args.vision representation."""
+        """Return normalized vision fields for export specialization."""
         return {
             "profile": self.name,
             "visual_start_idx": self.visual_start_idx,

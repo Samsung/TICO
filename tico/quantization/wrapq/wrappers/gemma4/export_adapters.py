@@ -532,7 +532,9 @@ class Gemma4VisionPatchEmbedderPrefillExportAdapter(nn.Module):
     ) -> None:
         wrapped = cast("QuantGemma4VisionPatchEmbedder", wrapped)
         super().__init__()
-        self._capability_guard = ExportCapabilityGuard(wrapped, "required")
+        self._capability_guard = ExportCapabilityGuard(
+            wrapped, "required", mode=wrapped._mode
+        )
         self.wrapped = wrapped
         self.register_buffer(
             "position_embeddings_template",
@@ -679,9 +681,8 @@ class Gemma4VisionEncoderLayerPrefillExportAdapter(nn.Module):
 
     Input contract:
         ``hidden_states`` has shape ``(1, S, vision_hidden_size)``.
-        ``attention_mask`` is a static additive or keep mask broadcastable to
-        ``(1, heads, S, S)``. ``position_embeddings`` is the ``(cos, sin)`` tuple
-        for the fixed patch layout.
+        ``position_embeddings`` is the
+        ``(cos, sin)`` tuple for the fixed compact patch layout.
 
     Output contract:
         Returns output patch states with shape ``(1, S, vision_hidden_size)``.
@@ -694,13 +695,12 @@ class Gemma4VisionEncoderLayerPrefillExportAdapter(nn.Module):
     def forward(
         self,
         hidden_states: torch.Tensor,
-        attention_mask: torch.Tensor,
         position_embeddings: Tuple[torch.Tensor, torch.Tensor],
     ) -> torch.Tensor:
         """Run a static vision encoder-layer prefill graph."""
         return self.wrapped(
             hidden_states,
-            attention_mask=attention_mask,
+            attention_mask=None,
             position_embeddings=position_embeddings,
         )
 
@@ -708,10 +708,9 @@ class Gemma4VisionEncoderLayerPrefillExportAdapter(nn.Module):
 class Gemma4VisionEncoderPrefillExportAdapter(nn.Module):
     """Export adapter for the full Gemma4 vision encoder in prefill mode.
 
-    The adapter calls ``forward_export`` on the wrapped encoder, which reads
-    pre-computed ``position_embeddings`` and ``attention_mask`` from registered
-    buffers.  These buffers are materialised by ``as_export_module`` before the
-    adapter is created.
+    The adapter retains its own precomputed RoPE snapshots and shares the
+    original encoder layers and frozen observers. Every geometry uses compact,
+    mask-free vision execution.
 
     Input contract:
         ``inputs_embeds`` has shape ``(1, S, vision_hidden_size)``.
@@ -720,16 +719,37 @@ class Gemma4VisionEncoderPrefillExportAdapter(nn.Module):
         Returns output hidden states with shape ``(1, S, vision_hidden_size)``.
     """
 
+    position_cos: torch.Tensor
+    position_sin: torch.Tensor
+
     def __init__(self, wrapped_encoder: nn.Module):
         wrapped_encoder = cast("QuantGemma4VisionEncoder", wrapped_encoder)
         super().__init__()
-        self._capability_guard = ExportCapabilityGuard(wrapped_encoder, "required")
+        self._capability_guard = ExportCapabilityGuard(
+            wrapped_encoder, "required", mode=wrapped_encoder._mode
+        )
         self.wrapped = wrapped_encoder
+        self.register_buffer(
+            "position_cos",
+            wrapped_encoder.position_embeddings_cos_template.detach().clone(),
+            persistent=False,
+        )
+        self.register_buffer(
+            "position_sin",
+            wrapped_encoder.position_embeddings_sin_template.detach().clone(),
+            persistent=False,
+        )
 
     def forward(self, inputs_embeds: torch.Tensor) -> torch.Tensor:
-        """Run a static vision encoder prefill graph."""
+        """Run with this artifact's RoPE snapshots and shared frozen weights."""
         self._capability_guard.require()
-        return self.wrapped.forward_export(inputs_embeds)
+        encoder = self.wrapped
+        cos = encoder._fq(self.position_cos, encoder.obs_position_cos)
+        sin = encoder._fq(self.position_sin, encoder.obs_position_sin)
+        hidden = encoder._fq(inputs_embeds, encoder.obs_act_in)
+        for layer in encoder.layers:
+            hidden = layer(hidden, attention_mask=None, position_embeddings=(cos, sin))
+        return encoder._fq(hidden, encoder.obs_encoder_out)
 
 
 class Gemma4TextAttentionPrefillExportAdapter(nn.Module):
@@ -1199,30 +1219,68 @@ class Gemma4ModelPrefillExportAdapter(nn.Module):
 
 
 class Gemma4VisionModelPrefillExportAdapter(nn.Module):
-    """Export adapter for the Gemma4 vision model with static-shape contract.
+    """Own one fixed vision graph while sharing the checkpoint's frozen weights.
 
-    This adapter wraps a ``QuantGemma4VisionModel`` prepared through
-    ``as_export_module()``. Position IDs, padding, RoPE, attention masks, and
-    pooler geometry are construction-time data owned by nested adapters.
-
-    Input contract:
-        ``pixel_values`` has shape ``(1, num_patches, 3*patch_size^2)``.
-
-    Output contract:
-        Returns ``BaseModelOutputWithPast`` with ``last_hidden_state``
-        containing visual soft tokens.
+    Geometry belongs to the adapter. Constructing a second specialization does
+    not redirect an existing graph or add geometry to the source state dict.
     """
 
-    def __init__(
-        self,
-        wrapped_model: nn.Module,
-    ):
+    std_bias: torch.Tensor
+    std_scale: torch.Tensor
+
+    def __init__(self, wrapped_model: nn.Module):
         wrapped_model = cast("QuantGemma4VisionModel", wrapped_model)
         super().__init__()
-        self._capability_guard = ExportCapabilityGuard(wrapped_model, "required")
-        self.wrapped_model = wrapped_model
+        self._capability_guard = ExportCapabilityGuard(
+            wrapped_model, "required", mode=wrapped_model._mode
+        )
+        object.__setattr__(self, "wrapped_model", wrapped_model)
+        self.patch_embedder = wrapped_model.patch_embedder_export
+        self.encoder = wrapped_model.encoder_export
+        self.pooler = wrapped_model.pooler_export
+        self.output_length = wrapped_model.output_length
+        self.num_valid_pool_outputs = wrapped_model.num_valid_pool_outputs
+        self.hidden_size = wrapped_model.config.hidden_size
+        self.standardize = wrapped_model.config.standardize
+        self.quantized = _quantized_export(
+            wrapped_model._mode, stage_name="Gemma4 vision model"
+        )
+        self.obs_strip_padding = wrapped_model.obs_strip_padding
+        self.obs_last_hidden_state = wrapped_model.obs_last_hidden_state
+        self.obs_minus_bias = wrapped_model.obs_minus_bias
+        self.obs_std_bias = wrapped_model.obs_std_bias
+        self.obs_std_scale = wrapped_model.obs_std_scale
+        if self.standardize:
+            self.register_buffer(
+                "std_bias", wrapped_model.std_bias.detach().clone(), persistent=False
+            )
+            self.register_buffer(
+                "std_scale", wrapped_model.std_scale.detach().clone(), persistent=False
+            )
+
+    def _fq(self, tensor: torch.Tensor, observer: ObserverBase) -> torch.Tensor:
+        result = _apply_export_boundary_observer(
+            tensor, observer, quantized=self.quantized
+        )
+        assert result is not None
+        return result
 
     def forward(self, pixel_values: torch.FloatTensor):
-        """Run the pixel-values-only static vision model export path."""
+        """Run this pixel-values-only geometry specialization."""
+        from transformers.models.gemma4.modeling_gemma4 import BaseModelOutputWithPast
+
         self._capability_guard.require()
-        return self.wrapped_model.forward_export(pixel_values=pixel_values)
+        inputs_embeds = self.patch_embedder(pixel_values)
+        hidden = self.pooler(self.encoder(inputs_embeds))
+        if self.num_valid_pool_outputs != self.output_length:
+            hidden = hidden[:, : self.num_valid_pool_outputs, :]
+        hidden = self._fq(hidden.reshape(-1, self.hidden_size), self.obs_strip_padding)
+        if self.standardize:
+            assert self.obs_std_bias is not None and self.obs_std_scale is not None
+            hidden = hidden - self._fq(self.std_bias, self.obs_std_bias).float()
+            hidden = self._fq(hidden, self.obs_minus_bias)
+            hidden = hidden * self._fq(self.std_scale, self.obs_std_scale).float()
+        hidden = self._fq(hidden.to(inputs_embeds.dtype), self.obs_last_hidden_state)
+        return BaseModelOutputWithPast(
+            last_hidden_state=cast(torch.FloatTensor, hidden)
+        )

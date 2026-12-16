@@ -188,6 +188,25 @@ Rules:
   matter.
 - Dataset-specific logic belongs in `recipes/data/`, not in config parsing.
 
+### Gemma4 optional calibration image geometry
+
+Calibration uses native HF preprocessing by default, independently of
+`export.vision.profile`. To resize calibration images explicitly:
+
+```yaml
+calibration:
+  image_height: 576
+  image_width: 1056
+```
+
+Both values must be positive integers. This setting is applied before every
+algorithm stage through the common RGB/PIL helper, with exception-safe restoration
+of adaptive processor resizing. Pixel normalization, patchification, processor
+budgets and placeholder insertion remain in HF. It changes the calibration
+sample distribution, so record it when comparing quantization results. It does
+not change eager benchmark images. Legacy explicit `model_args.vision` image
+height/width remains an applied fallback; conflicting pairs reject.
+
 ### Text window format in mixed VLM calibration
 
 Text-only entries of `calibration.datasets` (for example `wikitext2`) are random
@@ -411,37 +430,37 @@ model_args:
     spatial_merge_size: 2
 ```
 
-Gemma4 E2B/E4B static image-text example:
+Gemma4 E2B/E4B uses universal compact vision with native HF preprocessing.
+Deployment geometry belongs under `export.vision`, independently of eager inputs:
 
 ```yaml
 model_args:
   vision:
-    profile: gemma4_66x36_264
     validate_static_layout: false
+export:
+  vision:
+    profile: gemma4_66x36_264
 ```
 
-This profile selects a 1056x576 image and 264 visual tokens for either variant.
-The HF processor retains its 2520-patch capacity; static calibration, export,
-and runtime validate the coordinates and use only the 2376 valid patches in the
-vision graph. Ordinary eager forwards remain HF-compatible with variable image
-geometry, batches, and video even when this profile is configured; the static
-calibration callback enters an explicit validated execution scope. No extra
-compaction setting is required. Static calibration enforces the profile image
-dimensions before HF preprocessing using the processor's resampling filter and
-temporarily disables its adaptive resize, restoring that setting afterward.
-See the
-[compact vision contract](../../recipes/export/gemma4_artifacts.md#compact-static-vision-inputs)
-for pooling, metadata, and recalibration requirements.
-The legacy `e2b_66x36_264` profile and existing
-default remain accepted with identical geometry and position IDs. Explicit
-`image_height`, `image_width`, `num_visual_tokens`, and `visual_start_idx`
-settings remain available; existing E2B evaluation examples retain theirs.
+This profile exports a 1056 × 576 image, 2376 compact patches and 264 visual
+tokens. It leaves HF's 2520-patch capacity and native image/video resizing
+unchanged. `e2b_66x36_264` remains the equivalent historical default name;
+`e2b_57x42_266` exports another geometry from the same compatible checkpoint.
+The profile does not select a checkpoint execution mode or force calibration or
+benchmark preprocessing. Old `model_args.vision.profile` is rejected with
+instructions to move the value to `export.vision.profile`.
+
+Optional calibration geometry uses `calibration.image_height/image_width`.
+Legacy explicit `model_args.vision.image_height/image_width` still applies as a
+calibration fallback; conflicting old/new dimensions reject. Independent
+LLaVA-Bench image resize settings are benchmark policy, not deployment profile
+requirements. See the [compact vision contract](../../recipes/export/gemma4_artifacts.md#compact-static-vision-inputs).
 
 Rules:
 
 - Keep generic quantization parameters under `pipeline`, not `model_args`.
-- Set both Gemma4 `image_height` and `image_width` when forcing a static
-  calibration image size; setting only one is invalid.
+- Set both Gemma4 `calibration.image_height` and `image_width` for optional
+  calibration resizing; omit both for native HF preprocessing.
 - Enable Gemma4 `validate_static_layout` only for calibration inputs whose image
   placeholders follow the deployment layout.
 - Document any new model-family-specific fields in this README.
@@ -1197,6 +1216,9 @@ Rules:
   and [generation CLI](../README.md#generate-from-a-llama-circle-bundle).
 - Qwen3-VL Circle export requires `model_args.profile: npu_export`, and its
   fixed vision grid/start/merge values must match the wrapped checkpoint.
+- Gemma4 `export.vision.profile` selects deployment geometry only. Compatible
+  checkpoints support multiple profiles in separate output directories; frozen
+  token-axis grids can constrain geometry reuse.
 - Gemma4 `export.vision.granularity` accepts `monolithic`, `encoder`,
   `encoder_with_post`, `layer`, or `both`. `encoder` exports the complete vision
   pipeline as patch embedder, whole encoder stack, pooler, and post projection.

@@ -31,6 +31,123 @@ from tico.quantization.wrapq.observers.identity import IdentityObserver
 PLEObserverFn = Callable[[torch.Tensor, Any], torch.Tensor]
 
 
+def validate_gemma4_vision_position_ids(
+    pixel_position_ids: torch.Tensor,
+    *,
+    pooling_kernel_size: int,
+    position_embedding_size: Optional[int] = None,
+    allow_padding: bool = True,
+) -> tuple[int, int, int]:
+    """Validate one canonical rectangle and return height, width and valid count.
+
+    This eager host boundary accepts a complete row-major grid rooted at (0, 0),
+    optionally followed by (-1, -1) padding. Pixel values never determine validity.
+    """
+    if (
+        not isinstance(pixel_position_ids, torch.Tensor)
+        or pixel_position_ids.ndim != 3
+        or pixel_position_ids.shape[0] != 1
+        or pixel_position_ids.shape[-1] != 2
+    ):
+        raise ValueError(
+            "Gemma4 pixel_position_ids must have shape (1, patches, 2) for each image/frame."
+        )
+    if pixel_position_ids.dtype not in (
+        torch.int8,
+        torch.int16,
+        torch.int32,
+        torch.int64,
+        torch.uint8,
+    ):
+        raise ValueError("Gemma4 pixel_position_ids must contain integer coordinates.")
+    if pooling_kernel_size <= 0:
+        raise ValueError("Gemma4 pooling_kernel_size must be positive.")
+    positions = pixel_position_ids.detach().to(device="cpu", dtype=torch.long)[0]
+    valid = (positions >= 0).all(dim=-1)
+    count = int(valid.sum())
+    if count == 0:
+        raise ValueError(
+            "Gemma4 vision requires a nonempty rectangular patch grid for every image/frame."
+        )
+    prefix = positions[:count]
+    if not bool(valid[:count].all()) or not bool((positions[count:] == -1).all()):
+        raise ValueError(
+            "Gemma4 patch coordinates require a valid prefix followed only by (-1, -1) padding; interleaved or malformed padding is unsupported."
+        )
+    if not allow_padding and count != positions.shape[0]:
+        raise ValueError(
+            "Gemma4 compact vision inputs cannot contain padding patches; compact at the host boundary before export/replay."
+        )
+    width = int(prefix[:, 0].max()) + 1
+    height = int(prefix[:, 1].max()) + 1
+    if position_embedding_size is not None and (
+        width > position_embedding_size or height > position_embedding_size
+    ):
+        raise ValueError(
+            f"Gemma4 patch coordinates exceed the position embedding range [0, {position_embedding_size}); got grid {height}x{width}."
+        )
+    if height % pooling_kernel_size or width % pooling_kernel_size:
+        raise ValueError(
+            f"Gemma4 patch grid {height}x{width} must be divisible by pooling_kernel_size={pooling_kernel_size} on both axes."
+        )
+    indices = torch.arange(count)
+    expected = torch.stack((indices % width, indices // width), dim=-1)
+    if count != height * width or not torch.equal(prefix, expected):
+        raise ValueError(
+            "Gemma4 patch coordinates must form a complete row-major rectangular grid rooted at (0, 0); duplicates, gaps and reordered coordinates are unsupported."
+        )
+    return height, width, count
+
+
+def compact_gemma4_vision_inputs(
+    pixel_values: torch.Tensor,
+    pixel_position_ids: torch.Tensor,
+    *,
+    patch_size: int,
+    pooling_kernel_size: int,
+    position_embedding_size: int,
+) -> list[tuple[torch.Tensor, torch.Tensor]]:
+    """Validate all image/frame grids and remove each padding suffix on the host.
+
+    Mixed geometries retain independent batch-size-one tensors and their original
+    order. Transfer coordinates to CPU once for the complete external batch.
+    """
+    if (
+        not isinstance(pixel_values, torch.Tensor)
+        or pixel_values.ndim != 3
+        or pixel_values.shape[0] == 0
+        or pixel_values.shape[-1] != 3 * patch_size**2
+    ):
+        raise ValueError(
+            "Gemma4 pixel_values must have shape (images, patches, 3 * patch_size**2) with a nonempty image/frame batch."
+        )
+    if (
+        not isinstance(pixel_position_ids, torch.Tensor)
+        or pixel_position_ids.ndim != 3
+        or tuple(pixel_position_ids.shape) != (*pixel_values.shape[:2], 2)
+    ):
+        raise ValueError(
+            "Gemma4 pixel_position_ids must match the image/frame batch and patch capacity in pixel_values."
+        )
+    host_positions = pixel_position_ids.detach().to(device="cpu")
+    counts = [
+        validate_gemma4_vision_position_ids(
+            host_positions[index : index + 1],
+            pooling_kernel_size=pooling_kernel_size,
+            position_embedding_size=position_embedding_size,
+        )[2]
+        for index in range(pixel_values.shape[0])
+    ]
+    pixel_position_ids = pixel_position_ids.to(dtype=torch.long)
+    return [
+        (
+            pixel_values[index : index + 1, :count],
+            pixel_position_ids[index : index + 1, :count],
+        )
+        for index, count in enumerate(counts)
+    ]
+
+
 def gemma4_decode_capacity(
     max_seq_len: int, sliding_window: Optional[int], *, compact: bool = True
 ) -> int:

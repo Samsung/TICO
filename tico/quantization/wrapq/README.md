@@ -1133,10 +1133,10 @@ still reject explicitly.
 
 ### Gemma4 grouped attention boundaries
 
-Gemma4's unrolled attention uses rank-3 QK, Softmax and PV tensors. Only mask
-addition keeps the `[B, g, T, S]` head view so that a shared `[B, 1, Tm, S]`
-mask broadcasts without being concatenated. `obs_mask_add` retains that rank-4
-boundary; its result is flattened before Softmax. Here `g = Hq / Hkv`.
+Gemma4 unrolled attention uses rank-3 QK, Softmax and PV tensors. Text
+attention keeps its rank-4 head view for mask addition. Every prepared vision
+model instead compacts processor padding before embedding and omits masks and
+`obs_mask_add`; `obs_logits` directly owns the softmax-input quantization grid.
 
 `obs_attn_out` observes and fake-quantizes the grouped PV output `[B, g*T, D]`
 once per KV group in both CALIB and QUANT, including `g=1`. Head splitting is
@@ -1224,25 +1224,23 @@ smoke exporter consumes the resolved adapter contracts and constructs one mask
 per type; per-layer stages retain independent mask operands and may mix layouts
 within a type.
 
-`model_args.vision.attention.layout: sdpa` selects the operator for the vision
-encoder. Vision attention is bidirectional, so padding is the only mask: the
-encoder hands its layers a `(B, S)` keep vector instead of the additive
-`(B, 1, S, S)` mask, and `obs_attention_mask` is unused. The compact fixed-geometry
-static path has no padding and omits `key_valid`. Generic padded static adapters
-can still bake a constant keep vector. Padding keys are excluded for every
-query in the padded eager path; padding query rows still attend the valid keys,
-which only changes outputs that no
-consumer reads.
+`model_args.vision.attention.layout: sdpa` selects vision SDPA. Both vision
+layouts are universally mask-free: encoder `obs_attention_mask`, attention
+`obs_attn_mask` and `obs_mask_add` are removed from ownership, observation,
+readiness, freeze and export. No synthetic zero masks remain. Explicit removed
+site overrides reject; use `logits` for a softmax-input policy and recalibrate.
+SDPA retains its output quantization and requires an affine scalar logits grid
+to derive `logits_absmax`.
 
-A configured Gemma4 static vision profile does not select static execution for
-ordinary eager calls: those retain HF-compatible padded variable geometry,
-batches and video. Explicit static calibration/inference enters
-`QuantGemma4VisionModel.static_execution(...)`, which validates/compacts once
-before transfer and binds the exact input tensors for the scope. This temporary
-context is separate from checkpointed calibration provenance. Generic and compact
-vision observations cannot be mixed within one calibration cycle; reset with
-`enable_calibration()` before changing paths. See the
-[Gemma4 execution contract](../recipes/export/gemma4_artifacts.md#explicit-static-execution-and-host-validation).
+Native HF preprocessing remains unchanged for calibration and eager image/video
+benchmarks. Each image/frame is validated and compacted independently before
+patch embedding, preserving mixed geometry and order. `export.vision.profile`
+only specializes deployment geometry. No `static_execution()` or ContextVar
+selects execution; `validate_static_layout` remains opt-in text-fusion validation.
+Checkpoints declare `compact-mask-free-v2`; all older Gemma4 vision checkpoints
+require fresh preparation/calibration, or reproduction using their generating
+commit. There is no automatic checkpoint migration. See the
+[universal vision contract](../recipes/export/gemma4_artifacts.md#universal-model-execution-and-host-validation).
 
 Both options reuse the observers of the explicit graph. A checkpoint prepared
 and calibrated as `unrolled` can therefore switch without recalibration through
@@ -1250,19 +1248,13 @@ and calibrated as `unrolled` can therefore switch without recalibration through
 `select_layout("sdpa")` on vision attention; the per-layer Gemma4 export applies
 them when its `model_args` set the options above.
 
-The output observer's channel axis keeps its calibration meaning when the core
-layout changes. Vision uses the canonical `[B, H, S, D]` output-observer layout
-for both explicit and SDPA attention, preserving established unrolled checkpoint
-grids. New direct-SDPA vision calibration uses that same layout. Vision checkpoints
-record output-observer layout provenance separately from the selected core layout,
-including the optional `attn_out_h_token_major` field in wrapper schema-v1 extra
-state. Legacy unrolled checkpoints retain their head-major contract; per-tensor
-grids remain layout independent. Loading an older SDPA per-channel checkpoint
-without provenance rejects with a migration diagnostic: the selected core and
-tensor extents cannot establish its calibration layout. Migrate only from a known
-calibration layout, recording `True` for `[B,S,H,D]` or `False` for `[B,H,S,D]` in
-that extra-state field (or the `_attn_out_h_token_major` whole-module attribute).
-No scales, zero points, policies, or channel axes change during this migration.
+The output observer's channel axis keeps its meaning across layouts. New vision
+checkpoints use canonical `[B,H,S,D]` axes in unrolled and SDPA, including
+per-channel and MX policies. Per-tensor affine grids permit variable sequence
+lengths; feature/head grids retain their semantics, while token-axis affine
+grids require their calibrated extent. Stateless MX grouping can vary with
+shape eagerly, subject to separate Circle export/runtime limits. Old layout
+provenance is not migrated into the new vision contract.
 Text keeps `[B, H, S, D]` for `batched` calibration and `[B, S, H, D]` for
 `unrolled` or direct `sdpa` calibration. Selecting a text prefill layout retains
 the calibration/eager layout and applies the frozen output observer in that

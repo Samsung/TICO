@@ -32,7 +32,10 @@ from tico.circle import CircleDocument
 from tico.circle.runtime import ExecutionMode, run_circle
 from tico.quantization.config.ptq import PTQConfig
 from tico.quantization.config.specs import affine
-from tico.quantization.recipes.export.gemma4 import _export_gemma4_vision_stages
+from tico.quantization.recipes.export.gemma4 import (
+    _export_gemma4_vision_stages,
+    _vision_shared_input_contracts,
+)
 from tico.quantization.wrapq.dtypes import DType
 from tico.quantization.wrapq.mode import Mode
 from tico.quantization.wrapq.observers.base import ObserverBase
@@ -42,6 +45,7 @@ from tico.quantization.wrapq.wrappers.gemma4.quant_vision_model import (
 from tico.quantization.wrapq.wrappers.gemma4.static_vision_profile import (
     Gemma4StaticVisionProfile,
 )
+from tico.quantization.wrapq.wrappers.gemma4.utils import compact_gemma4_vision_inputs
 from tico.quantization.wrapq.wrappers.gemma4.vision_split_export import (
     build_gemma4_vision_split_export_bundle,
 )
@@ -117,7 +121,6 @@ class TinyVisionOwner(QuantModuleBase):
 
 def _context(bundle):
     return (
-        bundle.attention_mask,
         bundle.position_embeddings_cos,
         bundle.position_embeddings_sin,
     )
@@ -138,9 +141,28 @@ def _observer_state(model):
 class TestGemma4VisionEncoderExport(unittest.TestCase):
     """Exercise original multi-layer vision math, not mocked converter modules."""
 
-    def _build(self, *, quantized: bool, padded: bool = False):
+    def _build(
+        self,
+        *,
+        quantized: bool,
+        padded: bool = False,
+        static_profile: Gemma4StaticVisionProfile | None = None,
+    ):
         torch.manual_seed(17)
-        model = TinyVisionOwner().eval()
+        qcfg = None
+        if static_profile is not None:
+            qcfg = PTQConfig(
+                activation=affine(DType.int(16)),
+                weight=affine(DType.int(16)),
+                model_args={
+                    "vision": {
+                        key: value
+                        for key, value in static_profile.to_vision_model_args().items()
+                        if key != "profile"
+                    }
+                },
+            )
+        model = TinyVisionOwner(qcfg=qcfg).eval()
         pixel_values = torch.rand(1, 4, 3)
         positions = torch.tensor([[[0, 0], [1, 0], [0, 1], [1, 1]]])
         if padded:
@@ -153,9 +175,19 @@ class TestGemma4VisionEncoderExport(unittest.TestCase):
             with torch.no_grad():
                 model(pixel_values, positions)
             model.freeze_qparams()
+        pixel_values, positions = compact_gemma4_vision_inputs(
+            pixel_values,
+            positions,
+            patch_size=model.vision_tower.config.patch_size,
+            pooling_kernel_size=model.vision_tower.config.pooling_kernel_size,
+            position_embedding_size=model.vision_tower.config.position_embedding_size,
+        )[0]
         before = _observer_state(model)
         bundle = build_gemma4_vision_split_export_bundle(
-            model, pixel_position_ids=positions, output_dtype=pixel_values.dtype
+            model,
+            pixel_position_ids=positions,
+            output_dtype=pixel_values.dtype,
+            static_profile=static_profile,
         )
         for stage in (
             bundle.monolithic,
@@ -215,8 +247,8 @@ class TestGemma4VisionEncoderExport(unittest.TestCase):
                 self.assertFalse(torch.allclose(encoded, reversed_output))
                 self._assert_observer_state(before, model)
 
-    def test_padded_profile_preserves_valid_token_selection(self):
-        """Padded patches and pooled slots stay in their established stages."""
+    def test_processor_padding_is_removed_before_static_export(self):
+        """Padded eager inputs produce a compact graph with only valid patch/pooled rows."""
         for quantized in (False, True):
             with self.subTest(quantized=quantized), torch.no_grad():
                 model, bundle, pixels, before = self._build(
@@ -225,8 +257,8 @@ class TestGemma4VisionEncoderExport(unittest.TestCase):
                 hidden = bundle.patch_embedder(pixels)
                 encoded = bundle.encoder(hidden, *_context(bundle))
                 pooled = bundle.pooler(encoded)
-                self.assertEqual(encoded.shape, (1, 8, 8))
-                self.assertEqual(pooled.shape, (1, 2, 8))
+                self.assertEqual(encoded.shape, (1, 4, 8))
+                self.assertEqual(pooled.shape, (1, 1, 8))
                 actual = bundle.post_projection(pooled)
                 self.assertEqual(actual.shape, (1, 4))
                 torch.testing.assert_close(
@@ -241,7 +273,6 @@ class TestGemma4VisionEncoderExport(unittest.TestCase):
         observers = (
             encoder.obs_position_cos,
             encoder.obs_position_sin,
-            encoder.obs_attention_mask,
             encoder.obs_act_in,
             encoder.layers[1].wrapped.obs_act_in,
             encoder.obs_encoder_out,
@@ -254,6 +285,7 @@ class TestGemma4VisionEncoderExport(unittest.TestCase):
                 )
                 for obs in observers
             ]
+            self.assertFalse(hasattr(encoder, "obs_attention_mask"))
             bundle.encoder(hidden, *_context(bundle))
             for spy in spies:
                 self.assertEqual(spy.call_count, 1)
@@ -266,7 +298,6 @@ class TestGemma4VisionEncoderExport(unittest.TestCase):
         hidden = bundle.patch_embedder(pixels)
         observers = (
             bundle.encoder.input_observer,
-            bundle.encoder.attention_mask_observer,
             bundle.encoder.position_cos_observer,
             bundle.encoder.position_sin_observer,
             bundle.encoder.encoder_output_observer,
@@ -280,7 +311,7 @@ class TestGemma4VisionEncoderExport(unittest.TestCase):
             bundle.encoder(hidden, *_context(bundle))
 
     def test_real_torch_export_preserves_context_and_all_layers(self):
-        """Mask and both RoPE tensors remain used runtime inputs in one graph."""
+        """Only hidden states and RoPE remain runtime inputs in one graph."""
         for quantized in (False, True):
             with self.subTest(quantized=quantized):
                 model, bundle, pixels, before = self._build(quantized=quantized)
@@ -291,7 +322,6 @@ class TestGemma4VisionEncoderExport(unittest.TestCase):
                     tuple(exported.graph_signature.user_inputs),
                     (
                         "hidden_states",
-                        "attention_mask",
                         "position_embeddings_cos",
                         "position_embeddings_sin",
                     ),
@@ -322,9 +352,8 @@ class TestGemma4VisionEncoderExport(unittest.TestCase):
 
     def test_float_circle_pipeline_matches_monolithic(self):
         """Export four actual files and execute their manifest order on reference."""
-        model, bundle, pixels, before = self._build(quantized=False)
         profile = Gemma4StaticVisionProfile(
-            name="tiny",
+            name="custom",
             visual_start_idx=0,
             num_visual_tokens=1,
             max_soft_tokens=1,
@@ -332,6 +361,9 @@ class TestGemma4VisionEncoderExport(unittest.TestCase):
             patch_grid_width=2,
             patch_size=1,
             pooling_kernel_size=2,
+        )
+        model, bundle, pixels, before = self._build(
+            quantized=False, static_profile=profile
         )
         with tempfile.TemporaryDirectory() as tmpdir, torch.no_grad():
             output_dir = Path(tmpdir)
@@ -366,7 +398,6 @@ class TestGemma4VisionEncoderExport(unittest.TestCase):
             context_args = tuple(
                 context[name]
                 for name in (
-                    "attention_mask",
                     "position_embeddings_cos",
                     "position_embeddings_sin",
                 )
@@ -409,18 +440,21 @@ class TestGemma4VisionEncoderExport(unittest.TestCase):
                 document = CircleDocument.from_bytes(circle.circle_binary)
                 document.verify()
                 graphs.append(document.model.subgraphs[0])
-            self.assertEqual(len(graphs[1].inputs), 4)
+            self.assertEqual(len(graphs[1].inputs), 3)
             encoder = model.vision_tower.encoder.wrapped
             for index, observer in enumerate(
                 (
                     encoder.obs_act_in,
-                    encoder.obs_attention_mask,
                     encoder.obs_position_cos,
                     encoder.obs_position_sin,
                 )
             ):
                 tensor = graphs[1].tensors[graphs[1].inputs[index]]
                 self.assertEqual(tensor.type, circle_schema.TensorType.TensorType.INT16)
+                if index:
+                    context_contract = _vision_shared_input_contracts(bundle)[index - 1]
+                    self.assertEqual(context_contract["dtype"], "float32")
+                    self.assertEqual(context_contract["abi_dtype"], "int16")
                 np.testing.assert_array_equal(
                     tensor.quantization.scale,
                     observer.frozen_state.scale.reshape(-1).numpy(),

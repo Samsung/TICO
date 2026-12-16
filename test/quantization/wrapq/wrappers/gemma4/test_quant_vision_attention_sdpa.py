@@ -27,12 +27,13 @@ from tico.quantization.config.gemma4_attention import (
     get_gemma4_vision_attention_options,
 )
 from tico.quantization.config.ptq import PTQConfig
-from tico.quantization.config.specs import affine
+from tico.quantization.config.specs import affine, mx
 from tico.quantization.wrapq.dtypes import DType
 from tico.quantization.wrapq.qscheme import QScheme
 from tico.quantization.wrapq.wrappers.gemma4.quant_vision_attention import (
     QuantGemma4VisionAttention,
 )
+from tico.utils.mx.mx_ops import quantize_mx
 
 from test.quantization.wrapq.wrappers.gemma4.test_quantize_vision_encoder import (
     _has_gemma4_vision,
@@ -42,7 +43,6 @@ from test.quantization.wrapq.wrappers.gemma4.test_quantize_vision_encoder import
 )
 
 CUSTOM = circle.BuiltinOperator.BuiltinOperator.CUSTOM
-UINT8 = circle.TensorType.TensorType.UINT8
 SEQ_LEN = 8
 
 
@@ -121,27 +121,15 @@ class TestGemma4VisionAttentionSDPALayout(unittest.TestCase):
         torch.testing.assert_close(actual[0], expected[0], atol=1e-5, rtol=1e-5)
         self.assertIsNone(actual[1])
 
-    def test_keep_vector_matches_additive_padding_mask(self):
-        """Excluding padding keys must equal the additive mask on valid rows."""
+    def test_all_non_none_masks_are_rejected(self):
         hidden, rope = self._inputs()
-        keep = torch.ones(1, SEQ_LEN, dtype=torch.bool)
-        keep[:, -3:] = False
-        additive = torch.zeros(1, 1, SEQ_LEN, SEQ_LEN)
-        additive[..., -3:] = -1e9
-        with torch.no_grad():
-            expected = self._wrapper("unrolled")(hidden, rope, additive)[0]
-            actual = self._wrapper("sdpa")(hidden, rope, keep)[0]
-            eager_additive = self._wrapper("sdpa")(hidden, rope, additive)[0]
-        torch.testing.assert_close(actual, expected, atol=1e-5, rtol=1e-5)
-        torch.testing.assert_close(eager_additive, expected, atol=1e-5, rtol=1e-5)
-
-    def test_keep_vector_shape_and_dtype_are_validated(self):
-        hidden, rope = self._inputs()
-        sdpa = self._wrapper("sdpa")
-        with self.assertRaisesRegex(RuntimeError, r"shaped \(B, S\)"):
-            sdpa(hidden, rope, torch.ones(1, SEQ_LEN + 1, dtype=torch.bool))
-        with self.assertRaisesRegex(RuntimeError, "bool/uint8 keep vector"):
-            sdpa(hidden, rope, torch.ones(1, SEQ_LEN, dtype=torch.int64))
+        for layout in ("unrolled", "sdpa"):
+            for mask in (
+                torch.ones(1, SEQ_LEN, dtype=torch.bool),
+                torch.zeros(1, 1, SEQ_LEN, SEQ_LEN),
+            ):
+                with self.assertRaisesRegex(ValueError, "mask-free"):
+                    self._wrapper(layout)(hidden, rope, mask)
 
     def test_only_logits_and_output_observers_are_active(self):
         names = {obs.name for obs in self._wrapper("sdpa")._all_observers()}
@@ -221,7 +209,6 @@ class TestGemma4VisionAttentionSDPALayout(unittest.TestCase):
                                 query_states=query,
                                 key_states=key,
                                 value_states=value,
-                                attention_mask=None,
                             )
                     finally:
                         hook.remove()
@@ -256,83 +243,6 @@ class TestGemma4VisionAttentionSDPALayout(unittest.TestCase):
         )
         restored = prepare(copy.deepcopy(self.fp_attn), qcfg)
         restored.load_state_dict(quantized.state_dict())
-        self.assertFalse(restored.wrapped._attn_out_h_token_major)
-        with torch.no_grad():
-            torch.testing.assert_close(
-                restored(hidden, rope)[0], quantized(hidden, rope)[0], atol=0, rtol=0
-            )
-
-    def test_legacy_sdpa_output_grid_requires_explicit_layout_provenance(self):
-        """The selected core cannot identify a legacy per-channel grid."""
-        qcfg = _qcfg("sdpa")
-        qcfg.set_override(
-            "attn_out_h",
-            affine(DType.int(16), qscheme=QScheme.PER_CHANNEL_SYMM, channel_axis=1),
-        )
-        prepared = prepare(copy.deepcopy(self.fp_attn), qcfg)
-        # Reproduce the old observer placement while collecting a real grid.
-        prepared.wrapped._attn_out_h_token_major = True
-        hidden, rope = self._inputs()
-        with torch.no_grad():
-            prepared(hidden, rope)
-        quantized = convert(prepared)
-        legacy = copy.deepcopy(quantized.wrapped)
-        del legacy._attn_out_h_token_major
-        with self.assertRaisesRegex(
-            RuntimeError, "Explicitly migrate attn_out_h_token_major"
-        ):
-            pickle.loads(pickle.dumps(legacy))
-        # A migration must supply the known calibration layout explicitly.
-        legacy._attn_out_h_token_major = True
-        restored = pickle.loads(pickle.dumps(legacy))
-        self.assertTrue(restored._attn_out_h_token_major)
-        state = quantized.state_dict()
-        del state["wrapped._extra_state"]["attn_out_h_token_major"]
-        restored_dict = prepare(copy.deepcopy(self.fp_attn), qcfg)
-        with self.assertRaisesRegex(
-            RuntimeError, "Explicitly migrate attn_out_h_token_major"
-        ):
-            restored_dict.load_state_dict(state)
-        state["wrapped._extra_state"]["attn_out_h_token_major"] = True
-        restored_dict.load_state_dict(state)
-        self.assertTrue(restored_dict.wrapped._attn_out_h_token_major)
-
-        raw = torch.randn(1, SEQ_LEN, self.cfg.num_attention_heads, self.cfg.head_dim)
-        for attention in (restored, restored_dict.wrapped):
-            observer = attention.obs_attn_out_h
-            scale, zp = (t.clone() for t in observer.compute_qparams())
-            expected = torch.fake_quantize_per_channel_affine(
-                raw, scale, zp, 1, -32768, 32767
-            )
-            attention.select_layout("unrolled")
-            actual = attention._fq_attention_output(
-                raw.transpose(1, 2), token_major=False
-            )
-            torch.testing.assert_close(actual.transpose(1, 2), expected, atol=0, rtol=0)
-            round_trip = pickle.loads(pickle.dumps(attention))
-            self.assertTrue(round_trip._attn_out_h_token_major)
-            self.assertEqual(round_trip.attn_options.layout, "unrolled")
-            for original, loaded in zip(
-                (scale, zp), round_trip.obs_attn_out_h.compute_qparams()
-            ):
-                torch.testing.assert_close(loaded, original, atol=0, rtol=0)
-
-    def test_legacy_unrolled_output_grid_keeps_canonical_layout(self):
-        qcfg = _qcfg("unrolled")
-        qcfg.set_override(
-            "attn_out_h",
-            affine(DType.int(16), qscheme=QScheme.PER_CHANNEL_SYMM, channel_axis=1),
-        )
-        prepared = prepare(copy.deepcopy(self.fp_attn), qcfg)
-        hidden, rope = self._inputs()
-        with torch.no_grad():
-            prepared(hidden, rope)
-        quantized = convert(prepared)
-        state = quantized.state_dict()
-        del state["wrapped._extra_state"]["attn_out_h_token_major"]
-        restored = prepare(copy.deepcopy(self.fp_attn), qcfg)
-        restored.load_state_dict(state)
-        self.assertFalse(restored.wrapped._attn_out_h_token_major)
         with torch.no_grad():
             torch.testing.assert_close(
                 restored(hidden, rope)[0], quantized(hidden, rope)[0], atol=0, rtol=0
@@ -346,19 +256,47 @@ class TestGemma4VisionAttentionSDPALayout(unittest.TestCase):
                 PTQConfig(model_args={"vision": {"attention": {"window": 3}}})
             )
 
-    def test_checkpoint_without_layout_option_loads_as_unrolled(self):
+    def test_mx_output_axes_remain_head_major_across_sdpa_and_variable_lengths(self):
+        for axis in (1, 2):
+            qcfg = _qcfg("sdpa")
+            qcfg.set_override("attn_out_h", mx(axis=axis))
+            prepared = prepare(copy.deepcopy(self.fp_attn), qcfg)
+            hidden, rope = self._inputs()
+            with torch.no_grad():
+                prepared(hidden, rope)
+            attention = convert(prepared).wrapped
+            for seq_len in (8, 12):
+                raw = torch.randn(
+                    1, seq_len, self.cfg.num_attention_heads, self.cfg.head_dim
+                )
+                expected = quantize_mx(
+                    raw.transpose(1, 2),
+                    elem_format="int8",
+                    axis=axis,
+                    shared_exp_method="max",
+                    round="nearest",
+                ).transpose(1, 2)
+                actual = attention._fq_attention_output(raw, token_major=True)
+                torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+                attention.select_layout("unrolled")
+                torch.testing.assert_close(
+                    attention._fq_attention_output(
+                        raw.transpose(1, 2), token_major=False
+                    ),
+                    expected.transpose(1, 2),
+                    atol=0,
+                    rtol=0,
+                )
+
+    def test_old_whole_checkpoint_contract_is_rejected(self):
         wrapper = self._wrapper("unrolled")
         state = wrapper.__getstate__()
-        state = {
-            key: value
-            for key, value in state.items()
-            if key not in ("attn_options", "_sdpa_export_logits_absmax")
-        }
+        del state["_vision_execution_contract"]
         restored = QuantGemma4VisionAttention.__new__(QuantGemma4VisionAttention)
-        restored.__setstate__(state)
-        self.assertEqual(restored.attn_options.layout, "unrolled")
-        self.assertIsNone(restored._sdpa_export_logits_absmax)
-        # The layout option itself survives a real pickle round trip.
+        with self.assertRaisesRegex(
+            RuntimeError, "Unsupported Gemma4 vision checkpoint"
+        ):
+            restored.__setstate__(state)
         sdpa = pickle.loads(pickle.dumps(self._wrapper("sdpa")))
         self.assertEqual(sdpa.attn_options.layout, "sdpa")
 
@@ -373,13 +311,10 @@ class TestGemma4VisionEncoderSDPALayout(unittest.TestCase):
         self.fp_encoder = Gemma4VisionEncoder(self.cfg).eval()
 
     def _sample(self, num_padding: int = 0):
-        attention_mask = torch.ones(1, SEQ_LEN, dtype=torch.bool)
-        if num_padding:
-            attention_mask[:, -num_padding:] = False
         return {
             "inputs_embeds": torch.randn(1, SEQ_LEN, self.cfg.hidden_size),
             "pixel_position_ids": _padded_position_ids(num_padding),
-            "attention_mask": attention_mask,
+            "attention_mask": None,
         }
 
     def _quantized(self, layout: str, num_padding: int = 0):
@@ -389,12 +324,12 @@ class TestGemma4VisionEncoderSDPALayout(unittest.TestCase):
                 prepared(**self._sample(num_padding))
         return convert(prepared)
 
-    def test_valid_rows_match_unrolled_encoder(self):
+    def test_compact_encoder_matches_unrolled(self):
         from tico.quantization.wrapq.wrappers.gemma4.quant_vision_encoder import (
             QuantGemma4VisionEncoder,
         )
 
-        sample = self._sample(num_padding=3)
+        sample = self._sample()
         with torch.no_grad():
             expected = QuantGemma4VisionEncoder(
                 copy.deepcopy(self.fp_encoder), qcfg=_qcfg("unrolled")
@@ -404,23 +339,21 @@ class TestGemma4VisionEncoderSDPALayout(unittest.TestCase):
             ).eval()
             actual = sdpa(**sample)
         self.assertTrue(sdpa.uses_sdpa_attention())
-        torch.testing.assert_close(
-            actual[:, :-3], expected[:, :-3], atol=1e-4, rtol=1e-4
-        )
+        torch.testing.assert_close(actual, expected, atol=1e-4, rtol=1e-4)
 
-    def test_mask_observer_is_inactive(self):
+    def test_mask_observer_is_removed_for_both_layouts(self):
         from tico.quantization.wrapq.wrappers.gemma4.quant_vision_encoder import (
             QuantGemma4VisionEncoder,
         )
 
-        sdpa = QuantGemma4VisionEncoder(
-            copy.deepcopy(self.fp_encoder), qcfg=_qcfg("sdpa")
-        )
-        unrolled = QuantGemma4VisionEncoder(
-            copy.deepcopy(self.fp_encoder), qcfg=_qcfg("unrolled")
-        )
-        self.assertNotIn(sdpa.obs_attention_mask, tuple(sdpa._all_observers()))
-        self.assertIn(unrolled.obs_attention_mask, tuple(unrolled._all_observers()))
+        for layout in ("unrolled", "sdpa"):
+            encoder = QuantGemma4VisionEncoder(
+                copy.deepcopy(self.fp_encoder), qcfg=_qcfg(layout)
+            )
+            self.assertFalse(hasattr(encoder, "obs_attention_mask"))
+            self.assertNotIn(
+                "attention_mask", {obs.name for obs in encoder._all_observers()}
+            )
 
     def test_mixed_layer_layouts_are_rejected(self):
         from tico.quantization.wrapq.wrappers.gemma4.quant_vision_encoder import (
@@ -441,18 +374,12 @@ class TestGemma4VisionEncoderSDPALayout(unittest.TestCase):
         hidden = torch.randn(1, SEQ_LEN, self.cfg.hidden_size)
         return _load(tico.convert(adapter, (hidden,)).circle_binary)
 
-    def test_export_bakes_padding_as_constant_key_valid(self):
-        circle_model = self._export(self._quantized("sdpa", 3), num_padding=3)
-        subgraph, operators = _sdpa_operators(circle_model)
-        self.assertEqual(len(operators), self.cfg.num_hidden_layers)
-        self.assertEqual(len(subgraph.inputs), 1)
-        for operator in operators:
-            key_valid = subgraph.tensors[operator.inputs[3]]
-            self.assertEqual(key_valid.type, UINT8)
-            self.assertEqual(list(key_valid.shape), [1, SEQ_LEN])
-            self.assertIsNone(key_valid.quantization)
-            data = circle_model.buffers[key_valid.buffer].data
-            self.assertEqual(list(data), [1] * (SEQ_LEN - 3) + [0] * 3)
+    def test_direct_encoder_rejects_padding_and_padded_export(self):
+        prepared = prepare(copy.deepcopy(self.fp_encoder), _qcfg("sdpa"))
+        with self.assertRaisesRegex(ValueError, "without padding"):
+            prepared(**self._sample(3))
+        with self.assertRaisesRegex(ValueError, "without padding"):
+            self._export(self._quantized("sdpa"), num_padding=3)
 
     def test_export_omits_key_valid_without_padding(self):
         circle_model = self._export(self._quantized("sdpa"), num_padding=0)
@@ -463,15 +390,15 @@ class TestGemma4VisionEncoderSDPALayout(unittest.TestCase):
 
     def test_unrolled_checkpoint_can_select_sdpa_at_export(self):
         """Observers calibrated for the explicit graph cover the operator."""
-        quantized = self._quantized("unrolled", 3)
+        quantized = self._quantized("unrolled")
         for attention in _layer_attentions(quantized.wrapped):
             attention.select_layout("sdpa")
-        circle_model = self._export(quantized, num_padding=3)
+        circle_model = self._export(quantized, num_padding=0)
         _, operators = _sdpa_operators(circle_model)
         self.assertEqual(len(operators), self.cfg.num_hidden_layers)
 
     def test_unrolled_export_has_no_sdpa_operator(self):
-        circle_model = self._export(self._quantized("unrolled", 3), num_padding=3)
+        circle_model = self._export(self._quantized("unrolled"), num_padding=0)
         _, operators = _sdpa_operators(circle_model)
         self.assertEqual(operators, [])
 

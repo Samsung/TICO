@@ -66,6 +66,7 @@ from tico.quantization.wrapq.wrappers.gemma4.quant_vision_model import (
 from tico.quantization.wrapq.wrappers.gemma4.static_vision_profile import (
     build_gemma4_static_vision_profile,
     canonicalize_gemma4_static_vision_model_args,
+    DEFAULT_GEMMA4_STATIC_VISION_PROFILE,
     Gemma4StaticVisionProfile,
 )
 from tico.quantization.wrapq.wrappers.gemma4.utils import (
@@ -81,6 +82,7 @@ from tico.quantization.wrapq.wrappers.gemma4.utils import (
 )
 from tico.quantization.wrapq.wrappers.gemma4.vision_split_export import (
     build_gemma4_vision_split_export_bundle,
+    Gemma4VisionBoundaryContract,
     Gemma4VisionSplitExportBundle,
 )
 from tico.quantization.wrapq.wrappers.llama.export_adapters import (
@@ -128,9 +130,48 @@ def _normalize_model_args(
     model_args: Mapping[str, Any] | None,
     *,
     max_seq_len: int,
+    vision_export_config: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Normalize the fixed Gemma4 runtime contract used by export wrappers."""
-    normalized = canonicalize_gemma4_static_vision_model_args(model_args)
+    """Resolve deployment geometry in an export-local copy of model arguments.
+
+    Checkpoints declare universal compact execution. Geometry comes from
+    export.vision, with explicit legacy Python model_args geometry retained as
+    an export-call fallback. Eager fusion layout never selects deployment size.
+    """
+    geometry_keys = {
+        "profile",
+        "visual_start_idx",
+        "num_visual_tokens",
+        "max_soft_tokens",
+        "patch_grid_height",
+        "patch_grid_width",
+        "image_height",
+        "image_width",
+    }
+    local_args = deepcopy(dict(model_args or {}))
+    vision = local_args.setdefault("vision", {})
+    if not isinstance(vision, dict):
+        raise TypeError("model_args.vision must be a mapping.")
+    if vision_export_config is not None:
+        if not isinstance(vision_export_config, Mapping):
+            raise TypeError("export.vision must be a mapping.")
+        geometry = {
+            key: value
+            for key, value in vision_export_config.items()
+            if key in geometry_keys
+        }
+    elif any(
+        key in vision for key in ("profile", "patch_grid_height", "patch_grid_width")
+    ):
+        geometry = {key: value for key, value in vision.items() if key in geometry_keys}
+    else:
+        geometry = {}
+    if not geometry:
+        geometry = {"profile": DEFAULT_GEMMA4_STATIC_VISION_PROFILE}
+    for key in geometry_keys:
+        vision.pop(key, None)
+    vision.update(geometry)
+    normalized = canonicalize_gemma4_static_vision_model_args(local_args)
 
     vision = normalized.setdefault("vision", {})
     if not isinstance(vision, dict):
@@ -271,7 +312,6 @@ def _select_export_attention_layouts(
 
 def _resolve_vision_contract(
     *,
-    gemma_model: torch.nn.Module,
     qvision: torch.nn.Module,
     model_args: Mapping[str, Any],
     max_seq_len: int,
@@ -282,16 +322,18 @@ def _resolve_vision_contract(
         vision_config=qvision.config,
         max_seq_len=max_seq_len,
     )
-    profile.validate_wrapped_model(gemma_model)
     if isinstance(qvision, QuantGemma4VisionModel):
-        qvision.require_static_compact_calibration(profile)
+        qvision.require_compact_vision_contract()
     return profile
 
 
 def _validate_existing_vision_artifacts(
-    output_dir: Path, profile: Gemma4StaticVisionProfile
+    output_dir: Path,
+    profile: Gemma4StaticVisionProfile,
+    *,
+    granularity: str | None = None,
 ) -> None:
-    """Reject stale padded bundles before writing any compact artifacts."""
+    """Reject masked, unversioned, or differently composed vision artifacts."""
     if not output_dir.exists():
         return
     profile_path = output_dir / "vision_profile.json"
@@ -311,14 +353,21 @@ def _validate_existing_vision_artifacts(
     if pipeline_path.exists():
         pipeline = json.loads(pipeline_path.read_text(encoding="utf-8"))
         if (
-            pipeline.get("schema_version") != 2
+            pipeline.get("schema_version") != 3
+            or pipeline.get("attention_contract") != "mask_free"
             or pipeline.get("input_layout") != "compact"
             or pipeline.get("static_profile") != profile.to_manifest()
+            or (granularity is not None and pipeline.get("granularity") != granularity)
         ):
             raise ValueError(
                 "Existing vision_pipeline.json is incompatible with compact vision export. "
                 "Use an empty output directory and regenerate all vision artifacts."
             )
+    elif any(output_dir.glob("vision_*.circle")):
+        raise ValueError(
+            "Existing vision artifacts have no mask-free vision_pipeline.json. "
+            "Use an empty output directory and regenerate all vision artifacts."
+        )
 
 
 def _make_vision_inputs(
@@ -419,24 +468,42 @@ def _save_vision_context(
     path: Path,
     bundle: Gemma4VisionSplitExportBundle,
 ) -> None:
-    """Save the shared raw mask and RoPE tensors used by every encoder stage."""
+    """Save the shared raw RoPE tensors used by every encoder stage."""
     torch.save(dict(_vision_shared_context(bundle)), path)
 
 
 def _vision_shared_context(
     bundle: Gemma4VisionSplitExportBundle,
 ) -> tuple[tuple[str, torch.Tensor], ...]:
-    """Return the named external inputs shared by the encoder stages.
+    """Return the RoPE inputs shared by both compact attention layouts."""
+    return (
+        ("position_embeddings_cos", bundle.position_embeddings_cos),
+        ("position_embeddings_sin", bundle.position_embeddings_sin),
+    )
 
-    SDPA encoder stages embed padding as a constant ``key_valid`` operand, so
-    their bundle carries no ``attention_mask`` input.
-    """
-    context: list[tuple[str, torch.Tensor]] = []
-    if bundle.attention_mask is not None:
-        context.append(("attention_mask", bundle.attention_mask))
-    context.append(("position_embeddings_cos", bundle.position_embeddings_cos))
-    context.append(("position_embeddings_sin", bundle.position_embeddings_sin))
-    return tuple(context)
+
+def _vision_shared_input_contracts(
+    bundle: Gemma4VisionSplitExportBundle,
+) -> list[dict[str, Any]]:
+    """Distinguish raw host context dtype from serialized affine input storage."""
+    observers = (
+        bundle.encoder.position_cos_observer,
+        bundle.encoder.position_sin_observer,
+    )
+    contracts = []
+    for (name, tensor), observer in zip(_vision_shared_context(bundle), observers):
+        contract = _tensor_manifest(name, tensor)
+        snapshot = observer.frozen_state
+        contract["abi_dtype"] = (
+            str(observer.dtype)
+            if bundle.encoder.quantized
+            and observer.fake_quant_enabled
+            and snapshot is not None
+            and snapshot.scale is not None
+            else contract["dtype"]
+        )
+        contracts.append(contract)
+    return contracts
 
 
 def _save_vision_pipeline_manifest(
@@ -445,43 +512,49 @@ def _save_vision_pipeline_manifest(
     profile: Gemma4StaticVisionProfile,
     artifact_tag: str,
     granularity: str,
-    bundle: Gemma4VisionSplitExportBundle,
+    bundle: Gemma4VisionSplitExportBundle | None,
     stage_artifacts: list[dict[str, Any]],
     monolithic_artifact: str | None,
-    context_artifact: str,
+    context_artifact: str | None,
+    quantized_export: bool,
 ) -> None:
-    """Write the execution and shared-input contract for split vision graphs."""
-    if granularity == "encoder_with_post":
+    """Write the versioned execution and input contract for vision graphs."""
+    boundary_contracts: tuple[Gemma4VisionBoundaryContract, ...]
+    if bundle is None:
+        boundary_contracts = ()
+    elif granularity == "encoder_with_post":
         boundary_contracts = bundle.encoder_with_post_boundary_contracts
     elif granularity == "encoder":
         boundary_contracts = bundle.encoder_boundary_contracts
     else:
         boundary_contracts = bundle.boundary_contracts
     manifest = {
-        "schema_version": 2,
+        "schema_version": 3,
         "input_layout": "compact",
+        "attention_contract": "mask_free",
         "profile": profile.name,
         "static_profile": profile.to_manifest(),
         "artifact_tag": artifact_tag,
         "granularity": granularity,
-        "context_externalized": True,
+        "context_externalized": bundle is not None,
         "direct_chainable_boundaries": True,
         "monolithic_artifact": monolithic_artifact,
         "shared_encoder_inputs_artifact": context_artifact,
-        "shared_encoder_inputs": [
-            _tensor_manifest(name, tensor)
-            for name, tensor in _vision_shared_context(bundle)
-        ],
+        "shared_encoder_inputs": (
+            _vision_shared_input_contracts(bundle) if bundle is not None else []
+        ),
         "shared_encoder_input_observers": {
             name: _observer_manifest(observer)
             for name, observer in (
-                ("attention_mask", bundle.encoder.attention_mask_observer),
-                ("position_embeddings_cos", bundle.encoder.position_cos_observer),
-                ("position_embeddings_sin", bundle.encoder.position_sin_observer),
+                (
+                    ("position_embeddings_cos", bundle.encoder.position_cos_observer),
+                    ("position_embeddings_sin", bundle.encoder.position_sin_observer),
+                )
+                if bundle is not None
+                else ()
             )
-            if name != "attention_mask" or bundle.attention_mask is not None
         },
-        "quantized_export": bundle.encoder.quantized,
+        "quantized_export": quantized_export,
         "boundaries": [
             {
                 "name": boundary.name,
@@ -499,6 +572,40 @@ def _save_vision_pipeline_manifest(
     )
 
 
+def _preflight_vision_export(
+    gemma_model: torch.nn.Module,
+    qvision: torch.nn.Module,
+    profile: Gemma4StaticVisionProfile,
+    pixel_values: torch.Tensor,
+    pixel_position_ids: torch.Tensor,
+    *,
+    spatial_pooling: bool,
+    strict: bool,
+) -> None:
+    """Validate every actual frozen vision site before writing any artifact."""
+    if not isinstance(qvision, QuantGemma4VisionModel):
+        return
+    try:
+        module = build_gemma4_vision_prefill_export_module(
+            gemma_model,
+            pixel_position_ids=pixel_position_ids,
+            static_profile=profile,
+            spatial_pooling=spatial_pooling,
+        )
+        with torch.no_grad():
+            # FakeTensor tracing checks concrete channel extents without a real
+            # quadratic attention forward or recalibrating an observer.
+            torch.export.export(module, (pixel_values,), strict=strict)
+    except (RuntimeError, ValueError) as error:
+        if "channel extent" not in str(error):
+            raise
+        raise ValueError(
+            "Gemma4 vision export geometry does not match a frozen per-channel grid. "
+            "Use per-tensor or feature-axis observers for variable geometry, or "
+            "reprepare and recalibrate for this deployment geometry."
+        ) from error
+
+
 def _export_gemma4_vision_stages(
     *,
     gemma_model: torch.nn.Module,
@@ -513,12 +620,24 @@ def _export_gemma4_vision_stages(
     spatial_pooling: bool,
     strict: bool,
     compile_config: CompileConfigBase | None = None,
+    _preflighted: bool = False,
 ) -> None:
     """Export the selected Gemma4 static vision pipeline composition."""
     granularity = _normalize_vision_export_granularity(granularity)
     pixel_values, pixel_position_ids = profile.compact_inputs(
         pixel_values, pixel_position_ids
     )
+
+    if not _preflighted:
+        _preflight_vision_export(
+            gemma_model,
+            qvision,
+            profile,
+            pixel_values,
+            pixel_position_ids,
+            spatial_pooling=spatial_pooling,
+            strict=strict,
+        )
 
     if granularity == "monolithic":
         vision_prefill = build_gemma4_vision_prefill_export_module(
@@ -533,6 +652,33 @@ def _export_gemma4_vision_stages(
             output_dir / _circle_name("vision_prefill", artifact_tag),
             strict=strict,
             config=compile_config,
+        )
+        _save_vision_pipeline_manifest(
+            path=output_dir / "vision_pipeline.json",
+            profile=profile,
+            artifact_tag=artifact_tag,
+            granularity=granularity,
+            bundle=None,
+            stage_artifacts=[
+                {
+                    "id": "vision_prefill",
+                    "kind": "monolithic",
+                    "artifact": _circle_name("vision_prefill", artifact_tag),
+                    "inputs": [_tensor_manifest("pixel_values", pixel_values)],
+                    "outputs": [
+                        {
+                            "name": "visual_embeds",
+                            "shape": [profile.num_visual_tokens, text_hidden_size],
+                            "compute_dtype": str(pixel_values.dtype).removeprefix(
+                                "torch."
+                            ),
+                        }
+                    ],
+                }
+            ],
+            monolithic_artifact=_circle_name("vision_prefill", artifact_tag),
+            context_artifact=None,
+            quantized_export=artifact_tag == _QUANTIZED_ARTIFACT_TAG,
         )
         return
 
@@ -609,7 +755,7 @@ def _export_gemma4_vision_stages(
         }
     )
 
-    shared_context = _vision_shared_context(bundle)
+    shared_context_contracts = _vision_shared_input_contracts(bundle)
     encoder_stages: list[tuple[str, str, torch.nn.Module, dict[str, int]]]
     if granularity in {"encoder", "encoder_with_post"}:
         encoder_module = (
@@ -641,7 +787,6 @@ def _export_gemma4_vision_stages(
             encoder_stage,
             (
                 hidden_states,
-                bundle.attention_mask,
                 bundle.position_embeddings_cos,
                 bundle.position_embeddings_sin,
             ),
@@ -667,10 +812,7 @@ def _export_gemma4_vision_stages(
                             "torch."
                         ),
                     },
-                    *[
-                        _tensor_manifest(name, tensor)
-                        for name, tensor in shared_context
-                    ],
+                    *shared_context_contracts,
                 ],
                 "outputs": [
                     {
@@ -770,6 +912,7 @@ def _export_gemma4_vision_stages(
         stage_artifacts=stage_artifacts,
         monolithic_artifact=monolithic_artifact,
         context_artifact=context_artifact,
+        quantized_export=bundle.encoder.quantized,
     )
 
 
@@ -1359,6 +1502,7 @@ def export_gemma4_per_layer(
     max_seq_len: int,
     output_dir: str | Path,
     model_args: Mapping[str, Any],
+    vision_export_config: Mapping[str, Any] | None = None,
     prefill_decode: bool = True,
     strict: bool = False,
     vision_granularity: str = "layer",
@@ -1377,8 +1521,8 @@ def export_gemma4_per_layer(
     monolithic vision graph, a split patch/encoder-stack/pool/post-projection
     pipeline (``encoder``), patch plus combined encoder/pool/post-projection
     (``encoder_with_post``), per-layer encoder artifacts (``layer``, the default),
-    or monolithic plus per-layer artifacts (``both``). Split encoders share external mask and
-    RoPE inputs instead of embedding duplicate profile tensors.
+    or monolithic plus per-layer artifacts (``both``). Split encoders share only
+    external RoPE inputs instead of embedding duplicate profile tensors.
 
     When Per-Layer Embeddings are enabled (``hidden_size_per_layer_input > 0``)
     the exporter additionally emits:
@@ -1435,6 +1579,7 @@ def export_gemma4_per_layer(
     normalized_model_args = _normalize_model_args(
         model_args,
         max_seq_len=max_seq_len,
+        vision_export_config=vision_export_config,
     )
     output_dir = Path(output_dir)
     export_model, artifact_tag = _prepare_gemma4_export_model(
@@ -1475,12 +1620,13 @@ def export_gemma4_per_layer(
         )
 
     vision_profile = _resolve_vision_contract(
-        gemma_model=gemma_model,
         qvision=qvision,
         model_args=normalized_model_args,
         max_seq_len=max_seq_len,
     )
-    _validate_existing_vision_artifacts(output_dir, vision_profile)
+    _validate_existing_vision_artifacts(
+        output_dir, vision_profile, granularity=vision_granularity
+    )
     visual_start_idx = vision_profile.visual_start_idx
     num_visual_tokens = vision_profile.num_visual_tokens
 
@@ -1527,14 +1673,21 @@ def export_gemma4_per_layer(
                 )
             ple_suffix_start = boundary
 
+    pixel_values, pixel_position_ids = _make_vision_inputs(profile=vision_profile)
+    _preflight_vision_export(
+        gemma_model,
+        qvision,
+        vision_profile,
+        pixel_values,
+        pixel_position_ids,
+        spatial_pooling=spatial_pooling,
+        strict=strict,
+    )
     output_dir.mkdir(parents=True, exist_ok=True)
     # A partially rewritten directory must never advertise the previous bundle.
     (output_dir / "text_pipeline.json").unlink(missing_ok=True)
     (output_dir / "ple_pipeline.json").unlink(missing_ok=True)
     (output_dir / "vision_pipeline.json").unlink(missing_ok=True)
-    pixel_values, pixel_position_ids = _make_vision_inputs(
-        profile=vision_profile,
-    )
     vision_profile.save_manifest(output_dir / "vision_profile.json")
     _export_gemma4_vision_stages(
         gemma_model=gemma_model,
@@ -1549,6 +1702,7 @@ def export_gemma4_per_layer(
         spatial_pooling=spatial_pooling,
         strict=strict,
         compile_config=compile_config,
+        _preflighted=True,
     )
 
     # Dynamic-sequence QUANT export traces frozen fake-quant ops with
