@@ -284,9 +284,13 @@ class GPTQ:
         # for a 1-D tensor weight of length inp.shape[0] every token of row
         # r gets weight w[r]. Weights are raw multiplicative coefficients --
         # there is no implicit normalization -- and GPTQ's update is
-        # invariant to a uniform scale of H (damping is derived from
-        # mean(diag(H))), so callers need not renormalize. nsamples below
-        # keeps counting raw (unweighted) rows.
+        # invariant to a uniform scale of H as long as no dead columns
+        # exist: damping is derived from mean(diag(H)) and thus scales with
+        # H, but fasterquant() patches zero-diagonal dead columns with the
+        # absolute value 1 (which does not scale), so with dead columns a
+        # rescaled H changes the relative damping strength. Either way
+        # callers need not renormalize. nsamples below keeps counting raw
+        # (unweighted) rows.
         if weight is not None:
             inp = _apply_sample_weight(inp, weight)
         if len(inp.shape) == 2:

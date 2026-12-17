@@ -140,8 +140,12 @@ class GPTQConfig(BaseConfig):
     # weight w[r]). A bare 1-D tensor is accepted as the per-batch scalar
     # shorthand. Weights are raw multiplicative coefficients — there is no
     # implicit normalization — and GPTQ's update is invariant to a uniform
-    # scale of H (damping is derived from mean(diag(H))), so callers need
-    # not renormalize. The length must be >= the number of calibration
+    # scale of H as long as no dead columns exist: damping is derived from
+    # mean(diag(H)) and thus scales with H, but fasterquant() patches
+    # zero-diagonal dead columns with the absolute value 1 (which does not
+    # scale), so with dead columns a rescaled H changes the relative
+    # damping strength. Either way callers need not renormalize. The
+    # length must be >= the number of calibration
     # batches; this is checked when Hessian collection starts (the config
     # cannot know the batch count). None (the default) keeps the exact
     # unweighted behavior.
