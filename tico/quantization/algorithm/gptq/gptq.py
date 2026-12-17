@@ -204,15 +204,21 @@ class SampleWeightError(ValueError):
     """
 
 
-def _apply_sample_weight(inp: torch.Tensor, weight) -> torch.Tensor:
+def _apply_sample_weight(
+    inp: torch.Tensor, weight, acc_dtype: torch.dtype
+) -> torch.Tensor:
     """Return ``inp`` scaled so its outer product becomes ``w · x xᵀ``.
 
     The sqrt-multiply happens on the raw collector input, before the
     reshape/transpose that merges batch and sequence into rows, so a 1-D
     tensor weight broadcasts across all dims except dim 0 (every token of
-    row ``r`` gets weight ``w[r]``). A scalar ``1.0`` (and ``None``, handled
-    by the caller) short-circuits to the exact unweighted input so the
-    default path stays bit-identical.
+    row ``r`` gets weight ``w[r]``). ``inp`` is first promoted to
+    ``acc_dtype`` (the dtype of the accumulating Hessian) so the
+    sqrt-multiply cannot overflow low-precision (fp16/bf16) inputs whose
+    weighted contribution is representable in the accumulator. A scalar
+    ``1.0`` (and ``None``, handled by the caller) short-circuits to the
+    exact unweighted input — before any promotion — so the default path
+    stays bit-identical.
 
     Raises:
         SampleWeightError: If the weight is invalid for ``inp`` (not scalar
@@ -234,14 +240,16 @@ def _apply_sample_weight(inp: torch.Tensor, weight) -> torch.Tensor:
                     f"({weight.numel()}) must match the batch input's "
                     f"first dimension ({inp.shape[0]})"
                 )
-            # Compute sqrt where the weight lives (fp32) and only then cast
-            # to the input's dtype/device: sqrt at fp16/bf16 precision would
-            # lose accuracy for low-precision calibration paths. Only the
-            # non-default weighted path is affected.
+            # Promote inp to the accumulation dtype before the multiply so
+            # the sqrt-multiply cannot overflow fp16/bf16 inputs. Compute
+            # the sqrt in fp32 and cast to the accumulation dtype: sqrt at
+            # fp16/bf16 precision would lose accuracy. Only the non-default
+            # weighted path is affected.
+            inp = inp.to(acc_dtype)
             sqrt_w = (
                 weight.to(torch.float32)
                 .sqrt()
-                .to(device=inp.device, dtype=inp.dtype)
+                .to(device=inp.device, dtype=acc_dtype)
                 .view(-1, *([1] * (inp.dim() - 1)))
             )
             return inp * sqrt_w
@@ -252,9 +260,10 @@ def _apply_sample_weight(inp: torch.Tensor, weight) -> torch.Tensor:
         raise SampleWeightError(
             f"sample weight must be non-negative and finite. got {w}"
         )
-    # Scale inp (not H) by sqrt(w) in inp's dtype: (x·√w)(x·√w)ᵀ = w·x xᵀ,
+    # Scale inp (not H) by sqrt(w), promoting inp to the accumulation dtype
+    # first so fp16/bf16 inputs cannot overflow: (x·√w)(x·√w)ᵀ = w·x xᵀ,
     # which keeps the accumulated matrix positive semi-definite.
-    return inp * math.sqrt(w)
+    return inp.to(acc_dtype) * math.sqrt(w)
 
 
 class GPTQ:
@@ -292,7 +301,8 @@ class GPTQ:
         # callers need not renormalize. nsamples below keeps counting raw
         # (unweighted) rows.
         if weight is not None:
-            inp = _apply_sample_weight(inp, weight)
+            assert self.H is not None
+            inp = _apply_sample_weight(inp, weight, acc_dtype=self.H.dtype)
         if len(inp.shape) == 2:
             inp = inp.unsqueeze(0)
         tmp = inp.shape[0]

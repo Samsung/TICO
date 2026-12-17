@@ -184,7 +184,7 @@ class TestWeightedHessianCore(unittest.TestCase):
 
     def test_hand_computed_two_batches(self):
         # H == 2·x1x1ᵀ + 0.5·x2x2ᵀ. The sqrt-multiply is applied in the
-        # input dtype (fp32), the outer products accumulate in fp64
+        # accumulation dtype (fp32), the outer products accumulate in fp64
         # (inp.double()), and H is stored back in fp32; the tolerance below
         # comfortably covers that fp32-level rounding for O(1) inputs.
         torch.manual_seed(1)
@@ -236,6 +236,36 @@ class TestWeightedHessianCore(unittest.TestCase):
         H = g.H
         assert H is not None
         self.assertTrue(torch.allclose(H, expected.to(H.dtype), rtol=1e-5, atol=1e-5))
+
+    def test_fp16_scalar_weight_does_not_overflow(self):
+        # Regression: the sqrt-multiply must run in the accumulation dtype,
+        # not fp16 — 10000.0 * sqrt(100.0) = 100000 > fp16 max (65504)
+        # overflowed to inf before the fp64 conversion in add_batch, even
+        # though the Hessian contribution is representable.
+        torch.manual_seed(8)
+        g = GPTQ(torch.nn.Linear(1, 2, bias=False))
+        x = torch.full((1, 1), 10000.0, dtype=torch.float16)
+        g.add_batch(x, None, weight=100.0)
+        H = g.H
+        assert H is not None
+        self.assertTrue(torch.isfinite(H).all())
+        expected = 100.0 * (x.double().t() @ x.double())
+        self.assertTrue(torch.allclose(H, expected.to(H.dtype), rtol=1e-6))
+
+    def test_fp16_per_row_weight_does_not_overflow(self):
+        # Same overflow class for a per-row tensor weight: row 0 carries
+        # 10000.0 * sqrt(100.0) = 100000, which must not saturate in fp16.
+        torch.manual_seed(9)
+        g = GPTQ(torch.nn.Linear(2, 2, bias=False))
+        x = torch.tensor([[10000.0, 1.0], [5000.0, 1.0]], dtype=torch.float16)
+        w = torch.tensor([100.0, 4.0])
+        g.add_batch(x, None, weight=w)
+        H = g.H
+        assert H is not None
+        self.assertTrue(torch.isfinite(H).all())
+        weighted = x.double() * w.double().sqrt().unsqueeze(1)
+        expected = weighted.t() @ weighted
+        self.assertTrue(torch.allclose(H, expected.to(H.dtype), rtol=1e-6))
 
     def test_zero_weight_excludes_batch(self):
         torch.manual_seed(5)
