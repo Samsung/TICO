@@ -223,6 +223,13 @@ class GPTQConfig(BaseConfig):
                     "sample_weights must have a floating-point dtype when "
                     f"given as a tensor. got {sample_weights.dtype}"
                 )
+            if not bool(torch.isfinite(sample_weights).all()) or bool(
+                (sample_weights < 0).any()
+            ):
+                raise ValueError(
+                    "sample_weights entries must be non-negative and finite. "
+                    f"got {sample_weights}"
+                )
             return
         if not isinstance(sample_weights, (list, tuple)):
             raise TypeError(

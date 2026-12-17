@@ -98,6 +98,19 @@ class TestSampleWeightsConfig(unittest.TestCase):
         with self.assertRaises(ValueError):
             GPTQConfig(sample_weights=[float("inf")]).validate()
 
+    def test_rejects_negative_top_level_tensor(self):
+        # The bare 1-D tensor (per-batch scalar shorthand) must be validated
+        # like the list representation — a negative weight slipped through
+        # validate() before the value check was added.
+        with self.assertRaises(ValueError):
+            GPTQConfig(sample_weights=torch.tensor([1.0, -0.5])).validate()
+
+    def test_rejects_non_finite_top_level_tensor(self):
+        with self.assertRaises(ValueError):
+            GPTQConfig(sample_weights=torch.tensor([1.0, float("nan")])).validate()
+        with self.assertRaises(ValueError):
+            GPTQConfig(sample_weights=torch.tensor([1.0, float("inf")])).validate()
+
     def test_rejects_non_numeric_entry(self):
         with self.assertRaises(ValueError):
             GPTQConfig(sample_weights=[1.0, "0.5"]).validate()  # type: ignore[list-item]
