@@ -137,6 +137,33 @@ Gemma4 specific fields:
 their master switch (e.g. `quantize_vision_blocks=True` requires
 `quantize_vision=True`), and at least one stage must be enabled.
 
+Auto damping is opt-in and preserves the existing static behavior by default:
+
+| Field | Default | Description |
+|---|---|---|
+| `percdamp_mode` | `"static"` | `"static"` uses `percdamp` unchanged. `"auto"` derives per-layer starting damping from stage type, calibration volume, effective observations, and Hessian diagonal spread. |
+| `auto_percdamp_min` | `0.002` | Lower bound for auto-selected starting damping. |
+| `auto_percdamp_max` | `0.08` | Upper bound for auto-selected starting damping. |
+| `auto_percdamp_retry_max` | `0.5` | Retry ceiling when Cholesky factorization fails or looks unstable. Independent of `auto_percdamp_max`, so clamped layers can still be rescued. |
+| `auto_percdamp_ref_batches` | `0` | Reference calibration batch count. `0` uses the actual total for this run, so the batch factor primarily corrects reduced vision-stage coverage. |
+| `auto_percdamp_ref_observations` | `0` | Reference effective token/patch observations. `0` lets the recipe derive `sum(datasets n_samples) * calibration.seq_len`; programmatic fallback is `128 * 2048`. |
+
+For example, enable auto damping in a recipe GPTQ stage with:
+
+```yaml
+- name: gptq
+  enabled: true
+  weight_bits: 4
+  percdamp: 0.01
+  percdamp_mode: auto
+```
+
+The Gemma4 policy gives additional regularization to patch embedding and the
+multimodal embedder, accounts for different vision/text calibration coverage, and
+uses the vision-batch ratio for text layers. Auto mode may retry numerically
+unstable factorization with higher damping up to `auto_percdamp_retry_max`; it
+does not silently fall back to a pseudo-inverse.
+
 ### How to use Gemma4GPTQQuantizer
 
 ```python
