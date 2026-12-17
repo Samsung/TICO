@@ -51,10 +51,11 @@ from tico.quantization.wrapq.qscheme import QScheme
 from tico.quantization.wrapq.wrappers.ops.quant_concat import QuantConcat
 from tico.serialize.quant_param import QPARAM_KEY, QuantParam
 from tico.utils.errors import NotYetSupportedError
+from tico.utils.utils import quant_storage_dtype
 from tico.utils.validate_args_kwargs import CatArgs
 
 _QUANTIZE = torch.ops.quantized_decomposed.quantize_per_tensor.default
-_LIMITS = {"uint8": (0, 255), "int16": (-32768, 32767)}
+_LIMITS = {"uint4": (0, 15), "uint8": (0, 255), "int16": (-32768, 32767)}
 
 
 def _qp(dtype: str, scale: float, zero_point: int) -> QuantParam:
@@ -130,6 +131,7 @@ class ConcatDomainLegalizationPassTest(unittest.TestCase):
     def _assert_quantize(self, node, source, destination: QuantParam) -> None:
         self.assertEqual(node.target, _QUANTIZE)
         minimum, maximum = _LIMITS[destination.dtype]
+        dtype = quant_storage_dtype(destination.dtype)
         assert destination.scale is not None and destination.zero_point is not None
         self.assertEqual(
             node.args,
@@ -139,13 +141,13 @@ class ConcatDomainLegalizationPassTest(unittest.TestCase):
                 destination.zero_point[0],
                 minimum,
                 maximum,
-                getattr(torch, destination.dtype),
+                dtype,
             ),
         )
         self.assertEqual(node.meta[QPARAM_KEY], destination)
         self.assertIsNot(node.meta[QPARAM_KEY], destination)
         self.assertEqual(node.meta["val"].shape, source.meta["val"].shape)
-        self.assertEqual(node.meta["val"].dtype, getattr(torch, destination.dtype))
+        self.assertEqual(node.meta["val"].dtype, dtype)
 
     def _assert_stable(self, exported) -> None:
         nodes = list(exported.graph.nodes)
@@ -237,6 +239,7 @@ class ConcatDomainLegalizationPassTest(unittest.TestCase):
             "uint8 grid": (_qp("uint8", 0.125, 128), _qp("uint8", 0.25, 64)),
             "int16 to uint8": (_qp("int16", 2**-9, 0), _qp("uint8", 0.25, 64)),
             "uint8 to int16": (_qp("uint8", 0.125, 128), _qp("int16", 2**-9, 0)),
+            "uint4 grid": (_qp("uint4", 0.25, 3), _qp("uint4", 0.5, 1)),
         }
         for name, (shared, output) in cases.items():
             with self.subTest(case=name):
@@ -259,6 +262,22 @@ class ConcatDomainLegalizationPassTest(unittest.TestCase):
                     1,
                 )
                 self._assert_stable(exported)
+
+    def test_uint4_requantize_before_concat_preserves_uint8_source(self) -> None:
+        uint4 = _qp("uint4", 0.25, 3)
+        uint8 = _qp("uint8", 0.25, 3)
+        exported, cat, (past, fresh) = self._prepare(
+            WidthConcatModule(), (uint4, uint8), uint4
+        )
+
+        InsertQuantizeOnDtypeMismatch().call(exported)
+
+        first, quantize = cat.args[0]
+        self.assertIs(first, past)
+        self._assert_quantize(quantize, fresh, uint4)
+        self.assertEqual(quantize.meta["val"].dtype, torch.uint8)
+        self.assertEqual(fresh.meta[QPARAM_KEY], uint8)
+        self._assert_stable(exported)
 
     def test_repeated_operand_reuses_one_conversion_and_keeps_other_uses(self) -> None:
         lhs, rhs = _qp("uint8", 0.125, 128), _qp("uint8", 0.0625, 96)
@@ -286,16 +305,21 @@ class ConcatDomainLegalizationPassTest(unittest.TestCase):
         self._assert_stable(exported)
 
     def test_unsupported_granularity_is_rejected_explicitly(self) -> None:
-        per_channel = QuantParam(
-            scale=[0.125, 0.25], zero_point=[0, 0], quantized_dimension=0, dtype="uint8"
-        )
-        exported, _, _ = self._prepare(
-            WidthConcatModule(),
-            (per_channel, _qp("uint8", 0.125, 128)),
-            _qp("uint8", 0.125, 128),
-        )
-        with self.assertRaisesRegex(NotYetSupportedError, "per-tensor affine"):
-            InsertQuantizeOnDtypeMismatch().call(exported)
+        for dtype in ("uint8", "uint4"):
+            with self.subTest(dtype=dtype):
+                per_channel = QuantParam(
+                    scale=[0.125, 0.25],
+                    zero_point=[0, 0],
+                    quantized_dimension=0,
+                    dtype=dtype,
+                )
+                exported, _, _ = self._prepare(
+                    WidthConcatModule(),
+                    (per_channel, _qp("uint8", 0.125, 128)),
+                    _qp("uint8", 0.125, 128),
+                )
+                with self.assertRaisesRegex(NotYetSupportedError, "per-tensor affine"):
+                    InsertQuantizeOnDtypeMismatch().call(exported)
 
     def test_propagation_preserves_established_domains_for_every_direction(
         self,

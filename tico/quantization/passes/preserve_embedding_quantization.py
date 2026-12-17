@@ -23,6 +23,7 @@ from torch.export import ExportedProgram
 from tico.serialize.quant_param import QPARAM_KEY, QuantParam
 from tico.utils.graph import create_node
 from tico.utils.passes import PassBase, PassResult
+from tico.utils.utils import quant_storage_dtype
 from tico.utils.validate_args_kwargs import (
     DequantizePerTensorArgs,
     LinearArgs,
@@ -163,7 +164,7 @@ def _restore_integer_fc_layouts(
         layout.meta.pop(FLOAT_EMBEDDING, None)
         layout.meta[QPARAM_KEY] = copy.deepcopy(integer_input.meta[QPARAM_KEY])
         layout.meta["val"] = torch.empty_like(
-            node.meta["val"], dtype=getattr(torch, layout.meta[QPARAM_KEY].dtype)
+            node.meta["val"], dtype=quant_storage_dtype(layout.meta[QPARAM_KEY].dtype)
         )
         integer_layouts[node] = layout
         return layout

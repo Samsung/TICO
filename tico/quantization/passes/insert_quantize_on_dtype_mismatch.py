@@ -31,7 +31,7 @@ from tico.utils.errors import NotYetSupportedError
 from tico.utils.graph import create_node
 from tico.utils.passes import PassBase, PassResult
 from tico.utils.trace_decorators import trace_graph_diff_on_pass
-from tico.utils.utils import quant_min_max
+from tico.utils.utils import quant_min_max, quant_storage_dtype
 from tico.utils.validate_args_kwargs import (
     AddTensorArgs,
     BmmArgs,
@@ -105,7 +105,7 @@ def _insert_quantize_op_before(node, inp):
     scale = qparam.scale[0]
     zerop = qparam.zero_point[0]
     min_, max_ = quant_min_max(qparam.dtype)
-    dtype = getattr(torch, qparam.dtype)
+    dtype = quant_storage_dtype(qparam.dtype)
 
     with graph.inserting_before(node):
         q_args = (inp, scale, zerop, min_, max_, dtype)
@@ -134,7 +134,7 @@ def _insert_quantize_op_after(node):
     scale = qparam.scale[0]
     zerop = qparam.zero_point[0]
     min_, max_ = quant_min_max(qparam.dtype)
-    dtype = getattr(torch, qparam.dtype)
+    dtype = quant_storage_dtype(qparam.dtype)
     with graph.inserting_after(node):
         q_args = (node, scale, zerop, min_, max_, dtype)
         quantize = create_node(
@@ -319,7 +319,7 @@ def _cat_handler(node, logger):
         return
 
     if any(
-        qparam.dtype not in ("uint8", "int16")
+        qparam.dtype not in ("uint8", "int16", "uint4")
         or qparam.quantized_dimension is not None
         or len(qparam.scale) != 1
         or len(qparam.zero_point) != 1
@@ -329,7 +329,7 @@ def _cat_handler(node, logger):
             f"Unsupported distinct-domain concat {node.name}: "
             f"inputs={[qparam_dtype(x) for x in tensors]}, "
             f"output={destination.dtype}. "
-            "Only per-tensor affine uint8/int16 qparams are supported."
+            "Only per-tensor affine uint8/int16/uint4 qparams are supported."
         )
 
     first = sources[0]
