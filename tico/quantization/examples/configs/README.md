@@ -188,6 +188,25 @@ Rules:
   matter.
 - Dataset-specific logic belongs in `recipes/data/`, not in config parsing.
 
+### Gemma4 optional calibration image geometry
+
+Calibration uses native HF preprocessing by default, independently of
+`export.vision.profile`. To resize calibration images explicitly:
+
+```yaml
+calibration:
+  image_height: 576
+  image_width: 1056
+```
+
+Both values must be positive integers. This setting is applied before every
+algorithm stage through the common RGB/PIL helper, with exception-safe restoration
+of adaptive processor resizing. Pixel normalization, patchification, processor
+budgets and placeholder insertion remain in HF. It changes the calibration
+sample distribution, so record it when comparing quantization results. It does
+not change eager benchmark images. Legacy explicit `model_args.vision` image
+height/width remains an applied fallback; conflicting pairs reject.
+
 ### Text window format in mixed VLM calibration
 
 Text-only entries of `calibration.datasets` (for example `wikitext2`) are random
@@ -411,26 +430,37 @@ model_args:
     spatial_merge_size: 2
 ```
 
-Gemma4 E2B/E4B static image-text example:
+Gemma4 E2B/E4B uses universal compact vision with native HF preprocessing.
+Deployment geometry belongs under `export.vision`, independently of eager inputs:
 
 ```yaml
 model_args:
   vision:
-    profile: gemma4_66x36_264
     validate_static_layout: false
+export:
+  vision:
+    profile: gemma4_66x36_264
 ```
 
-This profile selects a 1056x576 image, 2520 padded patches, and 264 visual
-tokens for either variant. The legacy `e2b_66x36_264` profile and existing
-default remain accepted with identical geometry and position IDs. Explicit
-`image_height`, `image_width`, `num_visual_tokens`, and `visual_start_idx`
-settings remain available; existing E2B evaluation examples retain theirs.
+This profile exports a 1056 × 576 image, 2376 compact patches and 264 visual
+tokens. It leaves HF's 2520-patch capacity and native image/video resizing
+unchanged. `e2b_66x36_264` remains the equivalent historical default name;
+`e2b_57x42_266` exports another geometry from the same compatible checkpoint.
+The profile does not select a checkpoint execution mode or force calibration or
+benchmark preprocessing. Old `model_args.vision.profile` is rejected with
+instructions to move the value to `export.vision.profile`.
+
+Optional calibration geometry uses `calibration.image_height/image_width`.
+Legacy explicit `model_args.vision.image_height/image_width` still applies as a
+calibration fallback; conflicting old/new dimensions reject. Independent
+LLaVA-Bench image resize settings are benchmark policy, not deployment profile
+requirements. See the [compact vision contract](../../recipes/export/gemma4_artifacts.md#compact-static-vision-inputs).
 
 Rules:
 
 - Keep generic quantization parameters under `pipeline`, not `model_args`.
-- Set both Gemma4 `image_height` and `image_width` when forcing a static
-  calibration image size; setting only one is invalid.
+- Set both Gemma4 `calibration.image_height` and `image_width` for optional
+  calibration resizing; omit both for native HF preprocessing.
 - Enable Gemma4 `validate_static_layout` only for calibration inputs whose image
   placeholders follow the deployment layout.
 - Document any new model-family-specific fields in this README.
@@ -1186,6 +1216,9 @@ Rules:
   and [generation CLI](../README.md#generate-from-a-llama-circle-bundle).
 - Qwen3-VL Circle export requires `model_args.profile: npu_export`, and its
   fixed vision grid/start/merge values must match the wrapped checkpoint.
+- Gemma4 `export.vision.profile` selects deployment geometry only. Compatible
+  checkpoints support multiple profiles in separate output directories; frozen
+  token-axis grids can constrain geometry reuse.
 - Gemma4 `export.vision.granularity` accepts `monolithic`, `encoder`,
   `encoder_with_post`, `layer`, or `both`. `encoder` exports the complete vision
   pipeline as patch embedder, whole encoder stack, pooler, and post projection.
@@ -1194,7 +1227,7 @@ Rules:
   Circle files). Select it with
   `--set export.vision.granularity=encoder_with_post`. `layer` splits each encoder
   layer instead; `both` retains monolithic plus layer export. The API default
-  is `monolithic`, while the E2B/E4B export presets keep `both`. Select the
+  and the E2B/E4B export presets use `layer`. Select the
   four-stage form with `--set export.vision.granularity=encoder`; see the
   [vision artifact contract](../../recipes/export/gemma4_artifacts.md#circle_layers-vision-pipeline).
 
@@ -1225,6 +1258,7 @@ fields under `debug.static_gemma4_runtime`:
 |---|---|---|
 | `last_token_only_prefill` | `false` | Finish a supported terminal shared-KV decoder suffix with one query at the final valid prompt position. All normal decode layers still execute. Must be a boolean. |
 | `ple_prefill_split` | `false` | Also compute PLE only for full-sequence prefix layers and the suffix final valid token. Requires `last_token_only_prefill: true`; uses range-aware model-backed lookup. Export uses the same `export.ple_prefill_split` flag with `prefill_decode: true` and `.pt` lookup. |
+| `finalize_compatibility` | `null` | Omitted wrapper-backed policy resolves to `strict`. `approximate` permits only SDPA prefill to unrolled finalize in the trailing shared-KV consumer suffix. Saved stages inherit the manifest policy when omitted and reject an explicit conflicting policy. Does not enable either prefill option. |
 | `decode_kv_policy` | `null` | Model-backed default is `compact_sliding_v1`; saved stages select their recorded policy. An explicit `compact_sliding_v1` or `full_capacity_v1` must match a loaded bundle. Export uses `export.decode_kv_policy`, default `compact_sliding_v1`. |
 | `text_artifacts` | `null` | Optional directory containing `text_pipeline.json` and matching decoder/LM-head Circle stages; selects CPU reference execution. Requires re-export for legacy directories lacking the manifest. |
 
@@ -1243,6 +1277,58 @@ quantized text stages require matching calibrated frontend inputs; the inspector
 default frontend is floating point. See the
 [artifact contract and commands](../../recipes/export/gemma4_artifacts.md#last-token-only-generation-prefill)
 for alias reuse, supported observer policies, comparison, and export instructions.
+
+`export.ple_prefill_split` defaults to `false`. Enable it with
+`export.ple_embedding_format: pt` (or an `auto` table exceeding the existing
+Circle size threshold) to replace full prefill PLE projection with prefix/suffix
+artifacts. Circle lookup retains its all-layer ABI and is rejected for split PLE.
+`export.prefill_decode: false` cannot be combined with this option. Models without
+PLE or an eligible suffix keep their existing export.
+
+`export.finalize_compatibility` accepts only `strict` (default) or `approximate`;
+unknown strings, booleans, numbers, and `null` reject with a diagnostic.
+It is separate from the boolean `export.strict` tracing option. The approximate
+policy permits SDPA prefill to reuse existing unrolled decode artifacts for the
+trailing shared-KV finalize suffix; all structural, cache, tensor, observer,
+quantization and PLE restrictions remain active. Other layout mismatches reject.
+Enable the deployment configuration explicitly:
+
+```yaml
+model_args:
+  attention:
+    layout: unrolled
+    prefill_layout: sdpa
+export:
+  prefill_decode: true
+  finalize_compatibility: approximate
+  ple_prefill_split: true
+  ple_embedding_format: pt
+```
+
+To execute that finalize path, independently enable runtime options:
+
+```yaml
+debug:
+  static_gemma4_runtime:
+    last_token_only_prefill: true
+    ple_prefill_split: true
+    finalize_compatibility: approximate
+```
+
+For wrapper-backed evaluation, supply a wrapper with the intended attention
+layouts; the compatibility option does not change those layouts. For saved
+pipelines, the manifest is authoritative: leave the runtime policy omitted
+(or `null`) to inherit it, or explicitly select the same policy. A runtime
+`approximate` setting cannot override a strict saved pipeline.
+
+The policy is recorded in the export configuration. Approximate-policy exports
+use text manifest schema 4; strict exports keep schema 2/3 as appropriate and
+legacy schema 1/2/3 always means strict. `finalize_is_approximate` records an actual
+permitted substitution, so matching layouts or no shared suffix still report
+false. Approximation is not a numerical equivalence or accuracy-validation claim.
+Independently evaluate deployment accuracy on the intended hardware and
+checkpoint. See the
+[compatibility policy reference](../../recipes/export/gemma4_artifacts.md#finalize-compatibility-policy).
 
 ## Adding a new config preset
 
@@ -1270,10 +1356,3 @@ Before committing a config:
 - Expensive evaluation/export is disabled unless the config is explicitly a
   benchmark/export preset.
 - A minimal smoke command has been tested.
-
-`export.ple_prefill_split` defaults to `false`. Enable it with
-`export.ple_embedding_format: pt` (or an `auto` table exceeding the existing
-Circle size threshold) to replace full prefill PLE projection with prefix/suffix
-artifacts. Circle lookup retains its all-layer ABI and is rejected for split PLE.
-`export.prefill_decode: false` cannot be combined with this option. Models without
-PLE or an eligible suffix keep their existing export.

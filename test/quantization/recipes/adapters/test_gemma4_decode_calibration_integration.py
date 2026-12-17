@@ -17,7 +17,7 @@
 import io
 import unittest
 from contextlib import ExitStack
-from typing import Any
+from typing import Any, cast
 from unittest import mock
 
 import torch
@@ -43,6 +43,13 @@ from tico.quantization.wrapq.mode import Mode
 from tico.quantization.wrapq.wrappers.gemma4.quant_for_conditional_generation import (
     QuantGemma4ForConditionalGeneration,
 )
+from tico.quantization.wrapq.wrappers.gemma4.quant_model import QuantGemma4Model
+from tico.quantization.wrapq.wrappers.gemma4.quant_vision_model import (
+    QuantGemma4VisionModel,
+)
+from tico.quantization.wrapq.wrappers.gemma4.static_vision_profile import (
+    Gemma4StaticVisionProfile,
+)
 
 
 @unittest.skipUnless(
@@ -52,7 +59,12 @@ class TestGemma4DecodeCalibrationIntegration(unittest.TestCase):
     """Exercise prepared forward, PLE, shared KV and vision without model downloads."""
 
     def _make_prepared_model(
-        self, *, max_seq=16, mixed_attention=False, shared_kv=True
+        self,
+        *,
+        max_seq=16,
+        mixed_attention=False,
+        shared_kv=True,
+        geometry: Gemma4StaticVisionProfile | None = None,
     ):
         from transformers.models.gemma4.configuration_gemma4 import Gemma4Config
         from transformers.models.gemma4.modeling_gemma4 import (
@@ -87,16 +99,110 @@ class TestGemma4DecodeCalibrationIntegration(unittest.TestCase):
                 "audio_token_id": 130,
             }
         )
+        vision_args: dict[str, Any] = {"num_visual_tokens": 4}
+        if geometry is not None:
+            vision_args = {}
         model = Gemma4ForConditionalGeneration(config).eval()
+        if geometry is not None:
+            with torch.no_grad():
+                model.model.vision_tower.std_bias.zero_()
+                model.model.vision_tower.std_scale.fill_(1)
         qcfg = PTQConfig(
             model_args={
                 "text": {"max_seq": max_seq},
-                "vision": {"num_visual_tokens": 4},
+                "vision": vision_args,
             }
         )
         prepared = prepare(model, qcfg)
         self.assertIsInstance(prepared.wrapped, QuantGemma4ForConditionalGeneration)
         return model, prepared
+
+    def test_mixed_image_text_calibration_uses_compact_vision_with_two_cached_decodes(
+        self,
+    ):
+        """Processor padding never reaches vision layers across prefill/decode replay."""
+        rng = torch.get_rng_state()
+        self.addCleanup(torch.set_rng_state, rng)
+        profile = Gemma4StaticVisionProfile(
+            name="custom",
+            visual_start_idx=1,
+            num_visual_tokens=4,
+            max_soft_tokens=5,
+            patch_grid_height=4,
+            patch_grid_width=4,
+            patch_size=4,
+            pooling_kernel_size=2,
+        )
+        model, prepared = self._make_prepared_model(geometry=profile)
+        top = cast(QuantGemma4ForConditionalGeneration, prepared.wrapped)
+        owner = cast(QuantGemma4Model, top.model.wrapped)
+        assert owner.vision_tower is not None
+        vision = cast(QuantGemma4VisionModel, owner.vision_tower.wrapped)
+        image_ids = torch.tensor([[2, 128, 128, 128, 128, 20, 21]])
+        image = {
+            "input_ids": image_ids,
+            "attention_mask": torch.ones_like(image_ids),
+            "pixel_values": torch.rand(
+                1, profile.num_patches, profile.patch_vector_size
+            ),
+            "image_position_ids": profile.build_image_position_ids(),
+        }
+        text_ids = torch.tensor([[2, 20, 21, 22, 23]])
+        text = {"input_ids": text_ids, "attention_mask": torch.ones_like(text_ids)}
+        adapter = Gemma4Adapter()
+        ctx = RecipeContext(
+            cfg={
+                "calibration": {"seq_len": 16, "decode_steps": 2},
+                "pipeline": [{"name": "ptq"}],
+                "runtime": {"show_progress": False},
+            },
+            adapter=adapter,
+            model=model,
+            calibration_inputs=[image, text],
+        )
+        lengths: list[int] = []
+        calls: list[tuple[int, bool, int]] = []
+
+        def before_forward(_module, _args, kwargs):
+            calls.append(
+                (
+                    kwargs["input_ids"].shape[1],
+                    kwargs.get("pixel_values") is not None,
+                    (
+                        0
+                        if kwargs.get("past_key_values") is None
+                        else int(kwargs["past_key_values"].get_seq_length())
+                    ),
+                )
+            )
+
+        handles = [
+            prepared.register_forward_pre_hook(before_forward, with_kwargs=True),
+            vision.encoder.register_forward_pre_hook(
+                lambda _module, _args, kwargs: lengths.append(
+                    kwargs["inputs_embeds"].shape[1]
+                ),
+                with_kwargs=True,
+            ),
+        ]
+        for handle in handles:
+            self.addCleanup(handle.remove)
+        adapter.calibrate_prepared_model(ctx, prepared, {"name": "ptq"})
+        self.assertEqual(lengths, [profile.graph_num_patches])
+        self.assertEqual(
+            calls,
+            [
+                (7, True, 0),
+                (1, False, 7),
+                (1, False, 8),
+                (5, False, 0),
+                (1, False, 5),
+                (1, False, 6),
+            ],
+        )
+        self.assertEqual(image["pixel_values"].shape[1], profile.num_patches)
+        self.assertEqual(text["input_ids"].shape[1], 5)
+        convert(prepared)
 
     def _calibrate_and_record(self, *, with_image, padded=False):
         model, prepared = self._make_prepared_model()

@@ -2,6 +2,7 @@ debug:
   static_gemma4_runtime:
     model: google/gemma-4-e2b-it
     last_token_only_prefill: false
+    finalize_compatibility: null  # Wrapper: strict; saved stages: inherit manifest policy.
     ple_prefill_split: false  # Requires last_token_only_prefill=true.
     text_artifacts: null  # Optional directory with text_pipeline.json + Circle stages.
     decode_kv_policy: null  # Model: compact; saved stages: recorded bundle policy.

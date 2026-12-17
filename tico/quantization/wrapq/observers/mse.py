@@ -24,7 +24,6 @@ import torch
 from tico.quantization.wrapq.dtypes import DType, UINT8
 from tico.quantization.wrapq.observers.affine_base import AffineObserverBase
 from tico.quantization.wrapq.qscheme import QScheme
-from tico.quantization.wrapq.utils.reduce_utils import channelwise_minmax
 
 # Guards the base-scale division for constant calibration batches. Candidate
 # grids are scored through ``AffineObserverBase._derive_grid``, which applies
@@ -165,10 +164,7 @@ class MSEObserver(AffineObserverBase):
         Args:
             x: Nonempty calibration tensor supplied by ``collect()``.
         """
-        if self.channel_axis is None:
-            curr_min, curr_max = x.min(), x.max()
-        else:
-            curr_min, curr_max = channelwise_minmax(x, self.channel_axis)
+        curr_min, curr_max = self._reduce_minmax(x)
         self.min_val = torch.minimum(self.min_val, curr_min)
         self.max_val = torch.maximum(self.max_val, curr_max)
 

@@ -106,12 +106,13 @@ class QuantLayerNormPrecisionTest(unittest.TestCase):
                 wrapped.freeze_qparams()
             torch.testing.assert_close(wrapped(x), expected, rtol=0, atol=0)
 
-        # Keep the arithmetic observers active while isolating this invariant
-        # from low-precision all-zero parameter/output quantization grids.
+        # Active quantization prepares the already-half source with FP32 range
+        # buffers; moving the observers themselves to half would select FP16
+        # storage and underflow their all-zero scale floors.
         active = QuantLayerNorm(
             copy.deepcopy(fp),
             qcfg=PTQConfig(weight=no_quant(), overrides={"act_out": no_quant()}),
-        ).half()
+        )
         active.enable_calibration()
         active(x)
         active.freeze_qparams()

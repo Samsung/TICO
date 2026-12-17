@@ -445,7 +445,7 @@ class TestQuantGemma4VisionPooler(unittest.TestCase):
         self.assertEqual(adapter.wrapped.pool_weights.dtype, torch.float32)
 
     def test_profile_exports_preserve_source_and_previous_adapters(self):
-        """Two static profiles own separate constant grids, including failures."""
+        """Distinct pooling matrices reuse frozen grids without mutating their source."""
         q_pooler = QuantGemma4VisionPooler(_make_pooler()).eval()
         q_pooler.enable_calibration()
         inputs = self._sample_inputs()
@@ -463,8 +463,15 @@ class TestQuantGemma4VisionPooler(unittest.TestCase):
             output_length=16, pixel_position_ids=inputs["pixel_position_ids"]
         )
         second_grid = second.wrapped.obs_pool_weight.require_frozen()
-        assert first_grid.scale is not None and second_grid.scale is not None
-        self.assertFalse(torch.equal(first_grid.scale, second_grid.scale))
+        source_grid = q_pooler.obs_pool_weight.require_frozen()
+        self.assertNotEqual(
+            first.wrapped.pool_weights.shape, second.wrapped.pool_weights.shape
+        )
+        for grid in (first_grid, second_grid):
+            assert grid.scale is not None and source_grid.scale is not None
+            assert grid.zero_point is not None and source_grid.zero_point is not None
+            self.assertTrue(torch.equal(grid.scale, source_grid.scale))
+            self.assertTrue(torch.equal(grid.zero_point, source_grid.zero_point))
         self.assertEqual(second.num_valid_outputs, 16)
         with torch.no_grad():
             self.assertTrue(torch.equal(first_output, first(inputs["hidden_states"])))

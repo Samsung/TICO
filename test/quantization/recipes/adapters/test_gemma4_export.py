@@ -24,11 +24,14 @@ install_optional_dependency_stubs()
 import tempfile
 import unittest
 from pathlib import Path
+from typing import Any, cast
 from unittest.mock import patch
 
 import tico.quantization.recipes.adapters.gemma4 as gemma4_mod
 from tico.quantization.recipes.adapters.gemma4 import Gemma4Adapter
+from tico.quantization.recipes.config import load_recipe_config, save_effective_config
 from tico.quantization.recipes.context import RecipeContext
+from tico.quantization.recipes.export.gemma4 import export_gemma4_per_layer
 
 
 class TestGemma4AdapterExport(unittest.TestCase):
@@ -80,6 +83,84 @@ class TestGemma4AdapterExport(unittest.TestCase):
             adapter.export(ctx)
 
         save_checkpoint.assert_not_called()
+
+    def test_finalize_policy_routes_through_recipe_export_and_saved_config(self):
+        """CLI-style overrides reach the exporter and remain reproducible."""
+        adapter = Gemma4Adapter()
+        for requested in (None, "strict", "approximate"):
+            with self.subTest(policy=requested), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                source = root / "recipe.yaml"
+                source.write_text(
+                    "export:\n  enabled: true\n  artifacts: [circle_per_layer]\n"
+                    "  max_seq_len: 10\n  prefill_decode: true\n",
+                    encoding="utf-8",
+                )
+                overrides = (
+                    []
+                    if requested is None
+                    else [f"export.finalize_compatibility={requested}"]
+                )
+                cfg = load_recipe_config(source, overrides=overrides)
+                cfg["export"]["output_dir"] = str(root)
+                ctx = RecipeContext(cfg=cfg, adapter=adapter, model=object())
+                with patch.object(gemma4_mod, "export_gemma4_per_layer") as export:
+                    adapter.export(ctx)
+                kwargs = export.call_args.kwargs
+                self.assertEqual(
+                    kwargs["finalize_compatibility"], requested or "strict"
+                )
+                self.assertTrue(kwargs["prefill_decode"])
+                self.assertFalse(kwargs["ple_prefill_split"])
+                effective = root / "effective_export_config.yaml"
+                save_effective_config(effective, cfg)
+                saved = load_recipe_config(effective)
+                self.assertEqual(
+                    saved["export"]["finalize_compatibility"],
+                    requested or "strict",
+                )
+
+    def test_finalize_policy_rejects_invalid_recipe_values_before_export(self):
+        """Invalid types cannot be coerced into approximate permission."""
+        adapter = Gemma4Adapter()
+        invalid_values: tuple[object, ...] = (
+            None,
+            True,
+            1,
+            [],
+            {},
+            "",
+            "auto",
+            "Approximate",
+        )
+        for value in invalid_values:
+            with self.subTest(value=value):
+                ctx = RecipeContext(
+                    cfg={
+                        "export": {
+                            "enabled": True,
+                            "artifacts": ["circle_per_layer"],
+                            "finalize_compatibility": value,
+                        }
+                    },
+                    adapter=adapter,
+                    model=object(),
+                )
+                error = ValueError if isinstance(value, str) else TypeError
+                with (
+                    patch.object(gemma4_mod, "export_gemma4_per_layer") as export,
+                    self.assertRaisesRegex(error, "export.finalize_compatibility"),
+                ):
+                    adapter.export(ctx)
+                export.assert_not_called()
+                with self.assertRaisesRegex(error, "export.finalize_compatibility"):
+                    export_gemma4_per_layer(
+                        q_model=cast(Any, object()),
+                        max_seq_len=10,
+                        output_dir="unused",
+                        model_args={},
+                        finalize_compatibility=cast(Any, value),
+                    )
 
 
 if __name__ == "__main__":

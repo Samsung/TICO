@@ -22,12 +22,16 @@ from typing import cast
 from unittest import mock
 
 import torch
+from tico.quantization.config.ptq import PTQConfig
+from tico.quantization.config.specs import affine
 
 from tico.quantization.recipes.debug.export_regression import _state_contract
+from tico.quantization.wrapq.dtypes import DType
 from tico.quantization.wrapq.lifecycle import freeze_qparams, validate_frozen_model
 from tico.quantization.wrapq.observers.affine_base import AffineObserverBase
 from tico.quantization.wrapq.observers.base import ObserverBase
 from tico.quantization.wrapq.observers.minmax import MinMaxObserver
+from tico.quantization.wrapq.qscheme import QScheme
 from tico.quantization.wrapq.wrappers.gemma4.quant_vision_model import (
     QuantGemma4VisionModel,
 )
@@ -118,6 +122,7 @@ class TestPoolerExportOwnership(unittest.TestCase):
             "obs_pool_out",
             "obs_root_hidden_size",
             "obs_pool_matmul_out",
+            "obs_pool_weight",
         ):
             with self.subTest(site=name):
                 self.assertEqual(
@@ -194,7 +199,8 @@ class TestPoolerExportOwnership(unittest.TestCase):
         validate_frozen_model(restored)
         self.assertEqual(before, _state_contract(restored))
         with torch.no_grad():
-            actual = restored.forward_export(values).last_hidden_state
+            restored_adapter = restored.as_export_module(pixel_position_ids=positions)
+            actual = restored_adapter(values).last_hidden_state
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
         restored.freeze_qparams()
         self.assertEqual(before, _state_contract(restored))
@@ -221,9 +227,7 @@ class TestPoolerExportOwnership(unittest.TestCase):
         first_grid = first.wrapped.obs_pool_weight.require_frozen()
         second_grid = second.wrapped.obs_pool_weight.require_frozen()
         assert first_grid.scale is not None and second_grid.scale is not None
-        torch.testing.assert_close(
-            second_grid.scale, first_grid.scale * 4, rtol=0, atol=0
-        )
+        torch.testing.assert_close(second_grid.scale, first_grid.scale, rtol=0, atol=0)
         with self.assertRaisesRegex(ValueError, "Cannot pool"):
             source.as_export_module(output_length=3, pixel_position_ids=positions)
         self.assertEqual(source_before, _state_contract(source))
@@ -239,6 +243,77 @@ class TestPoolerExportOwnership(unittest.TestCase):
         self.assertEqual(source_before, _state_contract(source))
         self.assertEqual(first_before, _state_contract(first.wrapped))
         self.assertEqual(second_before, _state_contract(second.wrapped))
+
+    def test_token_axis_pool_weight_rejects_geometry_change_without_qparam_replacement(
+        self,
+    ):
+        positions = _vision_position_ids(1, 16)
+        smaller = _vision_position_ids(1, 4)
+        for axis in (1, 2):
+            qcfg = PTQConfig()
+            qcfg.set_override(
+                "pool_weight",
+                affine(
+                    DType.int(16), qscheme=QScheme.PER_CHANNEL_SYMM, channel_axis=axis
+                ),
+            )
+            pooler = QuantGemma4VisionPooler(_make_pooler(), qcfg=qcfg).eval()
+            pooler.enable_calibration()
+            with torch.no_grad():
+                pooler(
+                    torch.randn(1, 16, 32),
+                    positions,
+                    torch.zeros(1, 16, dtype=torch.bool),
+                    4,
+                )
+            pooler.freeze_qparams()
+            before = _state_contract(pooler)
+            with self.assertRaisesRegex(
+                ValueError, "frozen per-channel extent.*per-tensor"
+            ):
+                pooler.as_export_module(output_length=1, pixel_position_ids=smaller)
+            self.assertEqual(_state_contract(pooler), before)
+            same = pooler.as_export_module(
+                output_length=4, pixel_position_ids=positions
+            )
+            self.assertEqual(
+                _state_contract(same.wrapped)["observers"]["obs_pool_weight"][
+                    "snapshot"
+                ],
+                before["observers"]["obs_pool_weight"]["snapshot"],
+            )
+
+    def test_per_tensor_pool_weight_reuses_exact_checkpoint_qparams_across_geometry(
+        self,
+    ):
+        model, _values, positions = _frozen_vision_model()
+        pooler = model.pooler.wrapped
+        before = _state_contract(pooler)
+        with mock.patch.object(
+            pooler.obs_pool_weight,
+            "collect",
+            side_effect=AssertionError("export must not calibrate"),
+        ):
+            adapter = pooler.as_export_module(
+                output_length=1, pixel_position_ids=_vision_position_ids(1, 4)
+            )
+        self.assertEqual(_state_contract(pooler), before)
+        self.assertEqual(
+            _state_contract(adapter.wrapped)["observers"]["obs_pool_weight"][
+                "snapshot"
+            ],
+            before["observers"]["obs_pool_weight"]["snapshot"],
+        )
+        hidden = torch.randn(1, 4, 32)
+        with torch.no_grad():
+            eager = pooler(
+                hidden,
+                _vision_position_ids(1, 4),
+                torch.zeros(1, 4, dtype=torch.bool),
+                1,
+            )[0]
+            exported = adapter(hidden)
+        torch.testing.assert_close(exported, eager, rtol=0, atol=0)
 
     def test_unrelated_observer_owners_still_reject(self):
         shared = MinMaxObserver(name="unrelated_shared_site")

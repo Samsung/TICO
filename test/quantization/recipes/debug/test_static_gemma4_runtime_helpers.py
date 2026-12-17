@@ -238,15 +238,14 @@ class TestBuildStaticInputs(unittest.TestCase):
                     "input_ids": torch.tensor([[7, 99, 99, 8]], dtype=torch.long),
                     "attention_mask": torch.ones(1, 4, dtype=torch.long),
                     "pixel_values": torch.zeros(1, 8, 12),
-                    "image_position_ids": torch.zeros(1, 8, 2, dtype=torch.long),
+                    "image_position_ids": torch.tensor(
+                        [[[0, 0], [1, 0]] + [[-1, -1]] * 6], dtype=torch.long
+                    ),
                 }
 
-        class FakeVisionProfile:
-            """Accept the synthetic processor output."""
-
-            def validate_processor_outputs(self, outputs, *, image_token_id):
-                self.outputs = outputs
-                self.image_token_id = image_token_id
+        from tico.quantization.wrapq.wrappers.gemma4.static_vision_profile import (
+            Gemma4StaticVisionProfile,
+        )
 
         runtime = object.__new__(StaticGemma4Runtime)
         runtime.rope_convention = "pre_negated_sin"
@@ -255,10 +254,22 @@ class TestBuildStaticInputs(unittest.TestCase):
         runtime.device = torch.device("cpu")
         runtime.layout = SimpleNamespace(max_seq=8)  # type: ignore[assignment]
         runtime.config = SimpleNamespace(image_token_id=99)  # type: ignore[assignment]
-        runtime.vision_profile = FakeVisionProfile()  # type: ignore[assignment]
+        runtime.vision_profile = Gemma4StaticVisionProfile(
+            name="tiny",
+            visual_start_idx=1,
+            num_visual_tokens=2,
+            max_soft_tokens=8,
+            patch_grid_height=1,
+            patch_grid_width=2,
+            patch_size=2,
+            pooling_kernel_size=1,
+        )
 
         batch = runtime.build_static_inputs("prompt", image=None)
 
+        self.assertEqual(tuple(batch["pixel_values"].shape), (1, 2, 12))
+        self.assertEqual(tuple(batch["image_position_ids"].shape), (1, 2, 2))
+        self.assertEqual(tuple(batch["_raw_inputs"]["pixel_values"].shape), (1, 8, 12))
         self.assertEqual(tuple(batch["llm_input_ids"].shape), (1, 8))
         self.assertEqual(tuple(batch["attention_mask"].shape), (1, 8))
         torch.testing.assert_close(
@@ -943,7 +954,8 @@ class TestVerifyVisionPrefill(unittest.TestCase):
                 return_dict,
             ):
                 del image_position_ids, return_dict
-                return SimpleNamespace(pooler_output=pixel_values.squeeze(0))
+                self.pixel_shape = tuple(pixel_values.shape)
+                return SimpleNamespace(pooler_output=pixel_values[:, :4].squeeze(0))
 
         class FakeWrappedModel:
             """Return the same output through the wrapped eager reference API."""
@@ -952,8 +964,23 @@ class TestVerifyVisionPrefill(unittest.TestCase):
                 del image_position_ids
                 return pixel_values.squeeze(0)
 
+        from tico.quantization.wrapq.wrappers.gemma4.static_vision_profile import (
+            Gemma4StaticVisionProfile,
+        )
+
+        profile = Gemma4StaticVisionProfile(
+            name="tiny",
+            visual_start_idx=0,
+            num_visual_tokens=4,
+            max_soft_tokens=6,
+            patch_grid_height=2,
+            patch_grid_width=2,
+            patch_size=1,
+            pooling_kernel_size=1,
+        )
         vision_prefill = FakeVisionPrefill()
         runtime = SimpleNamespace(
+            vision_profile=profile,
             rope_convention="pre_negated_sin",
             device=torch.device("cpu"),
             model=FakeReferenceModel(),
@@ -964,19 +991,30 @@ class TestVerifyVisionPrefill(unittest.TestCase):
             ),
             _get_or_create_vision_prefill=lambda image_position_ids: vision_prefill,
         )
+        raw_pixels = torch.arange(18, dtype=torch.float32).reshape(1, 6, 3)
         batch = {
-            "pixel_values": torch.arange(8, dtype=torch.float32).reshape(1, 4, 2),
-            "image_position_ids": torch.zeros(1, 4, 2, dtype=torch.long),
+            "_raw_inputs": {
+                "pixel_values": raw_pixels,
+                "image_position_ids": profile.build_image_position_ids(),
+            },
+            "pixel_values": torch.arange(12, dtype=torch.float32).reshape(1, 4, 3),
+            "image_position_ids": profile.build_image_position_ids(compact=True),
         }
 
         with contextlib.redirect_stdout(io.StringIO()):
             visual_embeds = verify_step_vision_prefill(runtime, batch)  # type: ignore[arg-type]
 
-        self.assertEqual(tuple(visual_embeds.shape), (4, 2))
+        self.assertEqual(runtime.model.pixel_shape, (1, 6, 3))
+        self.assertEqual(tuple(visual_embeds.shape), (4, 3))
         torch.testing.assert_close(
             visual_embeds,
-            batch["pixel_values"].squeeze(0),
+            raw_pixels[:, :4].squeeze(0),
         )
+        compact_only = {
+            key: value for key, value in batch.items() if key != "_raw_inputs"
+        }
+        with self.assertRaisesRegex(ValueError, "original padded processor output"):
+            verify_step_vision_prefill(runtime, compact_only)  # type: ignore[arg-type]
 
 
 class _CountingPLEStage:
@@ -1061,6 +1099,8 @@ def _make_ple_runtime(*, max_seq: int, num_layers: int, ple_dim: int):
         )
 
     runtime = object.__new__(StaticGemma4Runtime)
+    # The vision frontend is replaced by the counting tests below.
+    runtime._prepare_vision_inputs = lambda pixels, positions, **kwargs: (pixels, positions)  # type: ignore[assignment]
     runtime.rope_convention = "pre_negated_sin"
     runtime.device = torch.device("cpu")
     runtime.layout = SimpleNamespace(max_seq=max_seq)  # type: ignore[assignment]

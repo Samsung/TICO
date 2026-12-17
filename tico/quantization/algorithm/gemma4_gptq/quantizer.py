@@ -13,6 +13,8 @@
 # limitations under the License.
 
 import types
+from contextlib import ExitStack
+from inspect import signature
 from typing import Any, Callable, cast, Optional, TypeVar
 
 import torch
@@ -21,12 +23,14 @@ from tqdm.auto import tqdm
 
 from tico.quantization.algorithm.gemma4_gptq.gptq import GPTQ
 from tico.quantization.algorithm.gemma4_gptq.utils import (
+    _num_cached_batches,
     append_batch_to_cache,
     build_module_name_map,
     extract_primary_output,
     gather_single_batch_from_dict,
     gather_single_batch_from_list,
     Gemma4Components,
+    get_module_by_path,
     get_quantizable_layers,
     iter_cached_batches,
     maybe_move_cache_to_cpu,
@@ -137,8 +141,31 @@ class Gemma4GPTQQuantizer(BaseQuantizer):
             input-caching wrapper.
         """
 
+        from tico.quantization.wrapq.wrappers.gemma4.vision_compaction import (
+            install_gemma4_compact_vision,
+            validate_gemma4_gptq_hooks,
+        )
+
+        validate_gemma4_gptq_hooks(model)
+        install_gemma4_compact_vision(model)
+        original_forward = model.forward
+        input_signature = signature(original_forward)
+
         def model_forward_wrapper(_model, *m_args, **m_kwargs):
             assert isinstance(self.config, Gemma4GPTQConfig)
+            # Track whether this batch has vision inputs (pixel_values)
+            # Gemma4 uses 'pixel_values' for image inputs
+            # and `pixel_values_videos` for video inputs.
+            classified_inputs = dict(m_kwargs)
+            if m_args:
+                classified_inputs.update(
+                    input_signature.bind_partial(*m_args, **m_kwargs).arguments
+                )
+            has_vision_input = any(
+                classified_inputs.get(name) is not None
+                for name in ("pixel_values", "pixel_values_videos")
+            )
+
             cache_args = maybe_move_cache_to_cpu(
                 m_args,
                 enabled=self.config.move_cache_to_cpu,
@@ -157,14 +184,6 @@ class Gemma4GPTQQuantizer(BaseQuantizer):
                 **cache_kwargs,
             )
 
-            # Track whether this batch has vision inputs (pixel_values)
-            # Gemma4 uses 'pixel_values' for image inputs
-            # and `pixel_values_videos` for video inputs.
-            has_vision_input = any(
-                m_kwargs.get(name) is not None
-                for name in ("pixel_values", "pixel_values_videos")
-            )
-
             if has_vision_input:
                 # Also store in separate vision cache
                 append_batch_to_cache(
@@ -178,7 +197,10 @@ class Gemma4GPTQQuantizer(BaseQuantizer):
             self.num_batches += 1
             return None
 
-        self._orig_model_forward = model.forward
+        # Input collection intentionally bypasses dispatch hooks: it executes
+        # no model computation and returns None rather than a model output.
+        # Conversion restores the exact outer callable before any replay.
+        self._orig_model_forward = original_forward
         model.forward = types.MethodType(model_forward_wrapper, model)
         return model
 
@@ -393,8 +415,6 @@ class Gemma4GPTQQuantizer(BaseQuantizer):
         #   - extra kwargs
         captured_batches: list[dict[str, Any]] = []
 
-        orig_lm_forward = language_model.forward
-
         def capture_lm_forward(_lm, *args, **kwargs):
             """Capture all per-layer data from the text model forward."""
             # The full model passes inputs_embeds (not input_ids) to the
@@ -511,11 +531,15 @@ class Gemma4GPTQQuantizer(BaseQuantizer):
 
             raise StopReplay
 
-        language_model.forward = types.MethodType(capture_lm_forward, language_model)
-
         num_batches = self.num_batches
 
-        try:
+        from tico.quantization.wrapq.wrappers.gemma4.vision_compaction import (
+            temporary_forward_computation,
+        )
+
+        with temporary_forward_computation(
+            language_model, types.MethodType(capture_lm_forward, language_model)
+        ):
             for batch_idx in tqdm(
                 range(num_batches),
                 desc="text layer entry capture",
@@ -534,9 +558,6 @@ class Gemma4GPTQQuantizer(BaseQuantizer):
                     model(*args_batch, **kwargs_batch)
                 except StopReplay:
                     pass
-        finally:
-            language_model.forward = orig_lm_forward
-
         num_captured = len(captured_batches)
 
         # ------------------------------------------------------------------
@@ -929,14 +950,21 @@ class Gemma4GPTQQuantizer(BaseQuantizer):
 
         Returns:
             Tuple of (stage_args, stage_kwargs, num_batches) where num_batches
-            is the number of batches captured (may be less than
-            self.num_batches if vision_only=True).
+            counts stage invocations. Vision capture can exceed the raw sample
+            count when a request contains multiple images or video frames.
         """
         stage_args: list[list[Any]] = []
         stage_kwargs: dict[str, list[Any]] = {}
-        orig_forward = target_module.forward
+        language_model = None
+        if vision_only:
+            assert isinstance(self.config, Gemma4GPTQConfig)
+            language_model = get_module_by_path(model, self.config.language_model_attr)
+            if not isinstance(language_model, nn.Module):
+                raise TypeError(
+                    "Gemma4 GPTQ language_model_attr must resolve to a module."
+                )
 
-        def capture_forward(module, *args, **kwargs):
+        def capture_inputs(_module, args, kwargs):
             append_batch_to_cache(stage_args, stage_kwargs, *args, **kwargs)
 
             assert isinstance(self.config, Gemma4GPTQConfig)
@@ -970,9 +998,15 @@ class Gemma4GPTQQuantizer(BaseQuantizer):
             for key, value in cached_kwargs.items():
                 stage_kwargs[key][-1] = value
 
-            raise StopReplay
+            if not vision_only:
+                raise StopReplay
+            # Capture at the caller boundary. Dispatch hooks execute once now
+            # and once during replay, without transforming a cached input twice.
 
-        target_module.forward = types.MethodType(capture_forward, target_module)
+        def stop_before_text(_module, _args):
+            # HF invokes the shared vision tower separately for images and
+            # videos. Its text-model entry follows every multimodal branch.
+            raise StopReplay
 
         # Use separate vision cache for vision-only quantization
         if vision_only:
@@ -985,7 +1019,18 @@ class Gemma4GPTQQuantizer(BaseQuantizer):
             num_batches = self.num_batches
 
         assert isinstance(self.config, Gemma4GPTQConfig)
-        try:
+        with ExitStack() as stack:
+            stack.enter_context(
+                target_module.register_forward_pre_hook(
+                    capture_inputs, with_kwargs=True, prepend=True
+                )
+            )
+            if language_model is not None:
+                stack.enter_context(
+                    language_model.register_forward_pre_hook(
+                        stop_before_text, prepend=True
+                    )
+                )
             for batch_idx in tqdm(
                 range(num_batches),
                 desc=desc,
@@ -1002,10 +1047,7 @@ class Gemma4GPTQQuantizer(BaseQuantizer):
                     model(*args_batch, **kwargs_batch)
                 except StopReplay:
                     pass
-        finally:
-            target_module.forward = orig_forward
-
-        return stage_args, stage_kwargs, num_batches
+        return stage_args, stage_kwargs, _num_cached_batches(stage_args, stage_kwargs)
 
     # ------------------------------------------------------------------
     # Device / dtype helpers

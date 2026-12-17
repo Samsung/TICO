@@ -15,6 +15,7 @@
 """Tests for canonical Gemma4 static vision profiles."""
 
 import unittest
+from dataclasses import replace
 from types import SimpleNamespace
 
 import torch
@@ -104,6 +105,104 @@ class TestGemma4StaticVisionProfile(unittest.TestCase):
         changed[0, 0, 0] = 7
         with self.assertRaisesRegex(ValueError, "does not match"):
             self.profile.validate_image_position_ids(changed)
+
+    def test_compaction_preserves_pixels_order_and_processor_contract(self) -> None:
+        """Both registered grids compact before the graph without inspecting pixels."""
+        for name in ("e2b_66x36_264", "e2b_57x42_266"):
+            with self.subTest(profile=name):
+                profile = get_gemma4_static_vision_profile(name)
+                positions = profile.build_image_position_ids()
+                pixels = torch.zeros(1, profile.num_patches, profile.patch_vector_size)
+                pixels[0, 1, 0] = 7
+                actual, actual_positions = profile.compact_inputs(pixels, positions)
+                self.assertEqual(actual.shape[1], profile.graph_num_patches)
+                self.assertEqual(profile.graph_num_patches, profile.num_valid_patches)
+                torch.testing.assert_close(
+                    actual, pixels[:, : profile.num_valid_patches]
+                )
+                torch.testing.assert_close(
+                    actual_positions, profile.build_image_position_ids(compact=True)
+                )
+                self.assertEqual(actual.data_ptr(), pixels.data_ptr())
+                again = profile.compact_inputs(actual, actual_positions)
+                self.assertIs(again[0], actual)
+                self.assertIs(again[1], actual_positions)
+                self.assertEqual(positions.shape[1], profile.num_patches)
+                self.assertEqual(
+                    profile.max_soft_tokens * profile.pooling_kernel_size**2,
+                    profile.num_patches,
+                )
+
+    def test_compaction_accepts_a_profile_without_padding(self) -> None:
+        """A full processor grid is already a valid compact graph input."""
+        profile = replace(self.profile, max_soft_tokens=self.profile.num_visual_tokens)
+        positions = profile.build_image_position_ids()
+        pixels = torch.zeros(1, profile.num_patches, profile.patch_vector_size)
+        actual = profile.compact_inputs(pixels, positions)
+        self.assertIs(actual[0], pixels)
+        self.assertIs(actual[1], positions)
+        self.assertEqual(profile.num_padding_patches, 0)
+
+    def test_compaction_rejects_invalid_coordinates_and_geometry(self) -> None:
+        """A matching count cannot hide changed ordering, geometry or padding."""
+        profile = self.profile
+        canonical = profile.build_image_position_ids()
+        pixels = torch.zeros(1, profile.num_patches, profile.patch_vector_size)
+        swapped = canonical.clone()
+        swapped[:, [0, 1]] = swapped[:, [1, 0]]
+        interior_padding = canonical.clone()
+        interior_padding[:, [2, profile.num_valid_patches]] = interior_padding[
+            :, [profile.num_valid_patches, 2]
+        ]
+        bad_suffix = canonical.clone()
+        bad_suffix[:, -1, 0] = 0
+        different_grid = replace(profile, patch_grid_height=66, patch_grid_width=36)
+        fractional = canonical.float()
+        fractional[:, 0, 0] = 0.5
+        for positions in (
+            swapped,
+            interior_padding,
+            bad_suffix,
+            different_grid.build_image_position_ids(),
+            fractional,
+            canonical.repeat(2, 1, 1),
+            canonical[:, :-1],
+        ):
+            with self.subTest(shape=positions.shape), self.assertRaises(ValueError):
+                profile.compact_inputs(pixels, positions)
+
+    def test_compaction_rejects_pixel_position_shape_mismatches(self) -> None:
+        """Validate batch, patch count, vector width and padded/compact agreement."""
+        profile = self.profile
+        for compact in (False, True):
+            positions = profile.build_image_position_ids(compact=compact)
+            count = positions.shape[1]
+            for shape in (
+                (2, count, profile.patch_vector_size),
+                (1, count - 1, profile.patch_vector_size),
+                (1, count, profile.patch_vector_size - 1),
+                (1, count),
+            ):
+                with self.subTest(compact=compact, shape=shape):
+                    with self.assertRaisesRegex(ValueError, "pixel_values"):
+                        profile.compact_inputs(torch.zeros(shape), positions)
+
+    def test_manifest_distinguishes_processor_and_graph_coordinates(self) -> None:
+        """Capacity and both hashes stay explicit after the graph contract changes."""
+        manifest = self.profile.to_manifest()
+        self.assertEqual(manifest["schema_version"], 2)
+        self.assertEqual(manifest["input_layout"], "compact")
+        self.assertEqual(manifest["processor_num_patches"], self.profile.num_patches)
+        self.assertEqual(manifest["graph_num_patches"], self.profile.num_valid_patches)
+        self.assertEqual(manifest["graph_num_padding_patches"], 0)
+        self.assertEqual(
+            manifest["graph_image_position_ids_sha256"],
+            self.profile.position_ids_sha256(compact=True),
+        )
+        self.assertNotEqual(
+            manifest["processor_image_position_ids_sha256"],
+            manifest["graph_image_position_ids_sha256"],
+        )
 
     def test_text_fusion_validation_accepts_the_exact_slot_span(self) -> None:
         """The processed prompt should expose 264 contiguous image-token slots."""

@@ -94,7 +94,7 @@ class TestGemma4VisionEncoderSmoke(unittest.TestCase):
         return {
             "inputs_embeds": torch.randn(batch_size, seq_len, self.cfg.hidden_size),
             "pixel_position_ids": _vision_position_ids(batch_size, seq_len),
-            "attention_mask": torch.ones(batch_size, seq_len, dtype=torch.bool),
+            "attention_mask": None,
         }
 
     def test_no_quant_vision_encoder_matches_reference(self):

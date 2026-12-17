@@ -15,7 +15,6 @@
 import torch
 
 from tico.quantization.wrapq.observers.affine_base import AffineObserverBase
-from tico.quantization.wrapq.utils.reduce_utils import channelwise_minmax
 
 
 class EMAObserver(AffineObserverBase):
@@ -49,14 +48,11 @@ class EMAObserver(AffineObserverBase):
 
     @torch.no_grad()
     def _update_stats(self, x: torch.Tensor):
-        if self.channel_axis is None:
-            curr_min, curr_max = x.min(), x.max()
-        else:
-            curr_min, curr_max = channelwise_minmax(x, self.channel_axis)
+        curr_min, curr_max = self._reduce_minmax(x)
 
-        if (
-            torch.isinf(self.min_val).any() and torch.isinf(self.max_val).any()
-        ):  # first batch → hard init
+        # Only the reset sentinel means uninitialized. Invalid observations
+        # (including overflow in the storage dtype) must survive until validation.
+        if torch.isposinf(self.min_val).all() and torch.isneginf(self.max_val).all():
             # A rank-one per-channel reduction may return the input itself.
             # Keep independent buffers even when the input is a Parameter.
             self.min_val, self.max_val = curr_min.clone(), curr_max.clone()

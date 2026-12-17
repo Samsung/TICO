@@ -13,6 +13,7 @@
 # limitations under the License.
 
 from dataclasses import dataclass
+from enum import Enum
 from typing import Any, Callable, Iterable, Mapping, Optional
 
 import torch
@@ -28,6 +29,123 @@ from tico.quantization.wrapq.observers.identity import IdentityObserver
 # ``QuantModuleBase._fq`` provides calibration/quant/no-quant semantics for the
 # text model; export adapters pass a frozen fake-quant or identity function.
 PLEObserverFn = Callable[[torch.Tensor, Any], torch.Tensor]
+
+
+def validate_gemma4_vision_position_ids(
+    pixel_position_ids: torch.Tensor,
+    *,
+    pooling_kernel_size: int,
+    position_embedding_size: Optional[int] = None,
+    allow_padding: bool = True,
+) -> tuple[int, int, int]:
+    """Validate one canonical rectangle and return height, width and valid count.
+
+    This eager host boundary accepts a complete row-major grid rooted at (0, 0),
+    optionally followed by (-1, -1) padding. Pixel values never determine validity.
+    """
+    if (
+        not isinstance(pixel_position_ids, torch.Tensor)
+        or pixel_position_ids.ndim != 3
+        or pixel_position_ids.shape[0] != 1
+        or pixel_position_ids.shape[-1] != 2
+    ):
+        raise ValueError(
+            "Gemma4 pixel_position_ids must have shape (1, patches, 2) for each image/frame."
+        )
+    if pixel_position_ids.dtype not in (
+        torch.int8,
+        torch.int16,
+        torch.int32,
+        torch.int64,
+        torch.uint8,
+    ):
+        raise ValueError("Gemma4 pixel_position_ids must contain integer coordinates.")
+    if pooling_kernel_size <= 0:
+        raise ValueError("Gemma4 pooling_kernel_size must be positive.")
+    positions = pixel_position_ids.detach().to(device="cpu", dtype=torch.long)[0]
+    valid = (positions >= 0).all(dim=-1)
+    count = int(valid.sum())
+    if count == 0:
+        raise ValueError(
+            "Gemma4 vision requires a nonempty rectangular patch grid for every image/frame."
+        )
+    prefix = positions[:count]
+    if not bool(valid[:count].all()) or not bool((positions[count:] == -1).all()):
+        raise ValueError(
+            "Gemma4 patch coordinates require a valid prefix followed only by (-1, -1) padding; interleaved or malformed padding is unsupported."
+        )
+    if not allow_padding and count != positions.shape[0]:
+        raise ValueError(
+            "Gemma4 compact vision inputs cannot contain padding patches; compact at the host boundary before export/replay."
+        )
+    width = int(prefix[:, 0].max()) + 1
+    height = int(prefix[:, 1].max()) + 1
+    if position_embedding_size is not None and (
+        width > position_embedding_size or height > position_embedding_size
+    ):
+        raise ValueError(
+            f"Gemma4 patch coordinates exceed the position embedding range [0, {position_embedding_size}); got grid {height}x{width}."
+        )
+    if height % pooling_kernel_size or width % pooling_kernel_size:
+        raise ValueError(
+            f"Gemma4 patch grid {height}x{width} must be divisible by pooling_kernel_size={pooling_kernel_size} on both axes."
+        )
+    indices = torch.arange(count)
+    expected = torch.stack((indices % width, indices // width), dim=-1)
+    if count != height * width or not torch.equal(prefix, expected):
+        raise ValueError(
+            "Gemma4 patch coordinates must form a complete row-major rectangular grid rooted at (0, 0); duplicates, gaps and reordered coordinates are unsupported."
+        )
+    return height, width, count
+
+
+def compact_gemma4_vision_inputs(
+    pixel_values: torch.Tensor,
+    pixel_position_ids: torch.Tensor,
+    *,
+    patch_size: int,
+    pooling_kernel_size: int,
+    position_embedding_size: int,
+) -> list[tuple[torch.Tensor, torch.Tensor]]:
+    """Validate all image/frame grids and remove each padding suffix on the host.
+
+    Mixed geometries retain independent batch-size-one tensors and their original
+    order. Transfer coordinates to CPU once for the complete external batch.
+    """
+    if (
+        not isinstance(pixel_values, torch.Tensor)
+        or pixel_values.ndim != 3
+        or pixel_values.shape[0] == 0
+        or pixel_values.shape[-1] != 3 * patch_size**2
+    ):
+        raise ValueError(
+            "Gemma4 pixel_values must have shape (images, patches, 3 * patch_size**2) with a nonempty image/frame batch."
+        )
+    if (
+        not isinstance(pixel_position_ids, torch.Tensor)
+        or pixel_position_ids.ndim != 3
+        or tuple(pixel_position_ids.shape) != (*pixel_values.shape[:2], 2)
+    ):
+        raise ValueError(
+            "Gemma4 pixel_position_ids must match the image/frame batch and patch capacity in pixel_values."
+        )
+    host_positions = pixel_position_ids.detach().to(device="cpu")
+    counts = [
+        validate_gemma4_vision_position_ids(
+            host_positions[index : index + 1],
+            pooling_kernel_size=pooling_kernel_size,
+            position_embedding_size=position_embedding_size,
+        )[2]
+        for index in range(pixel_values.shape[0])
+    ]
+    pixel_position_ids = pixel_position_ids.to(dtype=torch.long)
+    return [
+        (
+            pixel_values[index : index + 1, :count],
+            pixel_position_ids[index : index + 1, :count],
+        )
+        for index, count in enumerate(counts)
+    ]
 
 
 def gemma4_decode_capacity(
@@ -241,31 +359,116 @@ def resolve_gemma4_shared_kv_suffix(
     return boundary, producers
 
 
+class FinalizeCompatibility(str, Enum):
+    """Permission for attention-core substitutions, independent of accuracy."""
+
+    STRICT = "strict"
+    APPROXIMATE = "approximate"
+
+
+def resolve_gemma4_finalize_compatibility(
+    value: object, *, field_name: str = "finalize_compatibility"
+) -> FinalizeCompatibility:
+    """Parse a policy without coercing malformed configuration values."""
+    if not isinstance(value, str):
+        raise TypeError(f"{field_name} must be a string: 'strict' or 'approximate'.")
+    try:
+        return FinalizeCompatibility(value)
+    except ValueError as exc:
+        raise ValueError(
+            f"{field_name} must be 'strict' or 'approximate', got {value!r}."
+        ) from exc
+
+
+def gemma4_finalize_attention_is_approximate(
+    prefill_layout: str,
+    decode_layout: str,
+    *,
+    finalize_compatibility: str = FinalizeCompatibility.STRICT,
+) -> bool:
+    """Report the one explicitly permitted attention-core substitution."""
+    policy = resolve_gemma4_finalize_compatibility(finalize_compatibility)
+    return policy is FinalizeCompatibility.APPROXIMATE and (
+        prefill_layout,
+        decode_layout,
+    ) == ("sdpa", "unrolled")
+
+
 def gemma4_finalize_attention_layout_issue(
-    prefill_layout: str, decode_layout: str, *, layer_index: Optional[int] = None
+    prefill_layout: str,
+    decode_layout: str,
+    *,
+    layer_index: Optional[int] = None,
+    finalize_compatibility: str = FinalizeCompatibility.STRICT,
 ) -> Optional[str]:
-    """Describe an unsafe substitution of a decode graph for prefill attention."""
-    if prefill_layout == decode_layout:
+    """Describe a substitution not permitted by the requested numerical policy."""
+    approximate = gemma4_finalize_attention_is_approximate(
+        prefill_layout, decode_layout, finalize_compatibility=finalize_compatibility
+    )
+    if prefill_layout == decode_layout or approximate:
         return None
     return (
         "Gemma4 single-token finalize requires matching prefill/decode attention "
         "layouts in the trailing shared-consumer suffix"
         f"{f' at layer {layer_index}' if layer_index is not None else ''}: "
         f"prefill={prefill_layout!r}, decode={decode_layout!r}. "
+        "Only SDPA prefill to unrolled finalize may instead be explicitly permitted "
+        "with finalize_compatibility='approximate'; numerical equivalence is not "
+        "guaranteed and deployment accuracy must be independently evaluated. "
         "Disable last_token_only_prefill and ple_prefill_split, or use matching "
         "attention layouts for these suffix layers. Full prefill and ordinary "
         "decode remain supported."
     )
 
 
-def gemma4_finalize_layout_issue(layers: Iterable[nn.Module]) -> Optional[str]:
-    """Check only the supplied shared-consumer suffix's resolved export graphs."""
+def _gemma4_finalize_attentions(layers: Iterable[nn.Module]) -> list[Any]:
+    """Select only the terminal consumer run, even when passed all layers.
+
+    Topology validation remains owned by ``resolve_gemma4_shared_kv_suffix``;
+    this helper selects the attention cores actually replaced by decode aliases.
+    """
+    attentions: list[Any] = []
     for layer in layers:
         decoder = getattr(layer, "wrapped", layer)
         wrapper = getattr(decoder, "self_attn", decoder)
         attention = getattr(wrapper, "wrapped", wrapper)
-        if not bool(getattr(attention, "is_kv_shared_layer", False)):
-            continue
+        if bool(getattr(attention, "is_kv_shared_layer", False)):
+            attentions.append(attention)
+        else:
+            attentions.clear()
+    return attentions
+
+
+def gemma4_finalize_is_approximate(
+    layers: Iterable[nn.Module],
+    *,
+    finalize_compatibility: str = FinalizeCompatibility.STRICT,
+) -> bool:
+    """Whether a permitted alias actually substitutes an attention core.
+
+    This describes layout substitution only; callers must also validate topology,
+    quantization and all execution contracts before permitting finalize.
+    """
+    policy = resolve_gemma4_finalize_compatibility(finalize_compatibility)
+    return any(
+        gemma4_finalize_attention_is_approximate(
+            options.export_layout("prefill"),
+            options.export_layout("decode"),
+            finalize_compatibility=policy,
+        )
+        for attention in _gemma4_finalize_attentions(layers)
+        if (options := getattr(attention, "attn_options", None)) is not None
+    )
+
+
+def gemma4_finalize_layout_issue(
+    layers: Iterable[nn.Module],
+    *,
+    finalize_compatibility: str = FinalizeCompatibility.STRICT,
+) -> Optional[str]:
+    """Check only the trailing shared-consumer suffix's resolved export graphs."""
+    policy = resolve_gemma4_finalize_compatibility(finalize_compatibility)
+    for attention in _gemma4_finalize_attentions(layers):
         options = getattr(attention, "attn_options", None)
         if options is None:
             continue
@@ -273,15 +476,22 @@ def gemma4_finalize_layout_issue(layers: Iterable[nn.Module]) -> Optional[str]:
             options.export_layout("prefill"),
             options.export_layout("decode"),
             layer_index=getattr(attention, "layer_idx", None),
+            finalize_compatibility=policy,
         )
         if issue is not None:
             return issue
     return None
 
 
-def validate_gemma4_finalize_attention_layouts(layers: Iterable[nn.Module]) -> None:
-    """Reject a shared-consumer finalize alias with different attention graphs."""
-    issue = gemma4_finalize_layout_issue(layers)
+def validate_gemma4_finalize_attention_layouts(
+    layers: Iterable[nn.Module],
+    *,
+    finalize_compatibility: str = FinalizeCompatibility.STRICT,
+) -> None:
+    """Reject a finalize alias whose attention substitution is not permitted."""
+    issue = gemma4_finalize_layout_issue(
+        layers, finalize_compatibility=finalize_compatibility
+    )
     if issue is not None:
         raise ValueError(issue)
 
@@ -290,20 +500,23 @@ def validate_gemma4_single_token_quantization(
     layers: Iterable[nn.Module],
     *,
     per_layer_input_observer: Optional[ObserverBase] = None,
+    finalize_compatibility: str = FinalizeCompatibility.STRICT,
 ) -> None:
-    """Require compatible attention graphs and frozen grids for suffix slicing.
+    """Require permitted attention cores and compatible frozen grids for slicing.
 
-    A decode alias must first retain the suffix's selected prefill attention
-    layout. Prefix graphs are unaffected. The quantization check supports the
-    canonical static backend's
-    per-tensor affine or identity activations. Arbitrary per-channel activation
-    axes and dynamic MX exponent groups can depend on the removed query axis;
-    they need a separate shape/domain proof. Weight and bias policies are
-    unaffected, including per-channel and MX weights. This check never collects
-    statistics, switches modes, or replaces frozen grids.
+    The numerical policy only permits a specifically supported attention-core
+    substitution; it never grants quantization or structural compatibility.
+    The quantization check supports the canonical static backend's per-tensor
+    affine or identity activations. Arbitrary per-channel activation axes and
+    dynamic MX exponent groups can depend on the removed query axis; they need
+    a separate shape/domain proof. Weight and bias policies are unaffected,
+    including per-channel and MX weights. This check never collects statistics,
+    switches modes, or replaces frozen grids.
     """
     layers = tuple(layers)
-    validate_gemma4_finalize_attention_layouts(layers)
+    validate_gemma4_finalize_attention_layouts(
+        layers, finalize_compatibility=finalize_compatibility
+    )
     issue = _gemma4_single_token_quantization_issue(
         layers, per_layer_input_observer=per_layer_input_observer
     )
@@ -319,11 +532,15 @@ def gemma4_single_token_quantization_supported(
     layers: Iterable[nn.Module],
     *,
     per_layer_input_observer: Optional[ObserverBase] = None,
+    finalize_compatibility: str = FinalizeCompatibility.STRICT,
 ) -> bool:
     """Report finalize graph/policy support without disabling ordinary export."""
     layers = tuple(layers)
     return (
-        gemma4_finalize_layout_issue(layers) is None
+        gemma4_finalize_layout_issue(
+            layers, finalize_compatibility=finalize_compatibility
+        )
+        is None
         and _gemma4_single_token_quantization_issue(
             layers, per_layer_input_observer=per_layer_input_observer
         )

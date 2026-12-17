@@ -93,6 +93,15 @@ class ModelAdapter(ABC):
         """
         return None
 
+    def get_calibration_contract(self, ctx: RecipeContext) -> Mapping[str, Any] | None:
+        """Declare input preprocessing/execution provenance for persistent caches.
+
+        Returning None preserves the historical cache behavior. Adapters with
+        specialized input contracts return a JSON-serializable mapping; GPTQ
+        sensitivity caches then require matching provenance on load.
+        """
+        return None
+
     def build_quant_target_context(
         self, model: Any
     ) -> "QuantTargetResolverContext | None":

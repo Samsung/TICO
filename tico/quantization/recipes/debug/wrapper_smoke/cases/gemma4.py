@@ -574,44 +574,18 @@ def _static_pixel_position_ids(
     *,
     batch_size: int = 1,
 ) -> torch.Tensor:
-    """Create the padded 2-D patch layout used by the dense Gemma4 image processor.
-
-    The default contract contains a valid ``36 x 66`` patch grid (2,376
-    patches) followed by 144 ``(-1, -1)`` padding slots. Pooling by ``3 x 3``
-    produces 280 fixed output slots, of which 16 are padding and 264 are valid
-    visual tokens.
-    """
+    """Create the compact row-major patch layout used by static vision graphs."""
     coords = torch.arange(shape.num_valid_patches)
     valid = torch.stack(
         (coords % shape.patch_grid_width, coords // shape.patch_grid_width),
         dim=-1,
     )
-    padding = torch.full(
-        (shape.num_padding_patches, 2),
-        -1,
-        dtype=valid.dtype,
-    )
-    position_ids = torch.cat((valid, padding), dim=0)
-    return position_ids.unsqueeze(0).expand(batch_size, -1, -1).long()
+    return valid.unsqueeze(0).expand(batch_size, -1, -1).long()
 
 
 def _padding_positions_from_ids(pixel_position_ids: torch.Tensor) -> torch.Tensor:
     """Return the Boolean padding mask encoded by ``(-1, -1)`` positions."""
     return (pixel_position_ids == -1).all(dim=-1)
-
-
-def _vision_additive_padding_mask(
-    padding_positions: torch.Tensor,
-    *,
-    fill_value: float = -120.0,
-) -> torch.Tensor:
-    """Create a bidirectional additive mask that blocks padded key positions."""
-    batch_size, seq_len = padding_positions.shape
-    mask = torch.zeros(batch_size, 1, seq_len, seq_len)
-    return mask.masked_fill(
-        padding_positions[:, None, None, :],
-        float(fill_value),
-    )
 
 
 class Gemma4BaseCase(WrapperSmokeCase):
@@ -684,9 +658,9 @@ class Gemma4BaseCase(WrapperSmokeCase):
         return shape.max_seq if shape is not None else int(default)
 
     def _vision_patch_seq_len(self, default: int) -> int:
-        """Return the padded vision patch-slot count for the active profile."""
+        """Return the compact vision sequence length for the active profile."""
         shape = self._static_runtime_shape()
-        return shape.num_patches if shape is not None else int(default)
+        return shape.num_valid_patches if shape is not None else int(default)
 
     def _visual_token_seq_len(self, default: int) -> int:
         """Return the number of valid post-pooling visual tokens."""
@@ -694,9 +668,9 @@ class Gemma4BaseCase(WrapperSmokeCase):
         return shape.num_visual_tokens if shape is not None else int(default)
 
     def _vision_pool_output_length(self, default: int) -> int:
-        """Return the fixed pooler output-slot count before padding removal."""
+        """Return the actual pooler output length for the static geometry."""
         shape = self._static_runtime_shape()
-        return shape.max_soft_tokens if shape is not None else int(default)
+        return shape.num_visual_tokens if shape is not None else int(default)
 
     def _calibration_sample_count(self, cfg: Mapping[str, Any], *, default: int) -> int:
         """Avoid retaining multiple large static-runtime samples in memory."""
@@ -722,19 +696,6 @@ class Gemma4BaseCase(WrapperSmokeCase):
         return _padding_positions_from_ids(
             self._case_pixel_position_ids(batch_size=batch_size)
         )
-
-    def _case_vision_attention_mask(self, batch_size: int = 1) -> torch.Tensor:
-        """Return the tiny all-visible or static padded-key attention mask."""
-        shape = self._static_runtime_shape()
-        if shape is None:
-            return torch.zeros(batch_size, 1, self.seq_len, self.seq_len)
-        return _vision_additive_padding_mask(
-            self._case_padding_positions(batch_size=batch_size)
-        )
-
-    def _case_vision_keep_mask(self, batch_size: int = 1) -> torch.Tensor:
-        """Return the Boolean valid-patch mask expected by the vision encoder."""
-        return torch.logical_not(self._case_padding_positions(batch_size=batch_size))
 
     def _case_pixel_values(
         self,
@@ -1884,7 +1845,7 @@ class Gemma4VisionAttentionCase(Gemma4BaseCase):
                     self.seq_len,
                     self.vision_cfg.head_dim,
                 ),
-                "attention_mask": self._case_vision_attention_mask(batch_size),
+                "attention_mask": None,
                 "position_ids": self._case_vision_position_ids(batch_size),
             },
         )
@@ -1961,7 +1922,7 @@ class Gemma4VisionEncoderLayerCase(Gemma4BaseCase):
                     self.seq_len,
                     self.vision_cfg.head_dim,
                 ),
-                "attention_mask": self._case_vision_attention_mask(batch_size),
+                "attention_mask": None,
                 "position_ids": self._case_vision_position_ids(batch_size),
             },
         )
@@ -2008,7 +1969,6 @@ class Gemma4VisionEncoderLayerCase(Gemma4BaseCase):
         return ForwardInput(
             (
                 kwargs["hidden_states"],
-                kwargs["attention_mask"],
                 kwargs["position_embeddings"],
             ),
             {},
@@ -2485,7 +2445,7 @@ class Gemma4VisionEncoderCase(Gemma4BaseCase):
             (),
             {
                 "inputs_embeds": hidden,
-                "attention_mask": self._case_vision_keep_mask(batch_size),
+                "attention_mask": None,
                 "pixel_position_ids": self._case_vision_position_ids(batch_size),
             },
         )

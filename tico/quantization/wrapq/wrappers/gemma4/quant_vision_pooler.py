@@ -48,8 +48,8 @@ class QuantGemma4VisionPooler(QuantModuleBase):
     input and the pooled output so that activation quantization ranges are
     calibrated on both sides of the pooler.
 
-    Static export owns small independent snapshots of the activation boundaries
-    and specializes only its pooling matrix grid. Source observers stay unchanged.
+    Static export specializes the pooling matrix geometry while retaining exact
+    independent snapshots of every frozen observer. Source state stays unchanged.
     """
 
     root_hidden_size: torch.Tensor
@@ -278,22 +278,31 @@ class QuantGemma4VisionPooler(QuantModuleBase):
     def _spatial_pool(
         self, hidden_states: torch.Tensor, profile: Gemma4StaticVisionProfile
     ) -> torch.Tensor:
-        # Pack each 3x3 window contiguously for a stride-one TRIV3 AveragePool.
+        # Pack each spatial window contiguously for a stride-one AveragePool.
         width = profile.patch_grid_width
+        kernel = profile.pooling_kernel_size
         rows, cols = profile.soft_grid_height, profile.soft_grid_width
         depth = hidden_states.shape[-1]
-        strips = hidden_states[:, : profile.num_valid_patches].reshape(
-            1, rows, 3 * width, depth
+        valid_hidden_states = (
+            hidden_states
+            if hidden_states.shape[1] == profile.graph_num_patches
+            else hidden_states[:, : profile.num_valid_patches]
         )
+        strips = valid_hidden_states.reshape(1, rows, kernel * width, depth)
         parts = [
-            strips[:, :, i * width : (i + 1) * width].reshape(1, rows, cols, 3 * depth)
-            for i in range(3)
+            strips[:, :, i * width : (i + 1) * width].reshape(
+                1, rows, cols, kernel * depth
+            )
+            for i in range(kernel)
         ]
-        windows = torch.cat(parts, dim=-1).reshape(1, rows * cols, 9, depth)
-        pooled = F.avg_pool2d(windows.float().permute(0, 3, 1, 2), (1, 9), stride=1)
+        windows = torch.cat(parts, dim=-1).reshape(1, rows * cols, kernel**2, depth)
+        pooled = F.avg_pool2d(
+            windows.float().permute(0, 3, 1, 2), (1, kernel**2), stride=1
+        )
         pooled = pooled.permute(0, 2, 3, 1).reshape(1, rows * cols, depth)
         pooled = self._fq(pooled, self.obs_pool_matmul_out)
-        return F.pad(pooled, (0, 0, 0, profile.max_soft_tokens - rows * cols))
+        padding_slots = self.pool_weights.shape[1] - rows * cols
+        return F.pad(pooled, (0, 0, 0, padding_slots)) if padding_slots else pooled
 
     def forward_export(
         self,
@@ -345,6 +354,7 @@ class QuantGemma4VisionPooler(QuantModuleBase):
         output_length: int,
         pixel_position_ids: torch.Tensor,
         spatial_pooling: bool = False,
+        static_profile: Gemma4StaticVisionProfile | None = None,
     ) -> "Gemma4VisionPoolerPrefillExportAdapter":
         self.require_entry_available()
         if mode != "prefill":
@@ -377,7 +387,7 @@ class QuantGemma4VisionPooler(QuantModuleBase):
         )
         specialized.training = self.training
         specialized.root_hidden_size = self.root_hidden_size.detach().clone()
-        specialized.register_buffer("pool_weights", weights)
+        specialized.register_buffer("pool_weights", weights, persistent=False)
         specialized.num_valid_outputs = num_valid_outputs
         for source, profile in zip(
             self._all_observers(), specialized._all_observers(), strict=True
@@ -385,26 +395,40 @@ class QuantGemma4VisionPooler(QuantModuleBase):
             profile.to(device=self.root_hidden_size.device)
             if self._mode is Mode.QUANT:
                 state = source.require_frozen()
-                if source is self.obs_pool_weight:
-                    # A new matrix needs its own numerical grid, but inherits the
-                    # source's execution policy at profile construction time.
-                    profile.set_fake_quant_enabled(state.fake_quant_enabled)
-                    profile.collect(weights)
-                    profile.install_candidate(profile.derive_candidate())
-                else:
-                    profile.install_candidate(state)
+                if (
+                    source is self.obs_pool_weight
+                    and state.fake_quant_enabled
+                    and source.channel_axis is not None
+                    and state.scale is not None
+                ):
+                    axis = source.channel_axis
+                    if (
+                        not -weights.ndim <= axis < weights.ndim
+                        or weights.shape[axis] != state.scale.numel()
+                    ):
+                        raise ValueError(
+                            "Gemma4 vision pool_weight export does not match the frozen per-channel extent. "
+                            "Use a per-tensor pool_weight observer, or reprepare and recalibrate for the requested geometry."
+                        )
+                profile.install_candidate(state)
             else:
                 profile.set_fake_quant_enabled(source.fake_quant_enabled)
         specialized.set_extra_state(self.get_extra_state())
 
         if spatial_pooling:
-            static_profile = get_gemma4_static_vision_profile(
+            static_profile = static_profile or get_gemma4_static_vision_profile(
                 DEFAULT_GEMMA4_STATIC_VISION_PROFILE
             )
-            if output_length == static_profile.max_soft_tokens and torch.equal(
+            compact = pixel_position_ids.shape[1] == static_profile.graph_num_patches
+            expected_output_length = (
+                static_profile.num_visual_tokens
+                if compact
+                else static_profile.max_soft_tokens
+            )
+            if output_length == expected_output_length and torch.equal(
                 pixel_position_ids,
                 static_profile.build_image_position_ids(
-                    device=pixel_position_ids.device
+                    device=pixel_position_ids.device, compact=compact
                 ),
             ):
                 # Preserve the matrix path for grids that change the coefficient,

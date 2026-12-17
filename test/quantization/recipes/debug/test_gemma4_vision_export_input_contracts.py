@@ -47,7 +47,7 @@ class TestGemma4VisionExportInputContracts(unittest.TestCase):
     def setUp(self) -> None:
         """Create small tensors shared by all contract tests."""
         self.hidden = torch.randn(1, 4, 8)
-        self.attention_mask = torch.zeros(1, 1, 4, 4)
+        self.attention_mask = None
         self.cos = torch.randn(1, 4, 2)
         self.sin = torch.randn(1, 4, 2)
         self.position_ids = torch.zeros(1, 4, 2, dtype=torch.long)
@@ -72,7 +72,7 @@ class TestGemma4VisionExportInputContracts(unittest.TestCase):
         torch.testing.assert_close(export_input.args[0], self.hidden)
         torch.testing.assert_close(export_input.args[1][0], self.cos)
         torch.testing.assert_close(export_input.args[1][1], self.sin)
-        torch.testing.assert_close(export_input.args[2], self.attention_mask)
+        self.assertIsNone(export_input.args[2])
 
     def test_encoder_layer_export_uses_static_adapter(self) -> None:
         """The encoder-layer smoke case should not export the eager wrapper."""
@@ -100,11 +100,10 @@ class TestGemma4VisionExportInputContracts(unittest.TestCase):
         export_input = Gemma4VisionEncoderLayerCase().export_input(sample, {})
 
         self.assertEqual(dict(export_input.kwargs), {})
-        self.assertEqual(len(export_input.args), 3)
+        self.assertEqual(len(export_input.args), 2)
         torch.testing.assert_close(export_input.args[0], self.hidden)
-        torch.testing.assert_close(export_input.args[1], self.attention_mask)
-        torch.testing.assert_close(export_input.args[2][0], self.cos)
-        torch.testing.assert_close(export_input.args[2][1], self.sin)
+        torch.testing.assert_close(export_input.args[1][0], self.cos)
+        torch.testing.assert_close(export_input.args[1][1], self.sin)
 
     def test_patch_embedder_export_input_omits_baked_profile_tensors(self) -> None:
         """Static patch embedding should export only processor pixel values."""

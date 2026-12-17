@@ -85,6 +85,23 @@ The same command pattern applies to `llama_eval_suite.yaml` (for example,
 quantization pipeline in the config. The saved checkpoint must correspond to
 the configured model/tokenizer/processor.
 
+Gemma4 uses native HF preprocessing for ordinary FP/Quant eager evaluation,
+independently of `export.vision.profile`. The adapter installs compact vision
+before FP evaluation; quantized checkpoints use the same universal compact
+computation. For compaction parity against original padded HF execution, load
+the reference directly through Transformers outside the adapter. Compare that
+reference against FP compact/native, then FP compact/native against Quant
+compact/native for quantization. Explicit fixed deployment preprocessing needs
+a separate FP/Quant comparison. `evaluation_protocol.json` records native
+preprocessing for ordinary recipe runs.
+
+VQAv2, COCO, LLaVA-Bench, MMMU and Video-MME retain existing benchmark policies.
+Explicit LLaVA resize options remain independent settings. Ordered image/frame
+compaction retains visual-token and placeholder order, MMMU retains its original
+multi-image skip policy, and Video-MME retains its native 70-token per-frame
+budget and derived frame cap. Text-only benchmarks are unchanged. See the
+[Gemma4 accuracy protocol and commands](../export/gemma4_artifacts.md#evaluation-and-reproducible-accuracy-comparisons).
+
 `--output-dir` controls the protocol record. Existing task-specific output and
 results-cache paths remain explicit task settings. When evaluating LLaVA-Bench,
 use separate candidate-answer/review/summary paths for FP and Quant, or enable

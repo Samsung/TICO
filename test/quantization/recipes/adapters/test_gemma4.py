@@ -26,133 +26,77 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import tico.quantization.recipes.adapters.gemma4 as gemma4_mod
+import torch
 from tico.quantization.recipes.adapters.gemma4 import Gemma4Adapter
 from tico.quantization.recipes.context import RecipeContext
 
 
-class _TestGemma4Adapter(Gemma4Adapter):
-    """Concrete test double of Gemma4Adapter for testing."""
-
-    def export(self, ctx: RecipeContext) -> None:
-        pass
-
-
-class TestGemma4AdapterStaticCalibration(unittest.TestCase):
-    """Tests for Gemma4 static image sizing during calibration input build."""
-
-    def test_build_calibration_inputs_forces_static_image_processor_size(self):
-        """Static Gemma4 image dimensions should be applied during preprocessing."""
-        adapter = _TestGemma4Adapter()
-        image_processor = SimpleNamespace(
-            do_resize=False,
-            size={"height": 224, "width": 224},
-            crop_size={"height": 224, "width": 224},
-        )
-        processor = SimpleNamespace(image_processor=image_processor)
+class TestGemma4CalibrationPreprocessing(unittest.TestCase):
+    def test_default_uses_native_processor_and_preserves_text_inputs(self):
+        adapter = Gemma4Adapter()
+        processor = SimpleNamespace(image_processor=SimpleNamespace(do_resize=True))
+        sample = {"input_ids": torch.tensor([[1, 2, 3]])}
         ctx = RecipeContext(
-            cfg={
-                "calibration": {
-                    "dataset": "vqav2",
-                    "split": "testdev",
-                    "n_samples": 2,
-                    "seq_len": 2048,
-                },
-                "runtime": {"seed": 123},
-                "model_args": {
-                    "vision": {
-                        "image_height": 896,
-                        "image_width": 896,
-                        "num_visual_tokens": 256,
-                    }
-                },
-            },
+            cfg={"export": {"vision": {"profile": "e2b_66x36_264"}}},
             adapter=adapter,
             processor=processor,
         )
-        calls = []
-
-        def fake_build_vlm_calibration_inputs(**kwargs):
-            calls.append(kwargs)
-            self.assertTrue(image_processor.do_resize)
-            self.assertEqual(image_processor.size, {"height": 896, "width": 896})
-            self.assertEqual(image_processor.crop_size, {"height": 896, "width": 896})
-            return [{"input_ids": "sample"}]
-
         with patch.object(
-            gemma4_mod,
-            "build_vlm_calibration_inputs",
-            fake_build_vlm_calibration_inputs,
-        ):
+            gemma4_mod, "build_vlm_calibration_inputs", return_value=[sample]
+        ) as build:
             result = adapter.build_calibration_inputs(ctx)
+        self.assertIs(build.call_args.kwargs["processor"], processor)
+        self.assertIsNone(build.call_args.kwargs["image_transform"])
+        self.assertIs(result[0], sample)
+        self.assertTrue(processor.image_processor.do_resize)
 
-        self.assertEqual(result, [{"input_ids": "sample"}])
-        self.assertEqual(len(calls), 1)
-        self.assertIs(calls[0]["processor"], processor)
-        self.assertEqual(calls[0]["dataset"], "vqav2")
-        self.assertEqual(calls[0]["split"], "testdev")
-        self.assertEqual(calls[0]["n_samples"], 2)
-        self.assertEqual(calls[0]["max_seq_len"], 2048)
-        self.assertEqual(calls[0]["seed"], 123)
-        # Unset calibration.text_format resolves to the loader default (raw).
-        self.assertIsNone(calls[0]["text_format"])
-        self.assertFalse(image_processor.do_resize)
-        self.assertEqual(image_processor.size, {"height": 224, "width": 224})
-        self.assertEqual(image_processor.crop_size, {"height": 224, "width": 224})
+    def test_explicit_and_previous_geometry_apply_fixed_resize(self):
+        from PIL import Image
 
-    def test_build_calibration_inputs_without_static_size_keeps_processor(self):
-        """Omitting static image dimensions should preserve processor settings."""
-        adapter = _TestGemma4Adapter()
-        image_processor = SimpleNamespace(
-            do_resize=False,
-            size={"height": 224, "width": 224},
-        )
-        processor = SimpleNamespace(image_processor=image_processor)
-        ctx = RecipeContext(
-            cfg={
-                "calibration": {"dataset": "vqav2"},
-                "runtime": {},
-                "model_args": {"vision": {"num_visual_tokens": 256}},
-            },
-            adapter=adapter,
-            processor=processor,
-        )
-
-        captured = {}
-
-        def fake_build_vlm_calibration_inputs(**kwargs):
-            captured.update(kwargs)
-            return []
-
-        with patch.object(
-            gemma4_mod,
-            "build_vlm_calibration_inputs",
-            fake_build_vlm_calibration_inputs,
+        for cfg in (
+            {"calibration": {"image_height": 32, "image_width": 48}},
+            {"model_args": {"vision": {"image_height": 32, "image_width": 48}}},
         ):
-            result = adapter.build_calibration_inputs(ctx)
+            with self.subTest(cfg=cfg):
+                adapter = Gemma4Adapter()
+                processor = SimpleNamespace(
+                    image_processor=SimpleNamespace(do_resize=True)
+                )
+                ctx = RecipeContext(cfg=cfg, adapter=adapter, processor=processor)
 
-        self.assertEqual(result, [])
-        self.assertIsNone(captured["split"])
-        self.assertFalse(image_processor.do_resize)
-        self.assertEqual(image_processor.size, {"height": 224, "width": 224})
+                def build(**kwargs):
+                    self.assertFalse(processor.image_processor.do_resize)
+                    self.assertEqual(
+                        kwargs["image_transform"](Image.new("RGB", (12, 19))).size,
+                        (48, 32),
+                    )
+                    return []
 
-    def test_static_calibration_image_size_requires_height_and_width(self):
-        """Partial static image size configuration should fail clearly."""
-        adapter = _TestGemma4Adapter()
-        ctx = RecipeContext(
-            cfg={
-                "model_args": {
-                    "vision": {
-                        "image_height": 896,
-                        "num_visual_tokens": 256,
-                    }
-                }
-            },
-            adapter=adapter,
-            processor=SimpleNamespace(image_processor=SimpleNamespace()),
-        )
+                with patch.object(
+                    gemma4_mod, "build_vlm_calibration_inputs", side_effect=build
+                ):
+                    adapter.build_calibration_inputs(ctx)
+                self.assertTrue(processor.image_processor.do_resize)
 
-        with self.assertRaisesRegex(ValueError, "image_height"):
-            adapter.build_calibration_inputs(ctx)
+    def test_invalid_geometry_and_old_profile_are_actionable(self):
+        adapter = Gemma4Adapter()
+        for cfg, message in (
+            ({"calibration": {"image_height": 32}}, "together"),
+            ({"calibration": {"image_height": -1, "image_width": 48}}, "positive"),
+            (
+                {"model_args": {"vision": {"profile": "e2b_66x36_264"}}},
+                "export.vision.profile",
+            ),
+            (
+                {
+                    "calibration": {"image_height": 32, "image_width": 48},
+                    "model_args": {"vision": {"image_height": 48, "image_width": 32}},
+                },
+                "Conflicting",
+            ),
+        ):
+            with self.subTest(cfg=cfg), self.assertRaisesRegex(ValueError, message):
+                adapter._calibration_image_size(cfg)
 
 
 if __name__ == "__main__":

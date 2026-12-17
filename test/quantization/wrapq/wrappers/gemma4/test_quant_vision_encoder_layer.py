@@ -85,11 +85,6 @@ def _vision_position_ids(batch_size: int, seq_len: int) -> torch.Tensor:
     return xy.unsqueeze(0).expand(batch_size, -1, -1).long()
 
 
-def _zero_mask(batch_size: int, q_len: int, k_len: int) -> torch.Tensor:
-    """Return an additive attention mask that keeps every patch token."""
-    return torch.zeros(batch_size, 1, q_len, k_len)
-
-
 @unittest.skipUnless(_has_gemma4_vision(), _SKIP_MSG)
 class TestQuantGemma4VisionEncoderLayer(unittest.TestCase):
     """Validate Gemma4 vision encoder-layer wrapper behavior."""
@@ -111,7 +106,7 @@ class TestQuantGemma4VisionEncoderLayer(unittest.TestCase):
         return {
             "hidden_states": torch.randn(batch_size, seq_len, cfg.hidden_size),
             "position_embeddings": _vision_rope(batch_size, seq_len, cfg.head_dim),
-            "attention_mask": _zero_mask(batch_size, seq_len, seq_len),
+            "attention_mask": None,
             "position_ids": _vision_position_ids(batch_size, seq_len),
         }
 
@@ -199,7 +194,6 @@ class TestQuantGemma4VisionEncoderLayer(unittest.TestCase):
         with torch.no_grad():
             output = adapter(
                 sample["hidden_states"],
-                sample["attention_mask"],
                 sample["position_embeddings"],
             )
 
@@ -222,7 +216,6 @@ class TestQuantGemma4VisionEncoderLayer(unittest.TestCase):
             adapter,
             (
                 sample["hidden_states"],
-                sample["attention_mask"],
                 sample["position_embeddings"],
             ),
             strict=False,

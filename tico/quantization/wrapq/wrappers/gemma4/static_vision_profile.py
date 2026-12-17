@@ -65,6 +65,11 @@ class Gemma4StaticVisionProfile:
         return self.max_soft_tokens * self.pooling_kernel_size**2
 
     @property
+    def graph_num_patches(self) -> int:
+        """Return the static NPU sequence length after host compaction."""
+        return self.num_valid_patches
+
+    @property
     def num_padding_patches(self) -> int:
         """Return the number of padding patches in the fixed input tensor."""
         return self.num_patches - self.num_valid_patches
@@ -250,8 +255,9 @@ class Gemma4StaticVisionProfile:
         self,
         *,
         device: torch.device | str = "cpu",
+        compact: bool = False,
     ) -> torch.Tensor:
-        """Build the canonical row-major patch coordinates and padding suffix."""
+        """Build canonical coordinates for the processor or compact NPU graph."""
         self.validate()
         coords = torch.arange(
             self.num_valid_patches,
@@ -265,6 +271,8 @@ class Gemma4StaticVisionProfile:
             ),
             dim=-1,
         )
+        if compact:
+            return valid_positions.unsqueeze(0)
         padding_positions = torch.full(
             (self.num_padding_patches, 2),
             -1,
@@ -273,9 +281,9 @@ class Gemma4StaticVisionProfile:
         )
         return torch.cat((valid_positions, padding_positions), dim=0).unsqueeze(0)
 
-    def position_ids_sha256(self) -> str:
-        """Return a stable SHA-256 digest for the canonical position tensor."""
-        position_ids = self.build_image_position_ids().contiguous()
+    def position_ids_sha256(self, *, compact: bool = False) -> str:
+        """Hash canonical padded processor or compact graph coordinates."""
+        position_ids = self.build_image_position_ids(compact=compact).contiguous()
         return hashlib.sha256(position_ids.numpy().tobytes()).hexdigest()
 
     def validate_image_position_ids(
@@ -283,14 +291,23 @@ class Gemma4StaticVisionProfile:
         image_position_ids: torch.Tensor,
         *,
         tensor_name: str = "image_position_ids",
+        compact: bool = False,
     ) -> None:
-        """Require a processor position tensor to match this profile exactly."""
+        """Require canonical processor coordinates, or compact graph coordinates."""
         if not isinstance(image_position_ids, torch.Tensor):
             raise TypeError(f"{tensor_name} must be a torch.Tensor.")
+        if image_position_ids.dtype not in (
+            torch.int8,
+            torch.int16,
+            torch.int32,
+            torch.int64,
+            torch.uint8,
+        ):
+            raise ValueError(f"{tensor_name} must contain integer patch coordinates.")
         actual = (
             image_position_ids.detach().to(device="cpu", dtype=torch.long).contiguous()
         )
-        expected = self.build_image_position_ids()
+        expected = self.build_image_position_ids(compact=compact)
         if torch.equal(actual, expected):
             return
 
@@ -306,8 +323,45 @@ class Gemma4StaticVisionProfile:
             f"actual_shape={tuple(actual.shape)}, "
             f"expected_valid_patches={self.num_valid_patches}, "
             f"actual_valid_patches={actual_valid}, "
-            f"expected_sha256={self.position_ids_sha256()}, "
+            f"expected_sha256={self.position_ids_sha256(compact=compact)}, "
             f"actual_sha256={actual_digest}."
+        )
+
+    def compact_inputs(
+        self,
+        pixel_values: torch.Tensor,
+        image_position_ids: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Validate and remove the processor padding suffix on the host.
+
+        Already compact canonical inputs are accepted unchanged. Every other
+        sequence length, geometry, ordering, or padding coordinate is rejected
+        before slicing. Pixel values, including all-zero valid patches, never
+        determine validity. This helper must run before tracing the NPU graph.
+        """
+        self.validate()
+        if not isinstance(pixel_values, torch.Tensor):
+            raise TypeError("pixel_values must be a torch.Tensor.")
+        if not isinstance(image_position_ids, torch.Tensor):
+            raise TypeError("image_position_ids must be a torch.Tensor.")
+        compact = tuple(image_position_ids.shape) == (
+            self.batch_size,
+            self.graph_num_patches,
+            2,
+        )
+        self.validate_image_position_ids(image_position_ids, compact=compact)
+        sequence_length = self.graph_num_patches if compact else self.num_patches
+        expected = (self.batch_size, sequence_length, self.patch_vector_size)
+        if tuple(pixel_values.shape) != expected:
+            raise ValueError(
+                "pixel_values does not match the Gemma4 static vision profile: "
+                f"expected_shape={expected}, actual_shape={tuple(pixel_values.shape)}."
+            )
+        if compact:
+            return pixel_values, image_position_ids
+        return (
+            pixel_values[:, : self.graph_num_patches, :],
+            image_position_ids[:, : self.graph_num_patches, :],
         )
 
     def validate_text_input_ids(
@@ -393,25 +447,8 @@ class Gemma4StaticVisionProfile:
                     f"actual={counts.tolist()}."
                 )
 
-    def validate_wrapped_model(self, wrapped_model: Any) -> None:
-        """Validate profile fields copied into a wrapped Gemma4 model."""
-        wrapped_start_idx = int(getattr(wrapped_model, "visual_start_idx"))
-        wrapped_visual_tokens = int(getattr(wrapped_model, "num_visual_tokens"))
-        if wrapped_start_idx != self.visual_start_idx:
-            raise ValueError(
-                "Wrapped Gemma4 visual_start_idx does not match the static "
-                f"profile: wrapped={wrapped_start_idx}, "
-                f"profile={self.visual_start_idx}."
-            )
-        if wrapped_visual_tokens != self.num_visual_tokens:
-            raise ValueError(
-                "Wrapped Gemma4 num_visual_tokens does not match the static "
-                f"profile: wrapped={wrapped_visual_tokens}, "
-                f"profile={self.num_visual_tokens}."
-            )
-
     def to_vision_model_args(self) -> dict[str, Any]:
-        """Return the normalized model_args.vision representation."""
+        """Return normalized vision fields for export specialization."""
         return {
             "profile": self.name,
             "visual_start_idx": self.visual_start_idx,
@@ -426,6 +463,36 @@ class Gemma4StaticVisionProfile:
         manifest = asdict(self)
         manifest.update(
             {
+                "schema_version": 2,
+                "input_layout": "compact",
+                "processor_num_patches": self.num_patches,
+                "processor_num_padding_patches": self.num_padding_patches,
+                "processor_pixel_values_shape": [
+                    self.batch_size,
+                    self.num_patches,
+                    self.patch_vector_size,
+                ],
+                "graph_num_patches": self.graph_num_patches,
+                "graph_num_padding_patches": 0,
+                "graph_pixel_values_shape": [
+                    self.batch_size,
+                    self.graph_num_patches,
+                    self.patch_vector_size,
+                ],
+                "graph_image_position_ids_shape": [
+                    self.batch_size,
+                    self.graph_num_patches,
+                    2,
+                ],
+                "graph_image_position_ids_sha256": self.position_ids_sha256(
+                    compact=True
+                ),
+                "processor_image_position_ids_shape": [
+                    self.batch_size,
+                    self.num_patches,
+                    2,
+                ],
+                "processor_image_position_ids_sha256": self.position_ids_sha256(),
                 "num_valid_patches": self.num_valid_patches,
                 "num_patches": self.num_patches,
                 "num_padding_patches": self.num_padding_patches,

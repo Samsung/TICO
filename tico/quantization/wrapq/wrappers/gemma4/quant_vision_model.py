@@ -20,6 +20,10 @@ import torch.nn as nn
 from tico.quantization.config.ptq import PTQConfig
 from tico.quantization.wrapq.mode import Mode
 from tico.quantization.wrapq.utils.utils import join_name
+from tico.quantization.wrapq.wrappers.gemma4.utils import (
+    compact_gemma4_vision_inputs,
+    validate_gemma4_vision_position_ids,
+)
 from tico.quantization.wrapq.wrappers.llama.export_adapters import (
     register_fake_quant_meta_kernels_for_dynamic_export,
 )
@@ -33,16 +37,22 @@ from tico.quantization.wrapq.wrappers.registry import try_register
 if TYPE_CHECKING:
     from transformers.models.gemma4.modeling_gemma4 import Gemma4VisionModel
 
+    from tico.quantization.wrapq.wrappers.gemma4.export_adapters import (
+        Gemma4VisionPoolerPrefillExportAdapter,
+    )
+
+    from tico.quantization.wrapq.wrappers.gemma4.static_vision_profile import (
+        Gemma4StaticVisionProfile,
+    )
+
 
 @try_register("transformers.models.gemma4.modeling_gemma4.Gemma4VisionModel")
 class QuantGemma4VisionModel(QuantModuleBase):
     """PTQ wrapper for the Gemma4 vision model.
 
-    This wrapper supports two modes:
-    1. Runtime mode (forward): Supports dynamic tensor shapes and conditional branching
-       (config.standardize can be True or False). Not exportable.
-    2. Export mode (forward_export): Static tensor shapes with configuration-time
-       standardization selection. Exportable via torch.export.
+    Every prepared vision model uses compact, mask-free execution. Eager
+    inputs retain HF preprocessing and may contain different rectangular grids;
+    forward_export specializes one grid without changing the checkpoint contract.
 
     The vision model encodes image pixels into visual soft tokens through:
     - Patch embedder: Projects pixels to patch embeddings with position encoding
@@ -53,6 +63,9 @@ class QuantGemma4VisionModel(QuantModuleBase):
 
     std_bias: torch.Tensor
     std_scale: torch.Tensor
+    patch_embedder_export: nn.Module
+    encoder_export: nn.Module
+    pooler_export: "Gemma4VisionPoolerPrefillExportAdapter"
 
     def __init__(
         self,
@@ -65,6 +78,7 @@ class QuantGemma4VisionModel(QuantModuleBase):
         super().__init__(qcfg, fp_name=fp_name)
         self.module = fp_model
         self.config = fp_model.config
+        self._vision_execution_contract = "compact-mask-free-v2"
 
         # Wrap submodules with PTQWrapper
         # Note: These will use specialized wrappers (QuantGemma4VisionPatchEmbedder,
@@ -117,6 +131,81 @@ class QuantGemma4VisionModel(QuantModuleBase):
             self._make_obs("std_scale") if self.config.standardize else None
         )
 
+    def require_compact_vision_contract(self) -> None:
+        """Require the universal computation and normal observer readiness."""
+        if getattr(self, "_vision_execution_contract", None) != "compact-mask-free-v2":
+            raise RuntimeError(
+                "Incompatible Gemma4 vision checkpoint contract; reprepare, recalibrate and regenerate the checkpoint for universal compact vision."
+            )
+        self.require_entry_available()
+        if self._mode is Mode.QUANT:
+            self.require_capability("required")
+
+    def get_extra_state(self):
+        state = super().get_extra_state()
+        state["vision_execution_contract"] = self._vision_execution_contract
+        return state
+
+    def set_extra_state(self, state):
+        if (
+            not isinstance(state, dict)
+            or state.get("vision_execution_contract") != "compact-mask-free-v2"
+        ):
+            raise RuntimeError(
+                "Incompatible Gemma4 vision checkpoint contract; reprepare, recalibrate and regenerate the checkpoint for universal compact vision."
+            )
+        super().set_extra_state(state)
+        self._vision_execution_contract = state["vision_execution_contract"]
+
+    def __getstate__(self):
+        state = super().__getstate__()
+        for name in (
+            "patch_embedder_export",
+            "encoder_export",
+            "pooler_export",
+            "output_length",
+            "num_valid_pool_outputs",
+        ):
+            state.pop(name, None)
+        return state
+
+    def __setstate__(self, state):
+        super().__setstate__(state)
+        if getattr(self, "_vision_execution_contract", None) != "compact-mask-free-v2":
+            raise RuntimeError(
+                "Incompatible Gemma4 vision checkpoint contract; reprepare, recalibrate and regenerate the checkpoint for universal compact vision."
+            )
+
+    def _load_from_state_dict(
+        self,
+        state_dict,
+        prefix,
+        local_metadata,
+        strict,
+        missing_keys,
+        unexpected_keys,
+        error_msgs,
+    ):
+        if prefix + "_extra_state" not in state_dict:
+            raise RuntimeError(
+                "Missing Gemma4 compact vision checkpoint contract; reprepare, recalibrate and regenerate the checkpoint."
+            )
+        super()._load_from_state_dict(
+            state_dict,
+            prefix,
+            local_metadata,
+            strict,
+            missing_keys,
+            unexpected_keys,
+            error_msgs,
+        )
+
+    def _validate_loaded_state(self) -> None:
+        if self._vision_execution_contract != "compact-mask-free-v2":
+            raise RuntimeError(
+                "Incompatible Gemma4 compact vision checkpoint contract; reprepare and recalibrate."
+            )
+
     def observation_sources(self):
         static: tuple[StaticObservationSource, ...] = ()
         if self.config.standardize:
@@ -149,30 +238,42 @@ class QuantGemma4VisionModel(QuantModuleBase):
             self._collect_static(self.obs_std_scale, self.std_scale)
 
     def forward(
-        self,
-        pixel_values: torch.Tensor,
-        pixel_position_ids: torch.Tensor,
-        **kwargs,
+        self, pixel_values: torch.Tensor, pixel_position_ids: torch.Tensor, **kwargs
     ):
-        """Run Gemma4 vision model with dynamic shapes and conditional branching.
+        """Compact native HF image/frame grids and execute each independently.
 
-        This forward method supports:
-        - Dynamic output_length computation from pixel_values shape
-        - Conditional standardization based on config.standardize
-
-        This method is NOT exportable via torch.export due to dynamic operations.
-        Use forward_export() for export.
-
-        Args:
-            pixel_values: Image pixels with shape (batch, channels, height, width)
-                or list of (1, channels, height, width) for variable sizes.
-            pixel_position_ids: Patch positions with shape (batch_size, max_patches, 2).
-                Padding patches are indicated by (-1, -1).
-            **kwargs: Additional arguments passed to encoder.
-
-        Returns:
-            BaseModelOutputWithPast with last_hidden_state containing visual soft tokens.
+        Both padded and compact canonical inputs are accepted. All external
+        rows are validated before any observation; different valid lengths are
+        never repadded inside the model. Visual tokens concatenate in image order.
         """
+        from transformers.models.gemma4.modeling_gemma4 import BaseModelOutputWithPast
+
+        self.require_compact_vision_contract()
+        compact_inputs = compact_gemma4_vision_inputs(
+            pixel_values,
+            pixel_position_ids,
+            patch_size=self.config.patch_size,
+            pooling_kernel_size=self.config.pooling_kernel_size,
+            position_embedding_size=self.config.position_embedding_size,
+        )
+        try:
+            outputs = [
+                self._forward_vision(pixels, positions, **kwargs).last_hidden_state
+                for pixels, positions in compact_inputs
+            ]
+        except RuntimeError as exc:
+            if "channel extent" not in str(exc) and "channel axis" not in str(exc):
+                raise
+            raise RuntimeError(
+                f"{exc} Gemma4 variable vision geometry requires compatible observer axes: "
+                "use per-tensor or feature/head-axis activation observers, or reprepare "
+                "and recalibrate for the requested geometry."
+            ) from exc
+        return BaseModelOutputWithPast(
+            last_hidden_state=cast(torch.FloatTensor, torch.cat(outputs, dim=0))
+        )
+
+    def _forward_vision(self, pixel_values, pixel_position_ids, **kwargs):
         from transformers.models.gemma4.modeling_gemma4 import BaseModelOutputWithPast
 
         # Compute output_length dynamically
@@ -192,7 +293,8 @@ class QuantGemma4VisionModel(QuantModuleBase):
         # Encoder
         output = self.encoder(
             inputs_embeds=inputs_embeds,
-            attention_mask=~padding_positions,  # encoder expects True=valid
+            attention_mask=None,
+            _positions_validated=True,
             pixel_position_ids=pixel_position_ids,
             **kwargs,
         )
@@ -243,7 +345,7 @@ class QuantGemma4VisionModel(QuantModuleBase):
         """Run the pixel-values-only static vision graph for torch.export.
 
         All position-dependent tensors are materialized by ``as_export_module``.
-        The exported ABI therefore contains only the processor's padded patch
+        The exported ABI therefore contains only the compact static patch
         values and cannot mix runtime coordinates with baked encoder or pooler
         templates.
         """
@@ -260,7 +362,8 @@ class QuantGemma4VisionModel(QuantModuleBase):
         # Static profiles place all valid pooled rows in one prefix.  Slice and
         # reshape reproduce eager ``hidden_states[pooler_mask]`` without a
         # Boolean tensor in the exported graph.
-        hidden_states = hidden_states[:, : self.num_valid_pool_outputs, :]
+        if self.num_valid_pool_outputs != self.output_length:
+            hidden_states = hidden_states[:, : self.num_valid_pool_outputs, :]
         hidden_states = hidden_states.reshape(-1, self.config.hidden_size)
         hidden_states = self._fq(hidden_states, self.obs_strip_padding)
 
@@ -285,6 +388,7 @@ class QuantGemma4VisionModel(QuantModuleBase):
         *,
         pixel_position_ids: torch.Tensor,
         spatial_pooling: bool = False,
+        static_profile: Optional["Gemma4StaticVisionProfile"] = None,
         **kwargs,
     ) -> nn.Module:
         """Prepare the model for torch.export by precomputing static tensors.
@@ -333,30 +437,51 @@ class QuantGemma4VisionModel(QuantModuleBase):
                 f"got {tuple(pixel_position_ids.shape)}."
             )
 
-        pooling_kernel_size = self.config.pooling_kernel_size
-        max_patches = pixel_position_ids.shape[-2]
-        self.output_length = max_patches // (pooling_kernel_size * pooling_kernel_size)
-        assert (
-            self.output_length * (pooling_kernel_size * pooling_kernel_size)
-            == max_patches
-        ), "max_patches must be divisible by pooling_kernel_size^2"
+        if static_profile is not None:
+            static_profile.validate(vision_config=self.config)
+            static_profile.validate_image_position_ids(pixel_position_ids, compact=True)
+
+        self.require_compact_vision_contract()
+        _, _, max_patches = validate_gemma4_vision_position_ids(
+            pixel_position_ids,
+            pooling_kernel_size=self.config.pooling_kernel_size,
+            position_embedding_size=self.config.position_embedding_size,
+            allow_padding=False,
+        )
+        self.output_length = max_patches // self.config.pooling_kernel_size**2
 
         padding_positions = (pixel_position_ids == -1).all(dim=-1)
 
-        self.patch_embedder_export = self.patch_embedder.as_export_module(
-            mode=mode,
-            pixel_position_ids=pixel_position_ids,
-            padding_positions=padding_positions,
+        object.__setattr__(
+            self,
+            "patch_embedder_export",
+            self.patch_embedder.as_export_module(
+                mode=mode,
+                pixel_position_ids=pixel_position_ids,
+                padding_positions=padding_positions,
+            ),
         )
-        self.encoder_export = self.encoder.as_export_module(
-            mode=mode,
-            pixel_position_ids=pixel_position_ids,
+        object.__setattr__(
+            self,
+            "encoder_export",
+            self.encoder.as_export_module(
+                mode=mode,
+                pixel_position_ids=pixel_position_ids,
+            ),
         )
-        self.pooler_export = self.pooler.as_export_module(
-            mode=mode,
-            output_length=self.output_length,
-            pixel_position_ids=pixel_position_ids,
-            spatial_pooling=spatial_pooling,
+        profile_kwargs = (
+            {"static_profile": static_profile} if static_profile is not None else {}
+        )
+        object.__setattr__(
+            self,
+            "pooler_export",
+            self.pooler.as_export_module(
+                mode=mode,
+                output_length=self.output_length,
+                pixel_position_ids=pixel_position_ids,
+                spatial_pooling=spatial_pooling,
+                **profile_kwargs,
+            ),
         )
         self.num_valid_pool_outputs = int(self.pooler_export.num_valid_outputs)
         if not 0 < self.num_valid_pool_outputs <= self.output_length:

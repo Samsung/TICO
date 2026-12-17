@@ -22,6 +22,7 @@ own quantized tensor compute, including PLE projection/combine stages. Initial
 prefill can produce separate prefix and last-valid-token suffix layer ranges.
 """
 
+import warnings
 from dataclasses import dataclass
 from typing import Any, cast, Optional, TYPE_CHECKING, TypedDict
 
@@ -67,6 +68,9 @@ from tico.quantization.wrapq.wrappers.gemma4.quant_text_decoder_layer import (
 from tico.quantization.wrapq.wrappers.gemma4.quant_text_model import (
     QuantGemma4TextModel,
 )
+from tico.quantization.wrapq.wrappers.gemma4.quant_vision_model import (
+    QuantGemma4VisionModel,
+)
 from tico.quantization.wrapq.wrappers.gemma4.rope import prepare_gemma4_rope_sin
 from tico.quantization.wrapq.wrappers.gemma4.static_vision_profile import (
     DEFAULT_GEMMA4_STATIC_VISION_PROFILE,
@@ -76,8 +80,11 @@ from tico.quantization.wrapq.wrappers.gemma4.static_vision_profile import (
 from tico.quantization.wrapq.wrappers.gemma4.utils import (
     assert_gemma4_dense_no_moe,
     build_decode_attention_mask,
+    FinalizeCompatibility,
     gemma4_decode_capacity,
+    gemma4_finalize_is_approximate,
     gemma4_layer_type_head_dim,
+    resolve_gemma4_finalize_compatibility,
     resolve_gemma4_shared_kv_suffix,
     StaticGemma4Layout,
     validate_gemma4_compact_decode_quantization,
@@ -96,7 +103,7 @@ class _SplitPrefillPLE:
 
 
 class _RawGemma4Inputs(TypedDict):
-    """Unpadded processor tensors cached for numerical verification."""
+    """Original processor tensors, including vision padding, for verification."""
 
     input_ids: torch.Tensor
     pixel_values: torch.Tensor
@@ -104,7 +111,7 @@ class _RawGemma4Inputs(TypedDict):
 
 
 class Gemma4StaticBatch(TypedDict):
-    """Tensor inputs and optional reference inputs for a static Gemma4 prefill."""
+    """Compact vision inputs, padded text inputs, and optional processor references."""
 
     llm_input_ids: torch.Tensor
     pixel_values: torch.Tensor
@@ -408,10 +415,16 @@ class StaticGemma4RuntimeConfig:
     rope: RopeConvention = "pre_negated_sin"
     last_token_only_prefill: bool = False
     ple_prefill_split: bool = False
+    finalize_compatibility: Optional[FinalizeCompatibility | str] = None
     text_artifacts: Optional[str] = None
     decode_kv_policy: Optional[str] = None
 
     def __post_init__(self) -> None:
+        if self.finalize_compatibility is not None:
+            self.finalize_compatibility = resolve_gemma4_finalize_compatibility(
+                self.finalize_compatibility,
+                field_name="debug.static_gemma4_runtime.finalize_compatibility",
+            )
         if self.decode_kv_policy not in (
             None,
             "compact_sliding_v1",
@@ -442,6 +455,7 @@ class StaticGemma4Runtime:
         rope: RopeConvention = "pre_negated_sin",
         last_token_only_prefill: bool = False,
         ple_prefill_split: bool = False,
+        finalize_compatibility: Optional[FinalizeCompatibility | str] = None,
         text_artifacts: Optional[str] = None,
         decode_kv_policy: Optional[str] = None,
         quantized_model: Optional[nn.Module] = None,
@@ -454,6 +468,17 @@ class StaticGemma4Runtime:
         a wrapper whose RoPE convention differs from ``rope``.
         """
         layout.validate()
+        self._requested_finalize_compatibility = (
+            None
+            if finalize_compatibility is None
+            else resolve_gemma4_finalize_compatibility(
+                finalize_compatibility, field_name="finalize_compatibility"
+            )
+        )
+        self.finalize_compatibility = (
+            self._requested_finalize_compatibility or FinalizeCompatibility.STRICT
+        )
+        self._approximate_finalize_warned = False
         if type(last_token_only_prefill) is not bool:
             raise ValueError("last_token_only_prefill must be a boolean.")
         if type(ple_prefill_split) is not bool:
@@ -464,7 +489,6 @@ class StaticGemma4Runtime:
 
         model = cast("Gemma4ForConditionalGeneration", model)
         self.model = model.eval().to(device)
-        self.processor = processor
 
         self.layout = layout
         self.device = torch.device(device)
@@ -479,6 +503,9 @@ class StaticGemma4Runtime:
             vision_config=model.config.vision_config,
         )
         vision_profile.validate_processor(processor)
+        from tico.quantization.recipes.data.gemma4 import Gemma4StaticProcessor
+
+        self.processor = Gemma4StaticProcessor(processor, vision_profile, compact=False)
         if layout.visual_start_idx != vision_profile.visual_start_idx:
             raise ValueError(
                 "StaticGemma4Layout.visual_start_idx does not match the vision "
@@ -652,6 +679,15 @@ class StaticGemma4Runtime:
                 self, "_requested_decode_kv_policy", None
             ),
         )
+        requested_policy = getattr(self, "_requested_finalize_compatibility", None)
+        if (
+            requested_policy is not None
+            and requested_policy != pipeline.finalize_compatibility
+        ):
+            raise ValueError(
+                "Runtime finalize_compatibility conflicts with the saved Gemma4 "
+                "text pipeline policy; the exported manifest is authoritative."
+            )
         if (
             pipeline.suffix_start != self.shared_kv_suffix_start
             or pipeline.producer_indices != self.shared_kv_producers
@@ -682,6 +718,7 @@ class StaticGemma4Runtime:
                 or spec["sliding_window"] != attention.sliding_window
             ):
                 raise ValueError("Gemma4 text pipeline attention geometry mismatch.")
+        self.finalize_compatibility = pipeline.finalize_compatibility
         self.decode_kv_policy = pipeline.decode_kv_policy
         self.prefill_layers = nn.ModuleList(pipeline.prefill_layers)
         self.decode_layers = nn.ModuleList(pipeline.decode_layers)
@@ -695,26 +732,55 @@ class StaticGemma4Runtime:
         self.layer_caches = []
         self.past_len = 0
 
+    def _prepare_vision_inputs(
+        self,
+        pixel_values: torch.Tensor,
+        image_position_ids: Optional[torch.Tensor],
+        *,
+        dtype: Optional[torch.dtype] = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Validate the host boundary and transfer only compact pixel values.
+
+        Coordinates remain on the host: the cached graph already owns its RoPE
+        and positional templates. No mutation receipts or device-side validation
+        state are needed between invocations.
+        """
+        if image_position_ids is None:
+            raise ValueError(
+                "Gemma4 static vision prefill requires image_position_ids."
+            )
+        pixel_values, image_position_ids = self.vision_profile.compact_inputs(
+            pixel_values, image_position_ids.cpu()
+        )
+        return pixel_values.to(device=self.device, dtype=dtype), image_position_ids
+
     def _get_or_create_vision_prefill(
         self,
         image_position_ids: Optional[torch.Tensor],
     ) -> nn.Module:
-        """Validate processor coordinates and return a pixel-values-only module."""
+        """Validate compact host coordinates and return a pixel-values-only module."""
         if image_position_ids is None:
             raise ValueError(
                 "Gemma4 static vision prefill requires image_position_ids from "
                 "the processor."
             )
-        self.vision_profile.validate_image_position_ids(image_position_ids)
+        self.vision_profile.validate_image_position_ids(
+            image_position_ids, compact=True
+        )
 
         if self.vision_prefill is None:
+            vision_tower = self._wrapped_model.vision_tower
+            vision_model = getattr(vision_tower, "wrapped", vision_tower)
+            if isinstance(vision_model, QuantGemma4VisionModel):
+                vision_model.require_compact_vision_contract()
             static_position_ids = self.vision_profile.build_image_position_ids(
-                device=self.device
+                device=self.device, compact=True
             )
             self.vision_prefill = (
                 build_gemma4_vision_prefill_export_module(
                     self._wrapped_model,
                     pixel_position_ids=static_position_ids,
+                    static_profile=self.vision_profile,
                 )
                 .to(self.device)
                 .eval()
@@ -809,10 +875,39 @@ class StaticGemma4Runtime:
             return
         validate_gemma4_single_token_quantization(
             self.prefill_layers[self.shared_kv_suffix_start :],
+            finalize_compatibility=getattr(
+                self, "finalize_compatibility", FinalizeCompatibility.STRICT
+            ),
             per_layer_input_observer=getattr(
                 self.text_model, "obs_per_layer_inputs", None
             ),
         )
+
+    def _warn_approximate_finalize(self) -> None:
+        """Report an actual attention substitution once per runtime instance."""
+        if getattr(self, "_approximate_finalize_warned", False):
+            return
+        pipeline = getattr(self, "_text_pipeline", None)
+        approximate = (
+            pipeline.finalize_is_approximate
+            if pipeline is not None
+            else gemma4_finalize_is_approximate(
+                self.prefill_layers[self.shared_kv_suffix_start :],
+                finalize_compatibility=getattr(
+                    self, "finalize_compatibility", FinalizeCompatibility.STRICT
+                ),
+            )
+        )
+        if approximate:
+            warnings.warn(
+                "Gemma4 approximate finalize substitutes unrolled Q=1 attention "
+                "for SDPA prefill in the shared-KV suffix. Numerical equivalence "
+                "is not guaranteed; deployment accuracy must be independently "
+                "evaluated.",
+                RuntimeWarning,
+                stacklevel=3,
+            )
+            self._approximate_finalize_warned = True
 
     def _get_split_ple_stages(
         self,
@@ -938,6 +1033,16 @@ class StaticGemma4Runtime:
         inputs = self.processor(
             text=prompt, images=image, return_tensors="pt", padding=False
         )
+        # CRITICAL: image_token_id from self.config, NOT self.text_config
+        image_token_id = getattr(self.config, "image_token_id", None)
+
+        if image_token_id is None:
+            raise ValueError("Gemma4 config.image_token_id is required.")
+        self.vision_profile.validate_processor_outputs(
+            inputs,
+            image_token_id=int(image_token_id),
+        )
+
         input_ids = inputs["input_ids"].squeeze(0)
         attention_mask = inputs.get("attention_mask", None)
         if attention_mask is not None:
@@ -966,16 +1071,6 @@ class StaticGemma4Runtime:
                 f"Input sequence length {seq_len} exceeds max_seq {max_seq}"
             )
 
-        # CRITICAL: image_token_id from self.config, NOT self.text_config
-        image_token_id = getattr(self.config, "image_token_id", None)
-
-        if image_token_id is None:
-            raise ValueError("Gemma4 config.image_token_id is required.")
-        self.vision_profile.validate_processor_outputs(
-            inputs,
-            image_token_id=int(image_token_id),
-        )
-
         padded_input_ids = torch.full(
             (max_seq,), pad_token_id, dtype=input_ids.dtype, device=self.device
         )
@@ -992,16 +1087,22 @@ class StaticGemma4Runtime:
         pixel_values = inputs.get("pixel_values", None)
         if pixel_values is None:
             raise ValueError("Processor did not return pixel_values")
-        pixel_values = pixel_values.to(self.device)
 
         image_position_ids = inputs.get("image_position_ids", None)
         if image_position_ids is None:
             raise ValueError("Processor did not return image_position_ids")
-        image_position_ids = image_position_ids.to(self.device)
+        # validate_processor_outputs above already checked the complete padded
+        # geometry and pixel shape. Reuse that result at this host boundary.
+        pixel_values = pixel_values[:, : self.vision_profile.graph_num_patches, :].to(
+            self.device
+        )
+        image_position_ids = image_position_ids[
+            :, : self.vision_profile.graph_num_patches, :
+        ].cpu()
 
         valid_length = torch.tensor([seq_len], dtype=torch.long, device=self.device)
 
-        # Cache raw (unpadded) processor output so that verification steps
+        # Cache the original processor output so that verification steps
         # (e.g. verify_step_prefill) can reuse it without re-running the
         # processor, which involves expensive image preprocessing.
         raw_inputs: _RawGemma4Inputs = {
@@ -1126,12 +1227,13 @@ class StaticGemma4Runtime:
         self._validate_prefill_finalize(enabled)
         # An explicit full reference call always uses the original PLE producer.
         split = split and enabled and self._has_split_ple()
+        pixel_values, image_position_ids = self._prepare_vision_inputs(
+            batch["pixel_values"],
+            batch.get("image_position_ids"),
+            dtype=self.model.dtype,
+        )
         llm_input_ids = batch["llm_input_ids"].to(self.device)
         valid_len = self._prefill_valid_length(llm_input_ids, batch)
-        pixel_values = batch["pixel_values"].to(self.device).to(self.model.dtype)
-        image_position_ids = batch.get("image_position_ids")
-        if image_position_ids is not None:
-            image_position_ids = image_position_ids.to(self.device)
 
         text_embeds = self.token_embedding(llm_input_ids)
         vision_prefill = self._get_or_create_vision_prefill(image_position_ids)
@@ -1349,6 +1451,8 @@ class StaticGemma4Runtime:
             )
             for index in range(boundary)
         ]
+        if boundary < len(self.prefill_layers):
+            self._warn_approximate_finalize()
         self.layer_caches = self._allocate_empty_cache(
             hidden_states.shape[0], hidden_states.dtype
         )
@@ -1895,10 +1999,12 @@ def verify_step_vision_prefill(
     # Cast pixel_values to the model's dtype (BFloat16) to match the
     # quantized vision tower weights.  The HF processor outputs float32.
     model_dtype = runtime.model.dtype
-    pixel_values = batch["pixel_values"].to(runtime.device).to(model_dtype)
-    image_position_ids = batch.get("image_position_ids")
-    if image_position_ids is not None:
-        image_position_ids = image_position_ids.to(runtime.device)
+    pixel_values, image_position_ids = StaticGemma4Runtime._prepare_vision_inputs(
+        runtime,
+        batch["pixel_values"],
+        batch.get("image_position_ids"),
+        dtype=model_dtype,
+    )
 
     # --- Runtime side ---
     vision_prefill = runtime._get_or_create_vision_prefill(image_position_ids)
@@ -1908,9 +2014,22 @@ def verify_step_vision_prefill(
     # model.get_image_features() returns BaseModelOutputWithPooling whose
     # .pooler_output contains the embed_vision projection of the vision
     # tower's last_hidden_state.
+    raw_inputs = batch.get("_raw_inputs", batch)
+    if (
+        runtime.vision_profile.num_padding_patches
+        and raw_inputs["pixel_values"].shape[1] != runtime.vision_profile.num_patches
+    ):
+        raise ValueError(
+            "HF vision verification requires original padded processor output "
+            "in batch['_raw_inputs']."
+        )
+    reference_pixels = raw_inputs["pixel_values"].to(runtime.device).to(model_dtype)
+    reference_positions = raw_inputs.get("image_position_ids")
+    if reference_positions is not None:
+        reference_positions = reference_positions.to(runtime.device)
     hf_visual_embeds = runtime.model.get_image_features(
-        pixel_values=pixel_values,
-        image_position_ids=image_position_ids,
+        pixel_values=reference_pixels,
+        image_position_ids=reference_positions,
         return_dict=True,
     ).pooler_output
 
@@ -2654,6 +2773,7 @@ def run_static_gemma4_runtime(cfg: StaticGemma4RuntimeConfig) -> None:
         rope=cfg.rope,
         last_token_only_prefill=cfg.last_token_only_prefill,
         ple_prefill_split=cfg.ple_prefill_split,
+        finalize_compatibility=cfg.finalize_compatibility,
         text_artifacts=cfg.text_artifacts,
         decode_kv_policy=cfg.decode_kv_policy,
         vision_profile=vision_profile,

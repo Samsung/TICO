@@ -137,6 +137,7 @@ def prepare_eager_evaluation(ctx: RecipeContext) -> int:
         },
         "tokenizer": _component_identity(tokenizer),
         "processor": _component_identity(ctx.processor),
+        "preprocessing": to_plain_data(ctx.artifacts.get("evaluation_preprocessing")),
         "context": {
             "requested": eval_cfg.get("max_seq_len"),
             "resolved": max_seq_len,

@@ -18,6 +18,7 @@
 
 # https://github.com/IST-DASLab/gptq/blob/2d65066/gptq.py
 
+import math
 import time
 from typing import Any, Optional
 
@@ -194,6 +195,77 @@ def _bucket_actorder_diag(
     return torch.round(diag_H / precision) * precision
 
 
+class SampleWeightError(ValueError):
+    """Invalid per-batch sample weight (see ``_apply_sample_weight``).
+
+    Subclasses :class:`ValueError` so direct ``add_batch`` callers keep the
+    documented contract; the quantizer's hook wrappers catch this type to
+    attach the ``sample_weights[b]`` entry index and module name context.
+    """
+
+
+def _apply_sample_weight(
+    inp: torch.Tensor, weight, acc_dtype: torch.dtype
+) -> torch.Tensor:
+    """Return ``inp`` scaled so its outer product becomes ``w · x xᵀ``.
+
+    The sqrt-multiply happens on the raw collector input, before the
+    reshape/transpose that merges batch and sequence into rows, so a 1-D
+    tensor weight broadcasts across all dims except dim 0 (every token of
+    row ``r`` gets weight ``w[r]``). ``inp`` is first promoted to
+    ``acc_dtype`` (the dtype of the accumulating Hessian) so the
+    sqrt-multiply cannot overflow low-precision (fp16/bf16) inputs whose
+    weighted contribution is representable in the accumulator. A scalar
+    ``1.0`` (and ``None``, handled by the caller) short-circuits to the
+    exact unweighted input — before any promotion — so the default path
+    stays bit-identical.
+
+    Raises:
+        SampleWeightError: If the weight is invalid for ``inp`` (not scalar
+            or 1-D, wrong length, negative, or non-finite).
+    """
+    if isinstance(weight, torch.Tensor):
+        if weight.dim() == 0:
+            # 0-dim tensor: scalar in tensor form.
+            weight = weight.item()
+        else:
+            if weight.dim() != 1:
+                raise SampleWeightError(
+                    "per-batch sample weight must be a scalar or a 1-D "
+                    f"tensor. got {weight.dim()} dims"
+                )
+            if weight.numel() != inp.shape[0]:
+                raise SampleWeightError(
+                    "per-row sample weight length "
+                    f"({weight.numel()}) must match the batch input's "
+                    f"first dimension ({inp.shape[0]})"
+                )
+            # Promote inp to the accumulation dtype before the multiply so
+            # the sqrt-multiply cannot overflow fp16/bf16 inputs. Compute
+            # the sqrt in fp32 and cast to the accumulation dtype: sqrt at
+            # fp16/bf16 precision would lose accuracy. Only the non-default
+            # weighted path is affected.
+            inp = inp.to(acc_dtype)
+            sqrt_w = (
+                weight.to(torch.float32)
+                .sqrt()
+                .to(device=inp.device, dtype=acc_dtype)
+                .view(-1, *([1] * (inp.dim() - 1)))
+            )
+            return inp * sqrt_w
+    w = float(weight)
+    if w == 1.0:
+        return inp
+    if not math.isfinite(w) or w < 0.0:
+        raise SampleWeightError(
+            f"sample weight must be non-negative and finite. got {w}"
+        )
+    # Scale inp (not H) by sqrt(w), promoting inp to the accumulation dtype
+    # first so fp16/bf16 inputs cannot overflow: (x·√w)(x·√w)ᵀ = w·x xᵀ,
+    # which keeps the accumulated matrix positive semi-definite.
+    return inp.to(acc_dtype) * math.sqrt(w)
+
+
 class GPTQ:
     def __init__(self, layer):
         self.layer = layer
@@ -213,7 +285,24 @@ class GPTQ:
         self.nsamples = 0
         self.quantizer: Quantizer = Quantizer()
 
-    def add_batch(self, inp: torch.Tensor, out: Any):
+    def add_batch(self, inp: torch.Tensor, out: Any, *, weight=None):
+        # Weighted Hessian accumulation (GPTQConfig.sample_weights): scale
+        # the raw input by sqrt(weight) before the reshape/transpose that
+        # flattens to [rows, columns], so that (x·√w)(x·√w)ᵀ = w·x xᵀ per
+        # row. For a scalar weight this scales the whole batch contribution;
+        # for a 1-D tensor weight of length inp.shape[0] every token of row
+        # r gets weight w[r]. Weights are raw multiplicative coefficients --
+        # there is no implicit normalization -- and GPTQ's update is
+        # invariant to a uniform scale of H as long as no dead columns
+        # exist: damping is derived from mean(diag(H)) and thus scales with
+        # H, but fasterquant() patches zero-diagonal dead columns with the
+        # absolute value 1 (which does not scale), so with dead columns a
+        # rescaled H changes the relative damping strength. Either way
+        # callers need not renormalize. nsamples below keeps counting raw
+        # (unweighted) rows.
+        if weight is not None:
+            assert self.H is not None
+            inp = _apply_sample_weight(inp, weight, acc_dtype=self.H.dtype)
         if len(inp.shape) == 2:
             inp = inp.unsqueeze(0)
         tmp = inp.shape[0]

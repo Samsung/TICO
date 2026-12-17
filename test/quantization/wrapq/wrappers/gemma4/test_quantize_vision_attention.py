@@ -105,7 +105,7 @@ class TestGemma4VisionAttentionSmoke(unittest.TestCase):
                 seq_len,
                 self.cfg.head_dim,
             ),
-            "attention_mask": torch.zeros(batch_size, 1, seq_len, seq_len),
+            "attention_mask": None,
             "position_ids": _vision_position_ids(batch_size, seq_len),
         }
 

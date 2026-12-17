@@ -120,6 +120,48 @@ class GPTQStage(Stage):
         return sensitivity
 
     @classmethod
+    def _sensitivity_contract(cls, ctx: RecipeContext) -> dict[str, Any] | None:
+        """Ask the adapter for input semantics before reusing a persistent cache."""
+        hook = getattr(ctx.adapter, "get_calibration_contract", None)
+        contract = hook(ctx) if callable(hook) else None
+        if contract is None:
+            return None
+        return {
+            "version": 1,
+            "input_contract": contract,
+            "datasets": cls._calibration_dataset_spec(
+                ctx.cfg.get("calibration", {}), ctx.cfg.get("runtime", {})
+            ),
+        }
+
+    @staticmethod
+    def _sensitivity_manifest_path(path: Path) -> Path:
+        return path.with_name(path.name + ".manifest.json")
+
+    @classmethod
+    def _validate_sensitivity_contract(
+        cls, path: Path, contract: dict[str, Any] | None
+    ) -> None:
+        if contract is None:
+            return
+        manifest = cls._sensitivity_manifest_path(path)
+        if not manifest.exists() or json.loads(manifest.read_text()) != contract:
+            raise ValueError(
+                "GPTQ sensitivity cache has missing or incompatible calibration "
+                "input provenance. Recompute with sensitivity.mode=save (or use "
+                "a new cache path) for this preprocessing and execution contract."
+            )
+
+    @classmethod
+    def _save_sensitivity_contract(
+        cls, path: Path, contract: dict[str, Any] | None
+    ) -> None:
+        if contract is not None:
+            cls._sensitivity_manifest_path(path).write_text(
+                json.dumps(contract, indent=2, sort_keys=True) + "\n"
+            )
+
+    @classmethod
     def _resolve_sensitivity(
         cls,
         ctx: RecipeContext,
@@ -132,22 +174,27 @@ class GPTQStage(Stage):
             return cls._compute_sensitivity(ctx)
 
         assert path is not None
+        contract = cls._sensitivity_contract(ctx)
 
         if mode == "load":
+            cls._validate_sensitivity_contract(path, contract)
             return cls._load_sensitivity(path)
 
         if mode == "save":
             sensitivity = cls._compute_sensitivity(ctx)
             cls._save_sensitivity(path, sensitivity)
+            cls._save_sensitivity_contract(path, contract)
             ctx.artifacts["gptq_sensitivity_path"] = str(path)
             return sensitivity
 
         if mode == "cache":
             if path.exists():
+                cls._validate_sensitivity_contract(path, contract)
                 return cls._load_sensitivity(path)
 
             sensitivity = cls._compute_sensitivity(ctx)
             cls._save_sensitivity(path, sensitivity)
+            cls._save_sensitivity_contract(path, contract)
             ctx.artifacts["gptq_sensitivity_path"] = str(path)
             return sensitivity
 

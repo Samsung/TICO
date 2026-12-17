@@ -378,12 +378,22 @@ def to_circle_qparam(qparam: QuantParam):
 
 
 def quant_min_max(dtype: str):
-    if dtype == "uint8":
+    if dtype == "uint4":
+        return (0, 15)
+    elif dtype == "uint8":
         return (0, 255)
     elif dtype == "int16":
         return (-32768, 32767)
     else:
         raise NotImplementedError(f"NYI dtype: {dtype}")
+
+
+_QUANT_STORAGE_DTYPE = {"uint4": "uint8"}
+
+
+def quant_storage_dtype(dtype: str) -> torch.dtype:
+    """Return the PyTorch storage dtype for a logical quantization dtype."""
+    return getattr(torch, _QUANT_STORAGE_DTYPE.get(dtype, dtype))
 
 
 def get_quant_dtype(qmin: int, qmax: int):

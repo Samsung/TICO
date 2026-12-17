@@ -30,7 +30,7 @@ from tico.utils.errors import NotYetSupportedError
 from tico.utils.graph import create_node
 from tico.utils.passes import PassBase, PassResult
 from tico.utils.trace_decorators import trace_graph_diff_on_pass
-from tico.utils.utils import quant_min_max
+from tico.utils.utils import quant_min_max, quant_storage_dtype
 from tico.utils.validate_args_kwargs import (
     AddTensorArgs,
     BmmArgs,
@@ -100,7 +100,7 @@ def _insert_quantize_op_after(node):
     scale = qparam.scale[0]
     zerop = qparam.zero_point[0]
     min_, max_ = quant_min_max(qparam.dtype)
-    dtype = getattr(torch, qparam.dtype)
+    dtype = quant_storage_dtype(qparam.dtype)
     with graph.inserting_after(node):
         q_args = (node, scale, zerop, min_, max_, dtype)
         quantize = create_node(

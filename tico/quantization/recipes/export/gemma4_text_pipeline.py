@@ -30,8 +30,11 @@ from torch import nn
 
 from tico.circle.runtime import CircleReferenceRuntime, ExecutionMode
 from tico.quantization.wrapq.wrappers.gemma4.utils import (
+    FinalizeCompatibility,
     gemma4_decode_capacity,
+    gemma4_finalize_attention_is_approximate,
     gemma4_finalize_attention_layout_issue,
+    resolve_gemma4_finalize_compatibility,
 )
 from tico.utils.signature import ModelInputSpec
 
@@ -162,6 +165,8 @@ class Gemma4TextPipeline:
     rope_convention: str
     decode_kv_policy: str
     decode_capacities: tuple[int, ...]
+    finalize_compatibility: FinalizeCompatibility = FinalizeCompatibility.STRICT
+    finalize_is_approximate: bool = False
 
 
 def load_gemma4_text_pipeline(
@@ -181,7 +186,11 @@ def load_gemma4_text_pipeline(
         )
     manifest = json.loads(manifest_path.read_text())
     version = manifest.get("schema_version")
-    if version not in (1, 2, 3) or manifest.get("model_family") != "gemma4":
+    if (
+        type(version) is not int
+        or version not in (1, 2, 3, 4)
+        or manifest.get("model_family") != "gemma4"
+    ):
         raise ValueError("Unsupported Gemma4 text pipeline schema.")
     policy = "full_capacity_v1" if version == 1 else manifest.get("decode_kv_policy")
     if (
@@ -197,6 +206,30 @@ def load_gemma4_text_pipeline(
         raise ValueError("Unsupported Gemma4 finalize contract.")
     if type(manifest.get("finalize_supported")) is not bool:
         raise ValueError("Gemma4 finalize capability must be explicit.")
+    # Older schemas advertise strict equivalence only. They cannot opt in by
+    # adding a field that an older loader would silently ignore.
+    compatibility = resolve_gemma4_finalize_compatibility(
+        (
+            manifest.get("finalize_compatibility", "strict")
+            if version < 4
+            else manifest.get("finalize_compatibility")
+        ),
+        field_name="Gemma4 manifest finalize_compatibility",
+    )
+    advertised_approximate = manifest.get("finalize_is_approximate", False)
+    if type(advertised_approximate) is not bool or (
+        version == 4 and "finalize_is_approximate" not in manifest
+    ):
+        raise ValueError("Gemma4 finalize_is_approximate must be an explicit boolean.")
+    if version < 4 and (
+        compatibility is not FinalizeCompatibility.STRICT or advertised_approximate
+    ):
+        raise ValueError("Legacy Gemma4 schemas require strict finalize compatibility.")
+    if advertised_approximate and (
+        compatibility is not FinalizeCompatibility.APPROXIMATE
+        or not manifest["finalize_supported"]
+    ):
+        raise ValueError("Contradictory Gemma4 finalize approximation metadata.")
     if manifest.get("rope_convention") != "pre_negated_sin":
         raise ValueError("Gemma4 saved text stages require pre_negated_sin RoPE.")
     capacity = manifest["max_seq_len"]
@@ -254,15 +287,24 @@ def load_gemma4_text_pipeline(
         if layer["layer_index"] != index:
             raise ValueError("Gemma4 text pipeline layers must be in decoder order.")
         mask_contract = layer.get("prefill_attention_mask")
-        if version == 3:
+        if version >= 3:
             if mask_contract not in ("additive", "causal"):
                 raise ValueError(
-                    "Gemma4 schema 3 requires a per-layer prefill attention mask contract."
+                    "Gemma4 schema 3/4 requires a per-layer prefill attention mask contract."
                 )
         elif mask_contract not in (None, "additive"):
             raise ValueError(
                 "Legacy Gemma4 pipelines require the additive prefill mask ABI."
             )
+        if version == 4:
+            layouts = tuple(
+                layer.get(f"{phase}_attention_layout")
+                for phase in ("prefill", "decode")
+            )
+            if any(layout not in ("unrolled", "batched", "sdpa") for layout in layouts):
+                raise ValueError("Invalid Gemma4 schema 4 attention layout metadata.")
+            if (layouts[0] == "sdpa") != (mask_contract == "causal"):
+                raise ValueError("Gemma4 prefill layout and mask metadata disagree.")
         producer = layer["producer_index"]
         if layer["layer_type"] not in {"full_attention", "sliding_attention"} or any(
             type(layer[key]) is not int or layer[key] < 1
@@ -344,6 +386,15 @@ def load_gemma4_text_pipeline(
                     outputs,
                 )
             )
+        if version == 4:
+            for phase, loaded in (("prefill", prefills[-1]), ("decode", decodes[-1])):
+                has_sdpa = any(
+                    op.custom_code == "SDPA" for op in loaded.runtime.program.operators
+                )
+                if has_sdpa != (layer[f"{phase}_attention_layout"] == "sdpa"):
+                    raise ValueError(
+                        f"Gemma4 {phase} artifact and attention layout metadata disagree."
+                    )
         # Shapes above prove that C=1 has empty past inputs. No persistent
         # samples cross steps in that case, so their unused FLOAT32 inputs may
         # have no grid even when the current storage delta is affine-quantized.
@@ -408,22 +459,39 @@ def load_gemma4_text_pipeline(
                     )
     finalize_supported = manifest["finalize_supported"]
     finalize_reason = manifest.get("finalize_unsupported_reason")
-    incompatible_layer = next(
-        (
-            layer["layer_index"]
-            for layer in layers[boundary:]
-            if layer.get("prefill_attention_mask") == "causal"
-        ),
-        None,
-    )
-    if version == 3 and incompatible_layer is not None:
-        # Schema 3 retains additive/unrolled decode artifacts. A causal SDPA
-        # suffix prefill cannot be replaced by that graph, even if an older
-        # exporter incorrectly advertised the finalize alias as supported.
-        finalize_supported = False
-        finalize_reason = gemma4_finalize_attention_layout_issue(
-            "sdpa", "unrolled", layer_index=incompatible_layer
+    layout_issue = None
+    substitutes_attention = False
+    for layer in layers[boundary:]:
+        # Schema 3 represents SDPA using its causal mask ABI; older schemas
+        # retain the original additive/matching interpretation.
+        prefill_layout = (
+            layer["prefill_attention_layout"]
+            if version == 4
+            else (
+                "sdpa"
+                if layer.get("prefill_attention_mask") == "causal"
+                else "unrolled"
+            )
         )
+        decode_layout = layer["decode_attention_layout"] if version == 4 else "unrolled"
+        issue = gemma4_finalize_attention_layout_issue(
+            prefill_layout,
+            decode_layout,
+            layer_index=layer["layer_index"],
+            finalize_compatibility=compatibility,
+        )
+        layout_issue = layout_issue or issue
+        substitutes_attention |= gemma4_finalize_attention_is_approximate(
+            prefill_layout, decode_layout, finalize_compatibility=compatibility
+        )
+    if layout_issue is not None:
+        # Keep ordinary prefill/decode available even if a strict writer
+        # incorrectly advertised the optional alias as supported.
+        finalize_supported = False
+        finalize_reason = layout_issue
+    actual_approximate = finalize_supported and substitutes_attention
+    if version == 4 and advertised_approximate != actual_approximate:
+        raise ValueError("Contradictory Gemma4 finalize approximation metadata.")
     if not finalize_supported and (
         not isinstance(finalize_reason, str) or not finalize_reason.strip()
     ):
@@ -451,4 +519,6 @@ def load_gemma4_text_pipeline(
         manifest["rope_convention"],
         policy,
         tuple(decode_capacities),
+        compatibility,
+        actual_approximate,
     )

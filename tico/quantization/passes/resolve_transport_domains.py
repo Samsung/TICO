@@ -44,7 +44,7 @@ from tico.utils.mx.dtypes import (
     normalize_mx_elem_format,
 )
 from tico.utils.passes import PassBase, PassResult
-from tico.utils.utils import get_quant_dtype, quant_min_max
+from tico.utils.utils import get_quant_dtype, quant_min_max, quant_storage_dtype
 from tico.utils.validate_args_kwargs import (
     DequantizePerTensorArgs,
     QuantizePerTensorArgs,
@@ -180,14 +180,14 @@ def _insert_conversion(
     """Create an affine conversion without retargeting its producer."""
     if (
         domain.quantized_dimension is not None
-        or domain.dtype not in ("uint8", "int16")
+        or domain.dtype not in ("uint8", "int16", "uint4")
         or domain.scale is None
         or domain.zero_point is None
         or len(domain.scale) != 1
         or len(domain.zero_point) != 1
     ):
         raise NotYetSupportedError(
-            f"Cannot convert transport edge from {source.name} to {domain}: only per-tensor affine uint8/int16 adapters are supported."
+            f"Cannot convert transport edge from {source.name} to {domain}: only per-tensor affine uint8/int16/uint4 adapters are supported."
         )
     graph = source.graph
     context = (
@@ -205,7 +205,7 @@ def _insert_conversion(
                 domain.zero_point[0],
                 low,
                 high,
-                getattr(torch, domain.dtype),
+                quant_storage_dtype(domain.dtype),
             ),
         )
     output.meta = dict(source.meta)
@@ -213,7 +213,7 @@ def _insert_conversion(
     output.meta.pop("_preserve_affine_clipping", None)
     _assign(output, domain)
     output.meta["val"] = torch.empty_like(
-        source.meta["val"], dtype=getattr(torch, domain.dtype)
+        source.meta["val"], dtype=quant_storage_dtype(domain.dtype)
     )
     return output
 
@@ -574,7 +574,7 @@ class ResolveTransportDomains(PassBase):
             self._bare_request(node, actual, destination)
             return
         if any(
-            q.dtype not in ("uint8", "int16")
+            q.dtype not in ("uint8", "int16", "uint4")
             or q.quantized_dimension is not None
             or q.scale is None
             or len(q.scale) != 1
@@ -583,7 +583,7 @@ class ResolveTransportDomains(PassBase):
             for q in sources + [destination]
         ):
             raise NotYetSupportedError(
-                f"Unsupported distinct-domain concat {node.name}: only per-tensor affine uint8/int16 qparams are supported."
+                f"Unsupported distinct-domain concat {node.name}: only per-tensor affine uint8/int16/uint4 qparams are supported."
             )
         for source in dict.fromkeys(inputs):
             if not same_domain(source.meta[QPARAM_KEY], destination):

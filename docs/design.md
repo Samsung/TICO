@@ -272,6 +272,14 @@ This list intentionally mixes legalization and optimization today; the implement
 contains a TODO to separate those concerns more explicitly. Adding a pass class does
 not automatically schedule it. It must be inserted into this explicit pipeline.
 
+`LowerToResizeNearestNeighbor` emits a channel-last resize with an output size
+of `[height, width]`, preserving batch and channel dimensions. The internal
+`circle_custom.resize_nearest_neighbor` operator owns this contract for both eager
+and fake execution, including independent height/width ratios and dtype/device
+preservation and a contiguous NHWC output. Eager sampling matches the serialized
+Circle options `alignCorners=False` and `halfPixelCenters=False`; a full NHWC
+shape is not a valid size argument.
+
 `LowerCopy` preserves `aten.copy`'s destination dtype by casting the source when
 needed before either reusing it for equal shapes or expanding it to the destination
 shape. The cast does not change other users of the source tensor.
@@ -737,7 +745,7 @@ A Circle `CONCATENATION` copies integer codes, so the exported operator uses one
 quantization domain (dtype, scale, zero point) on every input and its output. This
 rule applies to every concat axis and to every module origin, including
 width-direction `tico.ops.Concat`; there is no per-axis exception. For affine
-`uint8`/`int16` per-tensor domains, legalization makes each required domain change
+`uint8`/`int16`/`uint4` per-tensor domains, legalization makes each required domain change
 explicit with a `QUANTIZE`:
 
 - Identical input and output domains need no conversion. Observer `min`/`max`
@@ -752,7 +760,7 @@ explicit with a `QUANTIZE`:
 - An input that is itself a requantization keeps that earlier rounding and saturation
   step; the concat conversion is chained after it, never merged into it.
 
-Distinct-domain conversions outside this scope (per-channel or non-`uint8`/`int16`
+Distinct-domain conversions outside this scope (per-channel or non-`uint8`/`int16`/`uint4`
 affine grids) are rejected explicitly. Matching per-channel and MX domains require
 a proven channel-partition or MX-block mapping. A partly quantized concat cannot
 pass final transport validation with missing domains; a wholly floating concat

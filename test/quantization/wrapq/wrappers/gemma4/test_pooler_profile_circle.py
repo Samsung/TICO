@@ -37,6 +37,7 @@ from tico.quantization.wrapq.wrappers.gemma4.quant_vision_pooler import (
 )
 from tico.quantization.wrapq.wrappers.gemma4.static_vision_profile import (
     DEFAULT_GEMMA4_STATIC_VISION_PROFILE,
+    Gemma4StaticVisionProfile,
     get_gemma4_static_vision_profile,
 )
 from torch import nn
@@ -71,6 +72,109 @@ def _pooler(enabled):
 
 
 class TestPoolerProfileCircle(unittest.TestCase):
+    def test_compact_pooling_preserves_valid_tokens_for_registered_grids(self):
+        """Compact matrix and AveragePool retain padded valid features and ordering."""
+        for name in ("e2b_66x36_264", "e2b_57x42_266"):
+            profile = get_gemma4_static_vision_profile(name)
+            source = QuantGemma4VisionPooler(_PoolerMetadata()).eval()
+            positions = profile.build_image_position_ids()
+            hidden = torch.randn(
+                1, profile.num_patches, 8, generator=torch.Generator().manual_seed(1134)
+            )
+            baseline = source(
+                hidden, positions, (positions == -1).all(-1), profile.max_soft_tokens
+            )[0][:, : profile.num_visual_tokens]
+            for spatial in (False, True):
+                with self.subTest(profile=name, spatial_pooling=spatial):
+                    adapter = source.as_export_module(
+                        output_length=profile.num_visual_tokens,
+                        pixel_position_ids=profile.build_image_position_ids(
+                            compact=True
+                        ),
+                        spatial_pooling=spatial,
+                        static_profile=profile,
+                    )
+                    actual = adapter(hidden[:, : profile.num_valid_patches])
+                    self.assertEqual(actual.shape, (1, profile.num_visual_tokens, 8))
+                    torch.testing.assert_close(actual, baseline, atol=1e-6, rtol=1e-6)
+                    self.assertEqual(
+                        adapter.wrapped.num_valid_outputs, profile.num_visual_tokens
+                    )
+                    if spatial:
+                        self.assertEqual(adapter.wrapped.spatial_profile, profile)
+
+    def test_compact_pooler_circle_shapes_qparams_and_no_padding(self):
+        """Fresh compact calibration reaches both serialized pooling implementations."""
+        profile = Gemma4StaticVisionProfile(
+            name="tiny_compact",
+            visual_start_idx=1,
+            num_visual_tokens=2,
+            max_soft_tokens=3,
+            patch_grid_height=3,
+            patch_grid_width=6,
+            patch_size=2,
+            pooling_kernel_size=3,
+        )
+        positions = profile.build_image_position_ids(compact=True)
+        hidden = torch.randn(
+            1,
+            profile.graph_num_patches,
+            8,
+            generator=torch.Generator().manual_seed(1134),
+        )
+        source = QuantGemma4VisionPooler(
+            _PoolerMetadata(), qcfg=make_affine_ptq_config(dtype=DType.int(16))
+        ).eval()
+        source.enable_calibration()
+        source(hidden, positions, (positions == -1).all(-1), profile.num_visual_tokens)
+        source.freeze_qparams()
+        before = _state_contract(source)
+        for spatial in (False, True):
+            with self.subTest(spatial_pooling=spatial):
+                adapter = source.as_export_module(
+                    output_length=profile.num_visual_tokens,
+                    pixel_position_ids=positions,
+                    spatial_pooling=spatial,
+                    static_profile=profile,
+                ).eval()
+                doc = CircleDocument.from_bytes(
+                    tico.convert(adapter, (hidden,)).circle_binary
+                )
+                self.assertFalse(doc.verify().issues)
+                runtime = CircleReferenceRuntime(doc)
+                program = runtime.program
+                self.assertEqual(program.tensor(program.inputs[0]).shape, (1, 18, 8))
+                self.assertEqual(program.tensor(program.outputs[0]).shape, (1, 2, 8))
+                names = [op.name for op in program.operators]
+                self.assertNotIn("PAD", names)
+                self.assertNotIn("PADV2", names)
+                self.assertEqual(names.count("AVERAGE_POOL_2D"), int(spatial))
+                self.assertEqual(names.count("BATCH_MATMUL"), int(not spatial))
+                encoded = fake_quantize_array(
+                    hidden.numpy(), program.tensor(program.inputs[0])
+                )
+                actual = runtime.run(
+                    [encoded], mode=ExecutionMode.FAKE_QUANTIZE
+                ).outputs[0]
+                expected = adapter(torch.from_numpy(encoded.copy())).detach().numpy()
+                np.testing.assert_allclose(actual, expected, atol=1e-6, rtol=1e-6)
+                for index, observer in (
+                    (program.inputs[0], source.obs_act_in),
+                    (program.outputs[0], source.obs_pool_out),
+                ):
+                    state = observer.require_frozen()
+                    tensor = program.tensor(index)
+                    assert (
+                        tensor.quantization is not None
+                        and state.scale is not None
+                        and state.zero_point is not None
+                    )
+                    self.assertEqual(tensor.quantization.scale, (float(state.scale),))
+                    self.assertEqual(
+                        tensor.quantization.zero_point, (int(state.zero_point),)
+                    )
+                self.assertEqual(_state_contract(source), before)
+
     def test_clipped_pool_weight_retains_matmul(self):
         profile = get_gemma4_static_vision_profile(DEFAULT_GEMMA4_STATIC_VISION_PROFILE)
         positions = profile.build_image_position_ids()

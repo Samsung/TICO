@@ -300,6 +300,28 @@ The built-in execution semantics remain:
 | Gemma4 | Full prompt prefill, then exactly the configured number of greedy generated-token cached decodes (default 0), including after EOS. Existing padding, logical position, cache and native/static capacity checks apply. |
 | Gemma4 Assistant | One full FP-target assisted generation per prompt, calling the prepared assistant's wrapped module. The aggregate assistant-call cap resets per pass and is checked after each completed prompt, before yielding the next. The target is reused across passes; hooks/settings are cleaned up and evaluation controls target retention. |
 
+Gemma4 installs universal compact vision at load time, before GPTQ collection,
+replay or sensitivity analysis. PTQ uses the same per-image/frame compaction
+before patch embedding. Native HF preprocessing remains the default, including
+variable geometry, ordered multiple images and native video budgets. Persistent
+sensitivity caches require matching execution/preprocessing provenance; stale or
+absent sidecars require recomputation.
+
+Optional `calibration.image_height/image_width` explicitly resizes calibration
+PIL images through the common exception-safe helper. Legacy explicit
+`model_args.vision.image_height/image_width` remains an applied fallback, with
+conflicts rejected. `export.vision.profile` specializes deployment only and
+cannot force calibration/evaluation preprocessing; old `model_args.vision.profile`
+is rejected with location guidance. The runtime can use the fixed deployment
+processor independently.
+
+Benchmark policies are preserved, including explicit LLaVA resize options, MMMU
+multi-image skips and Video-MME's native 70-token/630-patch per-frame budget.
+Text-only calibration/evaluation and dynamic prompt/placeholder positions are
+unchanged. Checkpoints declare `compact-mask-free-v2`; older vision checkpoints
+require fresh preparation/calibration, without automatic migration. See the
+[universal vision contract](../export/gemma4_artifacts.md#universal-model-execution-and-host-validation).
+
 A report counts callback invocations (samples/prompts), which can differ from
 internal prefill/decode or assistant draft-call counts. No report file or new
 scheduling configuration is required. See the

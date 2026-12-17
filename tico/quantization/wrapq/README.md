@@ -60,6 +60,20 @@ calibrate the model again.
 per-channel inputs and parameters. Mutating an input after collection does not
 change saved statistics; resetting the observer does not modify the observed tensor.
 
+MinMax, EMA and batch MSE range collection retains the allocated range-buffer
+dtype for scalar and per-channel statistics; dataset MSE applies the same rule.
+With PyTorch's default FP32 dtype, fresh observers use FP32 ranges even when
+source parameters or activations are FP16, BF16 or FP64. Reductions run on the
+observation device, then their extrema are converted to the range storage dtype
+before merging or EMA arithmetic.
+Calibrated grids therefore use FP32 with fresh observers, preserving the scale
+floor and supporting per-channel fake quantization on CPU. Explicit observer
+dtype moves retain each observer's existing storage policy; imported and already
+frozen grids retain their supplied precision and existing execution constraints. This does
+not add support for changing a prepared model's floating-point dtype.
+Non-finite ranges, including overflow when narrowing to the storage dtype, are not
+repaired by later batches: active affine quantization rejects them when freezing.
+
 Resetting an affine observer clears both its ranges and its recorded channel
 extent. A new calibration cycle may therefore use a different per-channel size;
 rank and channel extent must still agree within each cycle. Reset preserves buffer
@@ -946,6 +960,43 @@ normalization in every mode. Broadcastable shape mismatches and an empty
 normalized shape reject as in native LayerNorm. Leading dimensions may remain
 dynamic during export. The same `normalized_shape` determines the reduction axes.
 
+`QuantEmbedding` and Gemma4's scaled word embedding share effective-weight
+handling. Without `max_norm`, the table remains a static observation source.
+With `max_norm`, calibration first observes a full normalized copy when the
+current weight collection needs numerical values, including unvisited vocabulary
+and padding rows, then runs the native lookup on the original parameter. Shape-only
+delivery uses the original table without normalizing or copying it; stateless,
+disabled, authoritative and settled observers retain lifecycle and shape checks.
+Collection remains independent of fake quantization: manually enabled affine
+collection still observes normalized values when fake quantization is disabled.
+Native access-only mutation and tied-weight behavior are
+preserved in floating and calibration modes; preparation never normalizes the
+original table. Weight collection is runtime work because even finite-precision
+nonzero-norm normalization can drift on repeated access. Weight-only policies
+requiring numerical collection still need a calibration forward, and multistep
+observers use the runner's normal runtime replay. Compatible locked imported
+grids retain their no-recalibration readiness. Preparation records the known
+table geometry for imported-grid validation without collecting raw statistics.
+
+Frozen execution with active weight fake quantization normalizes a temporary
+table before fake quantization, then gathers without a second normalization. It
+leaves the source parameter unchanged and keeps lookup values on the frozen
+weight grid. An identity or bypassed weight policy retains native access-only mutation, including when fake
+quantization is disabled on an imported affine or MX policy. The shared policy
+accepts finite nonnegative `max_norm` and nonzero, non-NaN `norm_type` (including
+positive and negative infinity). Zero norms, negative bounds and nonfinite bounds
+reject at preparation: the zero-norm contraction and negative-bound sign flips
+cannot define this fixed quantized lookup.
+`max_norm`/`norm_type` are checkpoint semantics and cannot change after
+preparation. Ordinary legacy embeddings without `max_norm` remain compatible;
+legacy max-norm grids require reprepare/recalibration because they may have
+observed the unnormalized parameter. Circle export folds normalization of the
+constant table before integer weight storage; it does not export a runtime
+renormalization step. The direct Circle regression uses a per-tensor weight grid.
+Independently quantized per-channel embedding rows still have an existing Circle
+Gather qparam-domain limitation that can produce incorrect output values; this
+change does not legalize that separate export path.
+
 `QuantConvTranspose2d` preserves the native optional `output_size` argument in
 floating, calibration, and quantized modes. The wrapped ConvTranspose2d resolves
 spatial or full output sizes, including unbatched inputs, and rejects unreachable
@@ -953,7 +1004,89 @@ targets. An omitted target retains the module's configured `output_padding`.
 Static targets are resolved before Circle export and preserve the requested
 output shape in the artifact.
 
-The registered `nn.Conv3d` wrapper decomposes convolution into temporal slices,
+For unregistered module types, `strict_wrap` controls whether unsupported wrapping
+boundaries raise an error or allow the existing recursive traversal to continue.
+Once a registered wrapper is selected, its constructor errors propagate unchanged
+in either mode. A wrapper's `NotImplementedError` for an unsupported model variant
+therefore fails preparation immediately, including with `strict_wrap=False`.
+
+The canonical registered `nn.Conv3d` wrapper is
+[`QuantConv3dDecomposed`](wrappers/nn/quant_conv3d_decomposed.py). It decomposes
+convolution before calibration so intermediate Conv2d outputs and accumulators
+receive their own quantization parameters; decomposing only at export cannot
+calibrate these sites. Its class and module path remain unchanged for supported
+imports and checkpoints. The unused native Conv3d wrapper has been removed.
+
+### Conv3d observation profiles
+
+Before using `calibrate()`, call
+`initialize_observation_profile(input_shape)` on each prepared
+`QuantConv3dDecomposed`. Supply that module's native input shape, either
+`[N, C, T, H, W]` or `[C, T, H, W]`. For example:
+
+```python
+import torch
+from torch import nn
+from tico.quantization import prepare, calibrate, convert
+from tico.quantization.config import PTQConfig
+
+prepared = prepare(nn.Conv3d(2, 4, (2, 1, 1)).eval(), PTQConfig())
+prepared.wrapped.initialize_observation_profile((1, 2, 3, 4, 4))
+
+def make_calibration_data():
+    generator = torch.Generator().manual_seed(1)
+    for _ in range(4):
+        yield torch.randn(1, 2, 3, 4, 4, generator=generator)
+
+report = calibrate(prepared, data_factory=make_calibration_data,
+                   forward_fn=lambda model, sample: model(sample))
+quantized = convert(prepared)
+```
+
+For nested or multiple Conv3d modules, initialize each wrapper using its own
+input geometry, for example `prepared.features[0].wrapped.initialize_observation_profile(...)`.
+This method only computes geometry and registers owned observers. It executes
+no forward, consumes no samples, changes no training state, and collects no
+statistics. There is no discovery pass to replay or account for in the report.
+The lifecycle is prepare → initialize profiles → plan and collect with
+`calibrate()` → freeze with `convert()`. Weight collection remains static; it
+does not repeat during runtime passes. Intermediate sites participate in every
+step requested by their configured observer, including Dataset MSE replay.
+
+The profile retains `input_slice_k*`, `conv2d_out_k*`, and separate
+`accumulator_t*` observers. Temporal output size follows the convolution's stride,
+dilation and actual padding, including asymmetric `same` padding. With temporal
+kernel size greater than one, inputs must retain the same temporal output extent.
+Different temporal input extents within the same stride bucket are allowed. With
+temporal kernel size one there are no accumulator sites, so temporal extent may
+vary. Batch and spatial dimensions may vary when the convolution and configured
+observer rank/channel contracts permit them. Batched and unbatched inputs keep
+their native boundary ranks and axes; a per-channel observer bound to one rank
+still rejects a different rank.
+
+Full-patch execution has only weight and boundary observers. Changing between
+full-patch and general decomposition requires a new calibration cycle, even if
+their temporal output extents match. Incompatible profiles fail before boundary
+observation; forward never silently replaces an initialized inventory.
+Compatible initialization is idempotent and preserves existing grids, including
+locked imports. To change inventory, call the lifecycle
+`enable_calibration(prepared)` from `tico.quantization.wrapq.lifecycle` (or
+`prepared.enable_calibration()` on a wrapper), initialize the new profiles,
+and collect fresh calibration data. This explicit reset also resets prior qparams.
+
+The legacy manual workflow still initializes sites on its first forward and
+supports single-step observers. It obeys the same subsequent profile checks.
+State dicts restore the existing temporal profile before loading intermediate
+observer state. Existing frozen and manual full-patch checkpoints with no explicit
+marker restore as full-patch-only; the canonical checkpoint/import paths are unchanged.
+Restored full-patch identification persists before the runner resets statistics,
+so that reset cannot make its observer inventory input-dependent again.
+Profile initialization and replacement construct all observers before registering
+them. Construction or registration failure retains the previous inventory,
+ownership and profile, allowing a corrected initialization to be retried. This
+local guarantee does not make a whole-model `load_state_dict()` transactional.
+
+The decomposition uses temporal slices,
 Conv2d operations and accumulation while preserving `padding_mode` (`zeros`,
 `reflect`, `replicate`, or `circular`), including asymmetric `padding="same"`.
 Temporal boundary extension precedes the per-kernel slice observers; spatial
@@ -961,12 +1094,14 @@ extension follows those observers before Conv2d. Both use the original module's
 boundary policy, retaining the existing quantization sites and frozen grids.
 Nonzero boundary copies lower through slices and concatenation so Circle export
 preserves those activation domains through the padding operations.
-
-For unregistered module types, `strict_wrap` controls whether unsupported wrapping
-boundaries raise an error or allow the existing recursive traversal to continue.
-Once a registered wrapper is selected, its constructor errors propagate unchanged
-in either mode. A wrapper's `NotImplementedError` for an unsupported model variant
-therefore fails preparation immediately, including with `strict_wrap=False`.
+It accepts both unbatched `[C, D, H, W]` and batched `[N, C, D, H, W]`
+inputs in every mode, including the full-patch optimization. Input and output
+observers see the caller-visible rank; the decomposition alone inserts and
+removes a singleton batch dimension. Per-channel boundary overrides therefore
+use channel axis 0 for unbatched inputs or 1 for batched inputs, while
+intermediate observers retain the decomposition's batched shapes and axes.
+The wrapper does not remap a configured observer axis when input rank changes.
+The existing Circle per-channel activation export limitation still applies.
 
 ### LayerNorm arithmetic
 
@@ -998,10 +1133,10 @@ still reject explicitly.
 
 ### Gemma4 grouped attention boundaries
 
-Gemma4's unrolled attention uses rank-3 QK, Softmax and PV tensors. Only mask
-addition keeps the `[B, g, T, S]` head view so that a shared `[B, 1, Tm, S]`
-mask broadcasts without being concatenated. `obs_mask_add` retains that rank-4
-boundary; its result is flattened before Softmax. Here `g = Hq / Hkv`.
+Gemma4 unrolled attention uses rank-3 QK, Softmax and PV tensors. Text
+attention keeps its rank-4 head view for mask addition. Every prepared vision
+model instead compacts processor padding before embedding and omits masks and
+`obs_mask_add`; `obs_logits` directly owns the softmax-input quantization grid.
 
 `obs_attn_out` observes and fake-quantizes the grouped PV output `[B, g*T, D]`
 once per KV group in both CALIB and QUANT, including `g=1`. Head splitting is
@@ -1053,12 +1188,31 @@ for decode. The prefill adapter then takes no `attention_mask` (pass `None`):
 causality and the sliding window are attributes and every key is valid, so
 `key_valid` is omitted.
 
-Last-token-only prefill may reuse decode graphs only when prefill and decode
-layouts match throughout the actual trailing shared-KV consumer suffix. SDPA
-in the producing prefix alone remains eligible, and a model without that suffix
-needs no matching-layout restriction. For an incompatible suffix, select full
-prefill with `last_token_only_prefill: false` and `ple_prefill_split: false`; see
-the [Gemma4 artifact contract](../recipes/export/gemma4_artifacts.md#last-token-only-generation-prefill).
+Last-token-only prefill reuses decode graphs under the explicit finalize
+compatibility policy. `export.finalize_compatibility: strict` is the default and
+requires matching prefill/decode layouts throughout the actual trailing shared-KV
+consumer suffix. `approximate` additionally permits exactly SDPA prefill to
+unrolled Q=1 finalize for those consumers. SDPA in the producing prefix alone
+remains eligible, and a model without that suffix performs no substitution.
+Matching layouts remain non-approximate even under the approximate policy.
+
+This opt-in grants permission for a numerical approximation. SDPA exposes only
+Q/K/V/output quantization boundaries and `logits_absmax`, and its internal
+precision is backend-defined; unrolled attention retains intermediate
+fake-quantization boundaries. Numerical equivalence is not guaranteed. Independently
+evaluate deployment accuracy for the intended hardware and checkpoint. The public
+SDPA reference is not evidence of hardware equivalence. All existing topology,
+cache, tensor, observer, quantization-domain, SDPA-operand and PLE checks remain
+active; frozen observers and qparams are unchanged.
+
+The policy does not select layouts or enable `last_token_only_prefill` or
+`ple_prefill_split`. The wrapper-backed runtime uses
+`debug.static_gemma4_runtime.finalize_compatibility` (omitted means strict).
+Saved pipelines use their manifest policy and reject an explicitly conflicting
+runtime policy. Approximate exports use manifest schema 4; schemas 1/2/3 retain
+strict interpretation. See the
+[Gemma4 artifact contract](../recipes/export/gemma4_artifacts.md#finalize-compatibility-policy)
+for YAML examples, selective PLE, manifest validation and decode artifact reuse.
 
 The composite `Gemma4TextLogitsPrefillExportAdapter` keeps its
 `dict[layer_type, Optional[Tensor]]` mask ABI. All layers of one type must
@@ -1070,14 +1224,23 @@ smoke exporter consumes the resolved adapter contracts and constructs one mask
 per type; per-layer stages retain independent mask operands and may mix layouts
 within a type.
 
-`model_args.vision.attention.layout: sdpa` selects the operator for the vision
-encoder. Vision attention is bidirectional, so padding is the only mask: the
-encoder hands its layers a `(B, S)` keep vector instead of the additive
-`(B, 1, S, S)` mask, and `obs_attention_mask` is unused. Static export bakes
-the profile's padding as a constant `key_valid` operand, omitted when the
-profile has no padding. Padding keys are excluded for every query; padding
-query rows still attend the valid keys, which only changes outputs that no
-consumer reads.
+`model_args.vision.attention.layout: sdpa` selects vision SDPA. Both vision
+layouts are universally mask-free: encoder `obs_attention_mask`, attention
+`obs_attn_mask` and `obs_mask_add` are removed from ownership, observation,
+readiness, freeze and export. No synthetic zero masks remain. Explicit removed
+site overrides reject; use `logits` for a softmax-input policy and recalibrate.
+SDPA retains its output quantization and requires an affine scalar logits grid
+to derive `logits_absmax`.
+
+Native HF preprocessing remains unchanged for calibration and eager image/video
+benchmarks. Each image/frame is validated and compacted independently before
+patch embedding, preserving mixed geometry and order. `export.vision.profile`
+only specializes deployment geometry. No `static_execution()` or ContextVar
+selects execution; `validate_static_layout` remains opt-in text-fusion validation.
+Checkpoints declare `compact-mask-free-v2`; all older Gemma4 vision checkpoints
+require fresh preparation/calibration, or reproduction using their generating
+commit. There is no automatic checkpoint migration. See the
+[universal vision contract](../recipes/export/gemma4_artifacts.md#universal-model-execution-and-host-validation).
 
 Both options reuse the observers of the explicit graph. A checkpoint prepared
 and calibrated as `unrolled` can therefore switch without recalibration through
@@ -1085,19 +1248,13 @@ and calibrated as `unrolled` can therefore switch without recalibration through
 `select_layout("sdpa")` on vision attention; the per-layer Gemma4 export applies
 them when its `model_args` set the options above.
 
-The output observer's channel axis keeps its calibration meaning when the core
-layout changes. Vision uses the canonical `[B, H, S, D]` output-observer layout
-for both explicit and SDPA attention, preserving established unrolled checkpoint
-grids. New direct-SDPA vision calibration uses that same layout. Vision checkpoints
-record output-observer layout provenance separately from the selected core layout,
-including the optional `attn_out_h_token_major` field in wrapper schema-v1 extra
-state. Legacy unrolled checkpoints retain their head-major contract; per-tensor
-grids remain layout independent. Loading an older SDPA per-channel checkpoint
-without provenance rejects with a migration diagnostic: the selected core and
-tensor extents cannot establish its calibration layout. Migrate only from a known
-calibration layout, recording `True` for `[B,S,H,D]` or `False` for `[B,H,S,D]` in
-that extra-state field (or the `_attn_out_h_token_major` whole-module attribute).
-No scales, zero points, policies, or channel axes change during this migration.
+The output observer's channel axis keeps its meaning across layouts. New vision
+checkpoints use canonical `[B,H,S,D]` axes in unrolled and SDPA, including
+per-channel and MX policies. Per-tensor affine grids permit variable sequence
+lengths; feature/head grids retain their semantics, while token-axis affine
+grids require their calibrated extent. Stateless MX grouping can vary with
+shape eagerly, subject to separate Circle export/runtime limits. Old layout
+provenance is not migrated into the new vision contract.
 Text keeps `[B, H, S, D]` for `batched` calibration and `[B, S, H, D]` for
 `unrolled` or direct `sdpa` calibration. Selecting a text prefill layout retains
 the calibration/eager layout and applies the frozen output observer in that
