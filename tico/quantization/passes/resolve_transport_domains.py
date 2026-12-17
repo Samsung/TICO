@@ -26,6 +26,9 @@ from tico.quantization.passes.preserve_embedding_quantization import (
     EXPLICIT_EMBEDDING,
     FLOAT_EMBEDDING,
 )
+from tico.quantization.passes.propagate_qparam_forward import (
+    propagate_arithmetic_domain,
+)
 from tico.quantization.passes.transport_domains import (
     constant_tensors,
     is_transport,
@@ -201,7 +204,7 @@ def _insert_conversion(
             torch.ops.quantized_decomposed.quantize_per_tensor.default,
             (
                 source,
-                domain.scale[0],
+                float(domain.scale[0]),
                 domain.zero_point[0],
                 low,
                 high,
@@ -352,7 +355,11 @@ class ResolveTransportDomains(PassBase):
                 )
             ):
                 self._floating_constants.add(node)
-        self._infer_missing(desired)
+        # Forward facts and input-derived arithmetic fallbacks outrank backward
+        # transport demands. Interleave them in graph order so transports before
+        # arithmetic, and alternating fallback/transport chains, are covered.
+        self._forward_known_domains(nodes, desired)
+        self._infer_missing(graph, desired)
         for node in nodes:
             if (
                 not is_transport(node)
@@ -415,8 +422,52 @@ class ResolveTransportDomains(PassBase):
         )
         return PassResult(before != after)
 
-    def _infer_missing(self, desired):
-        proposals: dict[torch.fx.Node, QuantParam] = {}
+    def _forward_known_domains(self, nodes, desired, proposals=None):
+        for node in nodes:
+            if not is_transport(node):
+                propagate_arithmetic_domain(node)
+                if (
+                    proposals is not None
+                    and node in proposals
+                    and QPARAM_KEY not in node.meta
+                ):
+                    first = proposals[node][0]
+                    for other in proposals[node][1:]:
+                        if not same_domain(first, other):
+                            raise NotYetSupportedError(
+                                f"Ambiguous transport source {node.name}: incompatible unanchored requests {first} and {other}."
+                            )
+                    _assign(node, first)
+                continue
+            if node.meta.get(FLOAT_EMBEDDING) or node in self._floating_constants:
+                continue
+            inputs = transport_inputs(node)
+            if not inputs:
+                continue
+            destination = desired.get(node)
+            if node.target == torch.ops.aten.cat.default:
+                # Concat can materialize float literals on quantized connections.
+                if any(
+                    QPARAM_KEY not in source.meta
+                    and source not in self._floating_constants
+                    and not source.meta.get(FLOAT_EMBEDDING)
+                    for source in inputs
+                ):
+                    continue
+                self._concat(node, inputs, destination)
+            elif QPARAM_KEY not in inputs[0].meta:
+                continue
+            else:
+                actual = map_transport_domain(inputs[0].meta[QPARAM_KEY], node)
+                _assign(node, actual)
+                self._bare_request(node, actual, destination)
+            # A bare request may have inserted a conversion for downstream users.
+            # Consume it once so the final sweep cannot insert it a second time.
+            if QPARAM_KEY in node.meta:
+                desired.pop(node, None)
+
+    def _infer_missing(self, graph, desired):
+        proposals: dict[torch.fx.Node, list[QuantParam]] = {}
 
         visited = set()
 
@@ -442,12 +493,7 @@ class ResolveTransportDomains(PassBase):
             if is_mx_dtype(domain.dtype) and len(node.users) != 1:
                 return
             if not is_transport(node):
-                previous = proposals.get(node)
-                if previous is not None and not same_domain(previous, domain):
-                    raise NotYetSupportedError(
-                        f"Ambiguous transport source {node.name}: incompatible unanchored requests {previous} and {domain}."
-                    )
-                proposals[node] = domain
+                proposals.setdefault(node, []).append(domain)
                 return
             if is_mx_dtype(domain.dtype) and node.target not in (
                 torch.ops.aten.reshape.default,
@@ -476,8 +522,9 @@ class ResolveTransportDomains(PassBase):
             for source in transport_inputs(node):
                 if QPARAM_KEY not in source.meta:
                     propose(source, map_transport_domain(domain, node, backward=True))
-        for node, domain in proposals.items():
-            _assign(node, domain)
+        # Apply upstream proposals before downstream ones, giving newly enabled
+        # transport facts and arithmetic fallbacks priority at each dependency.
+        self._forward_known_domains(list(graph.nodes), desired, proposals)
 
     def _bare_request(self, node, actual, destination):
         if (
@@ -520,7 +567,10 @@ class ResolveTransportDomains(PassBase):
         if (
             destination is None
             and known
-            and any(source in self._floating_constants for source in inputs)
+            and any(
+                source in self._floating_constants or source.meta.get(FLOAT_EMBEDDING)
+                for source in inputs
+            )
         ):
             if all(same_domain(known[0], domain) for domain in known[1:]):
                 destination = known[0]

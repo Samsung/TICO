@@ -943,3 +943,145 @@ those decisions or explicitly diagnose inability to prove a supported relation.
 Broader quantization-scheme combinations, comprehensive cross-version matrices,
 compiler/device support and performance remain separately unverified; these limits
 do not excuse the confirmed unique-anchor failure.
+
+
+## 19. PR #1188 review follow-up
+
+This evidence is separate from the historical validation above. The live PR head
+fetched for this follow-up was `932567ce5ee385d89f294785b2960cfac49dbfde`;
+the fetched Samsung/TICO main was `5be29a73c85465806c9d082dd4b39001bda7ca36`.
+The configured environment remains Torch `2.13.0+cpu` on Python 3.12.
+
+### Integration and fixes
+
+Main was merged with a normal merge, preserving existing PR history. The actual
+conflicts were `docs/design.md`,
+`test/quantization/passes/test_concat_domain_legalization.py`, and
+`tico/quantization/passes/insert_quantize_on_dtype_mismatch.py`. Documentation
+combines centralized transport ownership with main's nearest-neighbor resize
+contract. Main's new UINT4 concat behavior and tests use the centralized resolver,
+with storage dtype mapping, rather than restoring the removed concat owner.
+Independent observer, embedding, Conv3d, Gemma and GPTQ changes from main remain.
+
+The shared-NEG regression was an ownership/order error: backward transport demand
+could label NEG before its input-derived INT16 arithmetic fallback ran. The
+resolver now walks known inputs in graph order and calls the arithmetic owner's
+single-node fallback rule before collecting backward demands. It then applies
+backward proposals in graph order through that same forward walk, giving newly
+established upstream facts and enabled fallbacks priority over a downstream
+claim. Ambiguity is diagnosed only if the producer remains unassigned. Transport
+mapping, concat selection/materialization, and branch conversions retain their
+existing owner and rules. Satisfied bare requests are consumed once, preventing
+duplicate conversions. The schedule is bounded, including alternating
+transport/NEG chains and sources established by backward inference; there is no
+second transport solver or new outer fixed-point loop. Explicit arithmetic
+output requests and established domains remain authoritative.
+
+Inserted affine conversions now use `float(domain.scale[0])`, satisfying the
+serializer scalar contract for a legal integer-valued scale. They preserve the
+source Quantize's arguments, domain and rounding effect.
+
+### Regression evidence
+
+At the exact reviewed head, the direct and transport-before-NEG public conversion
+regressions failed all four O0/O1 subcases: the raw output was
+`[-0.5, -1.5, 0.5, 1.5]` instead of
+`[-0.625, -1.625, 0.625, 1.625]`. The unfixed integrated implementation also failed
+all six subcases after adding a three-NEG/reshape chain. Final regressions save and
+reload Circle, assert exact values and INT16 .125/0 versus UINT8 .5/128 output
+grids, and prove conversion belongs only to the requesting branch. Their topology
+checks permit conversion on either side of reshape and O1's reshape commuting.
+Numerical evidence uses Circle FAKE_QUANTIZE, not native integer/NPU execution.
+
+Additional tests cover literal concat before NEG, protected float concat
+materialization, upstream backward inference with competing downstream requests,
+explicit NEG output domains, and three unchanged resolver replays. The protected
+float source remains unassigned and its raw output stays unchanged.
+
+The internal integer-scale regression preassigns source .125/17 and concat
+request 1/29, calls the resolver and final validator, then serializes Circle.
+Before normalization it raises `ArgTypeError` at serialization (expected float,
+found int); afterward the separate conversion uses float `1.0`, source arguments
+remain .125/17, and validation, serialization and reference values succeed.
+
+### Follow-up validation
+
+Acceptance commands and outcomes are recorded below after completion. Earlier
+exploratory suites were interrupted when implementation or test expectations
+changed; they have no acceptance verdict. One intermediate 52-test run failed two
+O1 topology assertions that required the raw NEG tensor itself to be the output;
+the final assertions instead follow legal reshape paths while preserving exact
+numerical and branch-conversion checks. An exploratory additional branch oracle
+used a midpoint .25 grid; the final test uses the exact .0625 grid to isolate domain
+ownership without introducing a reference midpoint-rounding question. No
+numerical tolerance, skip, or validator was weakened.
+
+Acceptance commands (CPU thread settings `OMP_NUM_THREADS=1 MKL_NUM_THREADS=1`
+apply to unittest and ccex test; ccex and lintrunner use `.venv/bin` on `PATH`):
+
+```sh
+.venv/bin/python -m unittest -q \
+  test.quantization.passes.test_transport_domains \
+  test.quantization.passes.test_transport_domain_export \
+  test.quantization.passes.test_transport_constant_export \
+  test.quantization.passes.test_qparam_safe_const_prop \
+  test.quantization.passes.test_remove_weight_dequant_op \
+  test.quantization.passes.test_insert_quantize_on_dtype_mismatch \
+  test.quantization.passes.test_propagate_quant_param \
+  test.quantization.passes.test_mx_qparam \
+  test.quantization.passes.test_split_concat_domain_export
+.venv/bin/python -m unittest discover -q -s test/quantization/passes
+.venv/bin/python -m unittest -q \
+  test.quantization.passes.test_concat_domain_legalization \
+  test.quantization.passes.test_mixed_dtype_concat_export \
+  test.unit_test.passes.test_lower_to_resize_nearest_neighbor \
+  test.unit_test.utils.test_register_custom_op
+./ccex test
+./ccex format --formatter-only --no-apply-patches
+.venv/bin/ufmt check tico/quantization/passes/resolve_transport_domains.py tico/quantization/passes/propagate_qparam_forward.py test/quantization/passes/test_transport_domains.py test/quantization/passes/test_transport_domain_export.py
+git diff --check
+```
+
+Static checks cover every surviving Python file in the feature diff against fetched
+main, not just this follow-up. The exact lintrunner argument list is:
+
+```sh
+.venv/bin/lintrunner --take PYLINT,MYPY -- test/quantization/passes/test_concat_domain_legalization.py test/quantization/passes/test_embedding_layout_consumer_boundary.py test/quantization/passes/test_embedding_shared_float_layout.py test/quantization/passes/test_explicit_embedding_retarget.py test/quantization/passes/test_fold_quant_ops.py test/quantization/passes/test_fold_quant_ops_embedding.py test/quantization/passes/test_fold_quant_ops_reshape_requant.py test/quantization/passes/test_fold_quant_ops_shared_producer.py test/quantization/passes/test_fold_quant_ops_view_chain.py test/quantization/passes/test_insert_quantize_on_dtype_mismatch.py test/quantization/passes/test_legalize_mx_affine_domains.py test/quantization/passes/test_legalize_quantized_clamp.py test/quantization/passes/test_move_affine_quantize_before_layout.py test/quantization/passes/test_mx_qparam.py test/quantization/passes/test_pad_domain_export.py test/quantization/passes/test_preserve_embedding_quantization.py test/quantization/passes/test_propagate_qparam_backward.py test/quantization/passes/test_propagate_quant_param.py test/quantization/passes/test_shared_requantizer_export.py test/quantization/passes/test_split_concat_domain_export.py test/quantization/passes/test_transport_constant_export.py test/quantization/passes/test_transport_domain_export.py test/quantization/passes/test_transport_domains.py test/quantization/wrapq/wrappers/gemma4/test_text_decoder_ple_export_boundary.py test/quantization/wrapq/wrappers/qwen_vl/test_mx_text_export.py test/quantization/wrapq/wrappers/qwen_vl/test_vision_mx_export.py test/unit_test/passes/test_decompose_fake_quantize_tensor_qparam.py test/unit_test/serialize/operator/test_op_sdpa.py tico/quantization/passes/insert_quantize_on_dtype_mismatch.py tico/quantization/passes/move_affine_quantize_before_layout.py tico/quantization/passes/propagate_qparam_forward.py tico/quantization/passes/qparam_safe_const_prop.py tico/quantization/passes/remove_weight_dequant_op.py tico/quantization/passes/resolve_transport_domains.py tico/quantization/passes/transport_domains.py tico/quantization/wrapq/examples/nn/quantize_tied_embedding.py tico/serialize/operators/op_split_with_sizes.py tico/utils/convert.py
+```
+
+Completed follow-up acceptance checks:
+
+| Check | Result |
+|---|---|
+| Focused review set | 139 tests, 286.085 s, OK, no skips |
+| Owning quantization pass discovery | 342 tests, 653.451 s, OK, no skips |
+| Concat/mixed-UINT4 and nearest-resize integration | 53 tests, 245.048 s, OK, no skips |
+| Repository-wide formatter-only check | Exit 0, no lint issues |
+| Final four-file UFMT check | Exit 0, all four files formatted |
+| Complete 38-file Pylint/mypy recheck | Exit 0, no lint issues |
+| Full non-model gate (`./ccex test`) | 6,132 run, 6,073 passed, 59 skipped; 5,648.463 s; OK, exit 0 |
+| Final `git diff --check` and unmerged-entry inspection | Exit 0; no whitespace errors or unmerged entries |
+
+One test-only line wrap after acceptance started was verified to preserve its
+exact Python AST. Later corrections were limited to a Tensor buffer annotation
+and an FX argument type-check annotation; they change no executable arithmetic or
+resolver behavior. The initial static check reported those two typing issues;
+the four-file Pylint/mypy recheck and complete 38-file recheck passed after
+correction. The full non-model gate completed successfully as recorded above.
+
+The 59 full-gate skips are reported separately from passing tests; this follow-up
+added no skips. Expected-negative harness tests print `TEST FAILED` and other
+failure-report examples to stdout; the authoritative outer unittest result is
+`Ran 6132 tests ... OK (skipped=59)`, exit 0, with no failure/error entries. No
+model assets were downloaded and no GPU/NPU or external runtime was required.
+
+Superseded attempts of the focused, owning and full commands above were stopped
+after implementation/test changes and are not acceptance passes. The initial
+`./ccex format --no-apply-patches` all-file static run was also stopped; it was
+replaced by the successful repository-wide formatter-only check plus complete
+feature-diff Pylint/mypy checks. One initial four-file UFMT check found a line wrap;
+its corrected repeat passed. These intermediate outcomes do not replace the
+completed final checks above.
+
+Remote tips were checked again after the full gate: PR head remained `932567ce`
+and target main remained `5be29a73`. No validation failure remains unexplained.

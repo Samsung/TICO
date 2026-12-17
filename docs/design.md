@@ -390,11 +390,22 @@ requests before lowering them. Each request records its destination grid separat
 from its executable range and clipping effect. Direct non-transport producer
 requests establish source anchors before transport requests are reconciled, so a
 layout branch cannot claim a shared source merely because it appears earlier in
-the graph. Compatible backward inference can fill unassigned sources; conflicting
+the graph. The resolver then walks known inputs in dependency order, mapping
+transport domains and invoking the existing arithmetic fallback rule at each
+arithmetic node before backward inference. This covers transport before INT16
+NEG and alternating transport/fallback chains. Bare transport requests are
+reconciled during that walk so arithmetic consumers see any required conversion;
+each request is consumed once. Backward proposals are then applied in graph order,
+again giving forward facts and newly enabled arithmetic fallbacks priority before
+claiming an unassigned producer. Explicit arithmetic output requests and established
+output domains still take precedence over fallback inference. Compatible backward
+inference can fill unassigned sources; conflicting
 unanchored requests are rejected instead of selecting a grid by consumer order.
 Explicit quantization boundaries remain provenance barriers while their domains
 are unresolved, including weight DQ awaiting materialization. Affine Quantize
 arguments are validated before lowering can erase their range/storage proof.
+Inserted conversions normalize valid numeric scales to float scalar arguments,
+preserving the source quantizer's grid and executable effect.
 
 The resolver maps actual storage domains through transport operations using the
 pure rules in `transport_domains.py`. A requested output grid does not change the
@@ -407,6 +418,8 @@ Protected CPU embedding float values retain their separate boundary policy.
 
 `PropagateQParamForward` now supplies only the INT16 negation and custom MaxPool
 fallbacks, filling missing output qparams without replacing established ones.
+Its single-node arithmetic rule is also used by the resolver's forward walk;
+transport inference remains exclusively owned by the resolver.
 `InsertQuantizeOnDtypeMismatch` owns arithmetic compatibility for Linear, Add, Mul,
 BMM and ReLU. It does not infer transport domains or legalize concat. MXINT8-input
 Linear can natively produce INT16, so that case keeps both domains without an

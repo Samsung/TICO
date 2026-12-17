@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Saved transport tensor domains and native codes, independent of fake parity."""
+"""Saved transport domains, native codes, and arithmetic fake-quantize parity."""
 
 from __future__ import annotations
 
@@ -100,6 +100,56 @@ class _SequentialTransport(torch.nn.Module):
         return result, source
 
 
+class _SharedNeg(torch.nn.Module):
+    def __init__(self, *, transport_before=False, fallback_chain=False):
+        super().__init__()
+        self.transport_before = transport_before
+        self.fallback_chain = fallback_chain
+
+    def forward(self, value):
+        source = torch.fake_quantize_per_tensor_affine(value, 0.125, 0, -32768, 32767)
+        if self.transport_before:
+            source = source.reshape(4)
+        negative = -source
+        if self.fallback_chain:
+            positive = -negative.reshape(2, 2)
+            negative = -positive.reshape(4)
+        requested = torch.fake_quantize_per_tensor_affine(
+            negative.reshape(2, 2), 0.5, 128, 0, 255
+        )
+        return negative, requested
+
+
+class _SharedNegAfterLiteralConcat(torch.nn.Module):
+    literal: torch.Tensor
+
+    def __init__(self):
+        super().__init__()
+        self.register_buffer("literal", torch.tensor([[0.625, 1.625, -0.625, -1.625]]))
+
+    def forward(self, value):
+        source = torch.fake_quantize_per_tensor_affine(value, 0.125, 0, -32768, 32767)
+        negative = -torch.cat((source, self.literal), dim=0)
+        requested = torch.fake_quantize_per_tensor_affine(
+            negative.reshape(4, 2), 0.5, 128, 0, 255
+        )
+        return negative, requested
+
+
+class _SharedNegWithInferredSource(torch.nn.Module):
+    def forward(self, value):
+        source = value.reshape(2, 2)
+        anchor = torch.fake_quantize_per_tensor_affine(source, 0.125, 0, -32768, 32767)
+        negative = -source
+        requested = torch.fake_quantize_per_tensor_affine(
+            negative.reshape(4), 0.5, 128, 0, 255
+        )
+        other = torch.fake_quantize_per_tensor_affine(
+            negative.permute(1, 0), 0.0625, 128, 0, 255
+        )
+        return negative, requested, anchor, other
+
+
 class TransportDomainExportTest(unittest.TestCase):
     sample = torch.tensor([[-1.0, -0.5, 0.5, 1.0]])
     source_codes = np.array([[126, 127, 129, 130]], dtype=np.uint8)
@@ -183,6 +233,120 @@ class TransportDomainExportTest(unittest.TestCase):
         np.testing.assert_array_equal(model(self.sample)[0].numpy(), expected)
         np.testing.assert_array_equal(native.outputs[1], self.source_codes)
         np.testing.assert_array_equal(fake.outputs[1], self.sample.numpy())
+
+    def _check_shared_neg(self, *, transport_before, fallback_chain=False):
+        sample = torch.tensor([[0.625, 1.625, -0.625, -1.625]])
+        expected_negative = np.array([[-0.625, -1.625, 0.625, 1.625]], np.float32)
+        if transport_before or fallback_chain:
+            expected_negative = expected_negative.reshape(4)
+        expected_requested = np.array([[-0.5, -1.5], [0.5, 1.5]], np.float32)
+        model = _SharedNeg(
+            transport_before=transport_before, fallback_chain=fallback_chain
+        ).eval()
+        for optimize in (False, True):
+            with self.subTest(optimize=optimize):
+                runtime = self._saved_runtime(model, sample, optimize=optimize)
+                program = runtime.program
+                # Arithmetic parity uses the serialized grids in FAKE_QUANTIZE;
+                # this does not establish native integer backend execution.
+                result = runtime.run([sample.numpy()], mode=ExecutionMode.FAKE_QUANTIZE)
+                np.testing.assert_array_equal(result.outputs[0], expected_negative)
+                np.testing.assert_array_equal(result.outputs[1], expected_requested)
+                negative = program.tensor(program.outputs[0])
+                self.assertEqual(negative.dtype, np.int16)
+                self.assertEqual(negative.quantization.scale, (0.125,))
+                self.assertEqual(negative.quantization.zero_point, (0,))
+                self._assert_grid(program.tensor(program.outputs[1]), (0.5, 128))
+                neg = [op for op in program.operators if op.name == "NEG"]
+                self.assertEqual(len(neg), 3 if fallback_chain else 1)
+                quantizes = [op for op in program.operators if op.name == "QUANTIZE"]
+                self.assertEqual(len(quantizes), 1)
+                conversion = quantizes[0]
+                self._assert_grid(program.tensor(conversion.outputs[0]), (0.5, 128))
+                # Follow either legal placement: NEG -> Q -> RESHAPE or
+                # NEG -> RESHAPE -> Q. O1 can also move the first reshape after
+                # NEG; the raw output must still have no conversion on its path.
+                producers = {
+                    output: op for op in program.operators for output in op.outputs
+                }
+                current = program.outputs[0]
+                while current != neg[-1].outputs[0]:
+                    self.assertIn(current, producers)
+                    op = producers[current]
+                    self.assertEqual(op.name, "RESHAPE")
+                    current = op.inputs[0]
+                path = []
+                current = program.outputs[1]
+                while current != neg[-1].outputs[0]:
+                    self.assertIn(current, producers)
+                    op = producers[current]
+                    self.assertIn(op.name, ("RESHAPE", "QUANTIZE"))
+                    path.append(op)
+                    current = op.inputs[0]
+                self.assertIn(conversion, path)
+
+    def test_shared_neg_preserves_its_input_derived_domain(self):
+        self._check_shared_neg(transport_before=False)
+
+    def test_transport_before_shared_neg_preserves_its_input_derived_domain(self):
+        self._check_shared_neg(transport_before=True)
+
+    def test_shared_neg_fallback_chain_preserves_its_input_derived_domain(self):
+        self._check_shared_neg(transport_before=True, fallback_chain=True)
+
+    def test_literal_concat_domain_precedes_shared_neg_backward_demand(self):
+        sample = torch.tensor([[0.625, 1.625, -0.625, -1.625]])
+        expected = np.array([[-0.625, -1.625, 0.625, 1.625]] * 2, np.float32)
+        for optimize in (False, True):
+            with self.subTest(optimize=optimize):
+                runtime = self._saved_runtime(
+                    _SharedNegAfterLiteralConcat().eval(), sample, optimize=optimize
+                )
+                result = runtime.run([sample.numpy()], mode=ExecutionMode.FAKE_QUANTIZE)
+                np.testing.assert_array_equal(result.outputs[0], expected)
+                np.testing.assert_array_equal(
+                    result.outputs[1],
+                    np.array([[-0.5, -1.5], [0.5, 1.5]] * 2, np.float32),
+                )
+                output = runtime.program.tensor(runtime.program.outputs[0])
+                self.assertEqual(output.dtype, np.int16)
+                self.assertEqual(output.quantization.scale, (0.125,))
+                self.assertEqual(output.quantization.zero_point, (0,))
+                self._assert_grid(
+                    runtime.program.tensor(runtime.program.outputs[1]), (0.5, 128)
+                )
+
+    def test_inferred_source_enables_fallback_before_competing_neg_demands(self):
+        sample = torch.tensor([[0.625, 1.625, -0.625, -1.625]])
+        expected = np.array([[-0.625, -1.625], [0.625, 1.625]], np.float32)
+        for optimize in (False, True):
+            with self.subTest(optimize=optimize):
+                runtime = self._saved_runtime(
+                    _SharedNegWithInferredSource().eval(), sample, optimize=optimize
+                )
+                result = runtime.run([sample.numpy()], mode=ExecutionMode.FAKE_QUANTIZE)
+                np.testing.assert_array_equal(result.outputs[0], expected)
+                np.testing.assert_array_equal(
+                    result.outputs[1], np.array([-0.5, -1.5, 0.5, 1.5], np.float32)
+                )
+                np.testing.assert_array_equal(
+                    result.outputs[2], sample.numpy().reshape(2, 2)
+                )
+                np.testing.assert_array_equal(
+                    result.outputs[3],
+                    np.array([[-0.625, 0.625], [-1.625, 1.625]], np.float32),
+                )
+                for index in (0, 2):
+                    output = runtime.program.tensor(runtime.program.outputs[index])
+                    self.assertEqual(output.dtype, np.int16)
+                    self.assertEqual(output.quantization.scale, (0.125,))
+                    self.assertEqual(output.quantization.zero_point, (0,))
+                self._assert_grid(
+                    runtime.program.tensor(runtime.program.outputs[1]), (0.5, 128)
+                )
+                self._assert_grid(
+                    runtime.program.tensor(runtime.program.outputs[3]), (0.0625, 128)
+                )
 
     def test_sibling_requests_preserve_native_domains_in_both_orders(self):
         for kind in self.expected_real:

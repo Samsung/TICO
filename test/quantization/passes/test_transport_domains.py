@@ -52,6 +52,7 @@ from tico.quantization.passes.transport_domains import (
     transport_inputs,
     validate_transport_domains,
 )
+from tico.serialize.circle_serializer import build_circle_model
 from tico.serialize.quant_param import QPARAM_KEY, QuantParam
 from tico.utils.errors import NotYetSupportedError
 from tico.utils.mx.mx_ops import quantize_mx  # register MX Q/DQ
@@ -557,6 +558,272 @@ class TransportDomainValidationTest(unittest.TestCase):
 
 
 class TransportResolverSemanticsTest(unittest.TestCase):
+    def test_protected_float_concat_materializes_before_neg_fallback(self):
+        class ProtectedConcat(torch.nn.Module):
+            def forward(self, value, protected):
+                codes = torch.ops.quantized_decomposed.quantize_per_tensor.default(
+                    value, 0.125, 0, -32768, 32767, torch.int16
+                )
+                source = torch.ops.quantized_decomposed.dequantize_per_tensor.default(
+                    codes, 0.125, 0, -32768, 32767, torch.int16
+                )
+                negative = -torch.cat((source, protected), dim=0)
+                output_codes = (
+                    torch.ops.quantized_decomposed.quantize_per_tensor.default(
+                        negative.reshape(4, 2), 0.5, 128, 0, 255, torch.uint8
+                    )
+                )
+                requested = (
+                    torch.ops.quantized_decomposed.dequantize_per_tensor.default(
+                        output_codes, 0.5, 128, 0, 255, torch.uint8
+                    )
+                )
+                return negative, requested, protected
+
+        sample = torch.tensor([[0.625, 1.625, -0.625, -1.625]])
+        exported = torch.export.export(ProtectedConcat().eval(), (sample, sample))
+        protected = next(
+            node
+            for node in exported.graph.nodes
+            if node.op == "placeholder" and node.name == "protected"
+        )
+        protected.meta[FLOAT_EMBEDDING] = True
+        resolver = ResolveTransportDomains()
+        with exported.graph_module._set_replace_hook(
+            exported.graph_signature.get_replace_hook()
+        ):
+            resolver.call(exported)
+            self.assertFalse(resolver.call(exported).modified)
+        self.assertNotIn(QPARAM_KEY, protected.meta)
+        self.assertTrue(protected.meta[FLOAT_EMBEDDING])
+        negative = next(
+            node
+            for node in exported.graph.nodes
+            if node.target == torch.ops.aten.neg.default
+        )
+        self.assertEqual(
+            negative.meta[QPARAM_KEY],
+            QuantParam(dtype="int16", scale=[0.125], zero_point=[0]),
+        )
+        conversions = [
+            node
+            for node in exported.graph.nodes
+            if node.target == torch.ops.quantized_decomposed.quantize_per_tensor.default
+        ]
+        materialized = next(node for node in conversions if node.args[0] is protected)
+        self.assertEqual(materialized.args[1:3], (0.125, 0))
+        self.assertNotIn(FLOAT_EMBEDDING, materialized.meta)
+        validate_transport_domains(exported)
+        runtime = CircleReferenceRuntime(CircleDocument(build_circle_model(exported)))
+        outputs = runtime.run(
+            [sample.numpy(), sample.numpy()], mode=ExecutionMode.FAKE_QUANTIZE
+        ).outputs
+        np.testing.assert_array_equal(
+            outputs[0], np.array([[-0.625, -1.625, 0.625, 1.625]] * 2, np.float32)
+        )
+        np.testing.assert_array_equal(
+            outputs[1], np.array([[-0.5, -1.5], [0.5, 1.5]] * 2, np.float32)
+        )
+        np.testing.assert_array_equal(outputs[2], sample.numpy())
+
+    def test_shared_neg_fallback_chain_resolver_replay_is_idempotent(self):
+        class FallbackChain(torch.nn.Module):
+            def forward(self, value):
+                codes = torch.ops.quantized_decomposed.quantize_per_tensor.default(
+                    value, 0.125, 0, -32768, 32767, torch.int16
+                )
+                source = torch.ops.quantized_decomposed.dequantize_per_tensor.default(
+                    codes, 0.125, 0, -32768, 32767, torch.int16
+                )
+                first = -source.reshape(4)
+                second = -first.reshape(2, 2)
+                negative = -second.reshape(4)
+                requested_codes = (
+                    torch.ops.quantized_decomposed.quantize_per_tensor.default(
+                        negative.reshape(2, 2), 0.5, 128, 0, 255, torch.uint8
+                    )
+                )
+                requested = (
+                    torch.ops.quantized_decomposed.dequantize_per_tensor.default(
+                        requested_codes, 0.5, 128, 0, 255, torch.uint8
+                    )
+                )
+                return negative, requested
+
+        exported = torch.export.export(
+            FallbackChain().eval(), (torch.tensor([[0.625, 1.625, -0.625, -1.625]]),)
+        )
+        resolver = ResolveTransportDomains()
+        with exported.graph_module._set_replace_hook(
+            exported.graph_signature.get_replace_hook()
+        ):
+            self.assertTrue(resolver.call(exported).modified)
+            validate_transport_domains(exported)
+            source_domain = QuantParam(dtype="int16", scale=[0.125], zero_point=[0])
+            source = next(
+                node for node in exported.graph.nodes if node.op == "placeholder"
+            )
+            self.assertEqual(source.meta[QPARAM_KEY], source_domain)
+            negatives = [
+                node
+                for node in exported.graph.nodes
+                if node.target == torch.ops.aten.neg.default
+            ]
+            self.assertEqual(len(negatives), 3)
+            for node in negatives:
+                self.assertEqual(node.meta[QPARAM_KEY], source_domain)
+            outputs = list(exported.graph.nodes)[-1].args[0]
+            self.assertIs(outputs[0], negatives[-1])
+            self.assertEqual(outputs[1].meta[QPARAM_KEY], _affine(0.5, 128))
+            quantizers = [
+                node
+                for node in exported.graph.nodes
+                if node.target
+                == torch.ops.quantized_decomposed.quantize_per_tensor.default
+            ]
+            self.assertEqual(len(quantizers), 1)
+            self.assertIs(outputs[1], quantizers[0])
+            snapshot = str(exported.graph), copy.deepcopy(
+                {node.name: node.meta.get(QPARAM_KEY) for node in exported.graph.nodes}
+            )
+            for _ in range(3):
+                self.assertFalse(resolver.call(exported).modified)
+                validate_transport_domains(exported)
+                self.assertEqual(
+                    (
+                        str(exported.graph),
+                        {
+                            node.name: node.meta.get(QPARAM_KEY)
+                            for node in exported.graph.nodes
+                        },
+                    ),
+                    snapshot,
+                )
+
+    def test_explicit_neg_output_domain_remains_authoritative_in_resolver(self):
+        class ExplicitNeg(torch.nn.Module):
+            def __init__(self, direct_request):
+                super().__init__()
+                self.direct_request = direct_request
+
+            def forward(self, value):
+                codes = torch.ops.quantized_decomposed.quantize_per_tensor.default(
+                    value, 0.125, 0, -32768, 32767, torch.int16
+                )
+                source = torch.ops.quantized_decomposed.dequantize_per_tensor.default(
+                    codes, 0.125, 0, -32768, 32767, torch.int16
+                )
+                negative = -source.reshape(4)
+                if self.direct_request:
+                    output_codes = (
+                        torch.ops.quantized_decomposed.quantize_per_tensor.default(
+                            negative, 0.25, 0, -32768, 32767, torch.int16
+                        )
+                    )
+                    negative = (
+                        torch.ops.quantized_decomposed.dequantize_per_tensor.default(
+                            output_codes, 0.25, 0, -32768, 32767, torch.int16
+                        )
+                    )
+                requested_codes = (
+                    torch.ops.quantized_decomposed.quantize_per_tensor.default(
+                        negative.reshape(2, 2), 0.5, 128, 0, 255, torch.uint8
+                    )
+                )
+                requested = (
+                    torch.ops.quantized_decomposed.dequantize_per_tensor.default(
+                        requested_codes, 0.5, 128, 0, 255, torch.uint8
+                    )
+                )
+                return negative, requested
+
+        domain = QuantParam(dtype="int16", scale=[0.25], zero_point=[0])
+        for direct_request in (False, True):
+            with self.subTest(direct_request=direct_request):
+                exported = torch.export.export(
+                    ExplicitNeg(direct_request).eval(), (torch.zeros(1, 4),)
+                )
+                negative = next(
+                    node
+                    for node in exported.graph.nodes
+                    if node.target == torch.ops.aten.neg.default
+                )
+                if not direct_request:
+                    negative.meta[QPARAM_KEY] = copy.deepcopy(domain)
+                resolver = ResolveTransportDomains()
+                with exported.graph_module._set_replace_hook(
+                    exported.graph_signature.get_replace_hook()
+                ):
+                    resolver.call(exported)
+                    validate_transport_domains(exported)
+                    self.assertEqual(negative.meta[QPARAM_KEY], domain)
+                    outputs = list(exported.graph.nodes)[-1].args[0]
+                    self.assertIs(outputs[0], negative)
+                    self.assertEqual(outputs[1].meta[QPARAM_KEY], _affine(0.5, 128))
+                    self.assertFalse(resolver.call(exported).modified)
+                    self.assertEqual(negative.meta[QPARAM_KEY], domain)
+
+    def test_integer_scale_is_normalized_for_inserted_conversion_serialization(self):
+        class ConcatCodes(torch.nn.Module):
+            def forward(self, value):
+                codes = torch.ops.quantized_decomposed.quantize_per_tensor.default(
+                    value, 0.125, 17, 0, 255, torch.uint8
+                )
+                return torch.cat((codes, codes), dim=0)
+
+        exported = torch.export.export(
+            ConcatCodes().eval(), (torch.tensor([[0.625, 1.625]]),)
+        )
+        quantize_target = torch.ops.quantized_decomposed.quantize_per_tensor.default
+        source = next(
+            node for node in exported.graph.nodes if node.target == quantize_target
+        )
+        concat = next(
+            node
+            for node in exported.graph.nodes
+            if node.target == torch.ops.aten.cat.default
+        )
+        source.meta[QPARAM_KEY] = _affine(0.125, 17)
+        concat.meta[QPARAM_KEY] = _affine(1, 29)
+        with exported.graph_module._set_replace_hook(
+            exported.graph_signature.get_replace_hook()
+        ):
+            ResolveTransportDomains().call(exported)
+        validate_transport_domains(exported)
+        document = CircleDocument(build_circle_model(exported))
+        quantizers = [
+            node for node in exported.graph.nodes if node.target == quantize_target
+        ]
+        self.assertEqual(len(quantizers), 2)
+        conversion = next(node for node in quantizers if node is not source)
+        self.assertIs(conversion.args[0], concat)
+        self.assertIs(type(conversion.args[1]), float)
+        self.assertEqual(conversion.args[1:3], (1.0, 29))
+        self.assertEqual(conversion.meta[QPARAM_KEY], _affine(1, 29))
+        self.assertEqual(source.args[1:3], (0.125, 17))
+        self.assertEqual(source.meta[QPARAM_KEY], _affine(0.125, 17))
+        self.assertEqual(concat.meta[QPARAM_KEY], _affine(0.125, 17))
+
+        document.verify(raise_on_error=True)
+        runtime = CircleReferenceRuntime(document)
+        self.assertEqual(
+            [op.name for op in runtime.program.operators],
+            ["QUANTIZE", "CONCATENATION", "QUANTIZE"],
+        )
+        source_tensor = runtime.program.tensor(runtime.program.operators[0].outputs[0])
+        output_tensor = runtime.program.tensor(runtime.program.outputs[0])
+        assert source_tensor.quantization is not None
+        assert output_tensor.quantization is not None
+        self.assertEqual(source_tensor.quantization.scale, (0.125,))
+        self.assertEqual(source_tensor.quantization.zero_point, (17,))
+        self.assertEqual(output_tensor.quantization.scale, (1.0,))
+        self.assertEqual(output_tensor.quantization.zero_point, (29,))
+        result = runtime.run(
+            [np.array([[0.625, 1.625]], dtype=np.float32)],
+            mode=ExecutionMode.FAKE_QUANTIZE,
+        ).outputs[0]
+        np.testing.assert_array_equal(result, np.array([[1.0, 2.0], [1.0, 2.0]]))
+
     def test_dequantize_out_dtype_cannot_be_silently_discarded(self):
         class HalfDequantize(torch.nn.Module):
             def forward(self, value):

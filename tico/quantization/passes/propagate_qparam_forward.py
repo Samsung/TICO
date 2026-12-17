@@ -44,6 +44,44 @@ def _is_qparam_fallback_unary_target(target: object) -> bool:
     return getattr(schema, "name", None) in _QPARAM_FALLBACK_UNARY_SCHEMA_NAMES
 
 
+def propagate_arithmetic_domain(node: torch.fx.Node) -> bool:
+    """Apply the arithmetic owner's fallback to one node with known inputs.
+
+    The transport resolver also calls this in dependency order, before allowing
+    backward requests to fill unassigned producers.
+    """
+    if node.op != "call_function" or QPARAM_KEY in node.meta:
+        return False
+    if _is_qparam_fallback_unary_target(node.target):
+        source = node.args[0]
+        if not isinstance(source, torch.fx.Node):
+            return False
+    elif node.target == torch.ops.aten.neg.default:
+        source = NegArgs(*node.args, **node.kwargs).input  # type: ignore[arg-type]
+        if QPARAM_KEY not in source.meta or source.meta[QPARAM_KEY].dtype != "int16":
+            return False
+    else:
+        return False
+    # A preserved CPU float tensor owns no integer quantization grid.
+    if (
+        source.meta.get(FLOAT_EMBEDDING)
+        or node.meta.get(FLOAT_EMBEDDING)
+        or QPARAM_KEY not in source.meta
+    ):
+        return False
+    source_domain = source.meta[QPARAM_KEY]
+    if is_mx_dtype(source_domain.dtype):
+        raise NotYetSupportedError(
+            f"Cannot infer an MX output domain for arithmetic fallback "
+            f"{node.name} ({node.target}); an explicit output quantizer is required."
+        )
+    node.meta[QPARAM_KEY] = copy.deepcopy(source_domain)
+    logging.getLogger(__name__).debug(
+        f"{source.name}'s quantparam is propagated to {node.name}."
+    )
+    return True
+
+
 @trace_graph_diff_on_pass
 class PropagateQParamForward(PassBase):
     """Fill missing domains for INT16 negation and custom max-pool outputs.
@@ -52,57 +90,14 @@ class PropagateQParamForward(PassBase):
     These arithmetic fallbacks never overwrite an established output domain.
     """
 
-    def __init__(self):
-        super().__init__()
-
     def call(self, exported_program: ExportedProgram) -> PassResult:
-        logger = logging.getLogger(__name__)
         modified = False
-
-        def _propagate_qparam_if_possible(src: torch.fx.Node, dst: torch.fx.Node):
-            nonlocal modified
-            # A preserved CPU float tensor owns no integer quantization grid.
-            if src.meta.get(FLOAT_EMBEDDING) or dst.meta.get(FLOAT_EMBEDDING):
-                return
-            if QPARAM_KEY not in src.meta:
-                return
-            if QPARAM_KEY in dst.meta:
-                return
-
-            src_qparam = src.meta[QPARAM_KEY]
-            if is_mx_dtype(src_qparam.dtype):
-                raise NotYetSupportedError(
-                    f"Cannot infer an MX output domain for arithmetic fallback "
-                    f"{dst.name} ({dst.target}); an explicit output quantizer is required."
-                )
-
-            dst.meta[QPARAM_KEY] = copy.deepcopy(src_qparam)
-            modified = True
-
-            logger.debug(f"{src.name}'s quantparam is propagated to {dst.name}.")
-
         graph_module = exported_program.graph_module
-        graph: torch.fx.Graph = graph_module.graph
+        graph = graph_module.graph
         for node in graph.nodes:
-            if node.op != "call_function":
-                continue
-            if _is_qparam_fallback_unary_target(node.target):
-                input_ = node.args[0]
-                if isinstance(input_, torch.fx.Node) and QPARAM_KEY not in node.meta:
-                    _propagate_qparam_if_possible(input_, node)
-            elif node.target == torch.ops.aten.neg.default:
-                neg_args = NegArgs(*node.args, **node.kwargs)
-
-                if QPARAM_KEY not in neg_args.input.meta:
-                    continue
-                # Only support int16 for now
-                if neg_args.input.meta[QPARAM_KEY].dtype != "int16":
-                    continue
-
-                _propagate_qparam_if_possible(neg_args.input, node)
+            modified = propagate_arithmetic_domain(node) or modified
 
         modified = graph.eliminate_dead_code() or modified
         graph.lint()
         graph_module.recompile()
-
         return PassResult(modified)
