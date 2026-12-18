@@ -19,6 +19,7 @@ They are not all graph rewrites or preprocessing steps.
 | Block reconstruction | [`block_reconstruction/`](./block_reconstruction/README.md) | Fixed-weight activation-qparam reconstruction |
 | AdaRound | [`adaround/`](./adaround/README.md) | Validation-aware hard Conv2d weight rounding |
 | SmoothQuant | [`smoothquant/`](./smoothquant/README.md) | Migrates activation outliers into weights via per-channel smoothing |
+| Compression | [`compression/`](./compression/README.md) | Calibration-set compression: deterministic K-Means representative selection, activation-feature collection, and best-layer heuristic (consumed by the upcoming T11b recipe stage through ``GPTQConfig.sample_weights``) |
 | SpinQuant | [`spinquant/`](./spinquant/README.md) | Rotation-based outlier reduction |
 | CLE | [`cle/`](./cle/README.md) | Cross-Layer Equalization |
 
