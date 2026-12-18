@@ -296,8 +296,12 @@ def _select_in_cluster(
         total = pdist.sum(dim=1)
         return int(members[int(total.argmin().item())].item())
     if representative == "centroid":
-        d2 = _squared_distances(cluster_x, centers[cluster_id : cluster_id + 1])
-        return int(members[int(d2.squeeze(1).argmin().item())].item())
+        # Direct form (x - c)^2, not the expansion form used by
+        # _squared_distances: the expansion's different rounding breaks exact
+        # ties (guaranteed for 2-member clusters, both members equidistant
+        # from the mean) against the documented lowest-index tie-break.
+        d2 = ((cluster_x - centers[cluster_id : cluster_id + 1]) ** 2).sum(dim=1)
+        return int(members[int(d2.argmin().item())].item())
     raise ValueError(
         f"Unknown representative mode: {representative!r}. "
         "Expected 'medoid' or 'centroid'"

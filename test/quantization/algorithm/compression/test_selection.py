@@ -171,6 +171,46 @@ class TestSelectRepresentatives(unittest.TestCase):
                 f"cluster {c}: centroid rep not nearest to final mean",
             )
 
+    def test_centroid_tie_breaks_towards_lowest_index(self):
+        """2-member clusters are exactly tied; the lowest index must win.
+
+        The direct form ``(x - c)^2`` used by the centroid rule is bit-identical
+        for sign-symmetric members, so every 2-member cluster is an exact tie;
+        the expansion form ``x^2 + c^2 - 2xc`` rounds differently per row and
+        used to flip such ties against the documented rule. Sweep seeds so the
+        scan is guaranteed to hit 2-member clusters (the assertion below fails
+        if none occur, keeping the test from passing vacuously).
+        """
+        generator = torch.Generator().manual_seed(11)
+        X = torch.randn(40, 4, generator=generator) * 3.0
+        saw_two_member_cluster = False
+        for seed in range(20):
+            result = select_representatives(
+                X, 8, seed=seed, representative="centroid", n_init=2
+            )
+            for c in range(8):
+                members = (result.assignments == c).nonzero(as_tuple=True)[0]
+                if members.numel() == 2:
+                    saw_two_member_cluster = True
+                member_x = X[members].to(torch.float64)
+                # Direct-form reference, identical expression to the kernel so
+                # exact ties resolve the same way on both sides.
+                d2 = ((member_x - member_x.mean(dim=0)) ** 2).sum(dim=1)
+                chosen = int(
+                    (result.selected_indices[c] == members)
+                    .nonzero(as_tuple=True)[0]
+                    .item()
+                )
+                self.assertEqual(
+                    chosen,
+                    int(d2.argmin().item()),
+                    f"seed {seed}, cluster {c}: tie-break not lowest-index",
+                )
+        self.assertTrue(
+            saw_two_member_cluster,
+            "scan produced no 2-member cluster; tie path not exercised",
+        )
+
     def test_projection_none_is_noop_and_pca_preserves_separability(self):
         X = _blob_features()  # D=8, so PCA keeps all components.
         none_result = select_representatives(X, 3, seed=42, projection="none")
