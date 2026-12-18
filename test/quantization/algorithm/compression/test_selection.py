@@ -147,6 +147,30 @@ class TestSelectRepresentatives(unittest.TestCase):
                 X, 3, seed=7, representative="bogus"  # type: ignore[arg-type]
             )
 
+    def test_centroid_representative_is_nearest_to_final_cluster_mean(self):
+        """The centroid rule measures distance to the *final* cluster mean."""
+        generator = torch.Generator().manual_seed(5)
+        X = torch.randn(60, 4, generator=generator) * 3.0
+        result = select_representatives(
+            X, 8, seed=3, representative="centroid", n_init=3
+        )
+        for c in range(8):
+            members = (result.assignments == c).nonzero(as_tuple=True)[0]
+            self.assertGreater(members.numel(), 0)
+            member_x = X[members].to(torch.float64)
+            mean = member_x.mean(dim=0)
+            dists = (member_x - mean).norm(dim=1)
+            chosen = int(
+                (result.selected_indices[c] == members).nonzero(as_tuple=True)[0].item()
+            )
+            # The selected representative must be the member nearest to the
+            # final assignment's cluster mean (argmin first-index tie-break).
+            self.assertEqual(
+                chosen,
+                int(dists.argmin().item()),
+                f"cluster {c}: centroid rep not nearest to final mean",
+            )
+
     def test_projection_none_is_noop_and_pca_preserves_separability(self):
         X = _blob_features()  # D=8, so PCA keeps all components.
         none_result = select_representatives(X, 3, seed=42, projection="none")

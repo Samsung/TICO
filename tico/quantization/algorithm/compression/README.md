@@ -22,17 +22,22 @@ sizes through the existing opt-in ``GPTQConfig.sample_weights`` knob.
   Optional ``"pca"`` pre-projection (``"none"`` is the default no-op), medoid
   or nearest-to-centroid representatives, and an optional ``device`` for the
   clustering compute. Everything is driven by an explicit seed, so identical
-  inputs and seed always produce identical output.
+  inputs and seed always produce identical output on the same device and
+  build.
 - [`collector.py`](./collector.py) — model-agnostic activation-feature
-  collector. Forward hooks capture per-sample, per-layer input activations and
-  immediately pool them to one mean vector per sample (fp32 on-device pooling,
-  fp64 accumulation; raw activations are never materialized). Layer selection
-  uses the generic ``find_layers`` matcher, so no model-family names appear.
-  Also provides ``concatenate_layer_features`` for the "all layers" concat
-  mode (documented scaling semantics).
+  collector. Forward hooks capture per-sample, per-layer **input**
+  activations by default (``capture="output"`` switches to layer outputs) and
+  immediately pool them to one mean vector per sample (fp32 on-device
+  pooling, fp64 accumulation; raw activations are never materialized). Input
+  capture is the default because it matches the space the GPTQ Hessian is
+  computed in, so cluster-size weights weight that Hessian consistently.
+  Layer selection uses the generic ``find_layers`` matcher, so no
+  model-family names appear. Also provides ``concatenate_layer_features``
+  for the "all layers" concat mode (documented scaling semantics).
 - [`best_layer.py`](./best_layer.py) — multi-layer heuristic: cluster every
   layer's features and pick the layer with the highest mean silhouette score
-  (torch implementation), with deterministic tie-breaking.
+  (torch implementation, scored in the same space the clustering ran in),
+  with deterministic tie-breaking.
 
 ## Usage sketch
 

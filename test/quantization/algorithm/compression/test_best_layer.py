@@ -19,8 +19,32 @@ import unittest
 import torch
 
 from tico.quantization.algorithm.compression.best_layer import (
+    _silhouette_score,
     select_best_layer,
 )
+
+
+def _naive_silhouette(X: torch.Tensor, labels: torch.Tensor) -> float:
+    """Straightforward per-sample reference implementation of the criterion."""
+    n = X.shape[0]
+    dist = torch.cdist(X, X)
+    unique = torch.unique(labels)
+    if unique.numel() < 2:
+        return 0.0
+    scores = torch.zeros(n, dtype=X.dtype)
+    masks = {int(c): labels == c for c in unique.tolist()}
+    for i in range(n):
+        own = int(labels[i].item())
+        own_mask = masks[own]
+        if int(own_mask.sum().item()) == 1:
+            continue
+        a = float(dist[i, own_mask].sum().item()) / (own_mask.sum().item() - 1)
+        b = min(
+            float(dist[i, mask].mean().item()) for c, mask in masks.items() if c != own
+        )
+        denom = max(a, b)
+        scores[i] = 0.0 if denom <= 0.0 else (b - a) / denom
+    return float(scores.mean().item())
 
 
 def _separated(n_per_blob: int = 15, dim: int = 6, spread: float = 10.0):
@@ -41,6 +65,21 @@ def _overlapping(n_per_blob: int = 15, dim: int = 6):
 
 
 class TestSelectBestLayer(unittest.TestCase):
+    def test_silhouette_matches_naive_reference(self):
+        generator = torch.Generator().manual_seed(0)
+        # float64 keeps the two summation orders within 1e-12.
+        X = torch.randn(40, 5, generator=generator).double()
+        labels = torch.randint(0, 4, (40,), generator=generator)
+        # Include a singleton cluster to exercise the s=0 branch.
+        labels[0] = 9
+        self.assertAlmostEqual(
+            _silhouette_score(X, labels),
+            _naive_silhouette(X, labels),
+            places=12,
+        )
+        # Degenerate: a single cluster scores 0.
+        self.assertEqual(_silhouette_score(X, torch.zeros(40, dtype=torch.long)), 0.0)
+
     def test_prefers_the_separating_layer(self):
         good = _separated()
         bad = _overlapping()

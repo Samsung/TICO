@@ -25,8 +25,9 @@ does not depend on, or modify, any GPTQ code.
 The K-Means implementation (k-means++ seeding followed by Lloyd iterations) is
 written with plain torch ops so that no sklearn/scipy dependency is added.
 Everything is driven by an explicit ``torch.Generator`` seed: identical input
-and seed always yield identical output. There is no hidden RNG use, no
-wall-clock dependence and no hash dependence.
+and seed always yield identical output **on the same device and build**
+(``index_add_`` accumulation is not bit-deterministic across CUDA runs).
+There is no hidden RNG use, no wall-clock dependence and no hash dependence.
 """
 
 from __future__ import annotations
@@ -283,7 +284,9 @@ def _select_in_cluster(
 ) -> int:
     """Pick the representative row (global index) of one cluster.
 
-    Ties break towards the lowest global index (``argmin`` semantics).
+    Ties break towards the lowest global index (``argmin`` semantics). The
+    medoid rule is O(m^2) in the cluster size ``m`` (pairwise distances);
+    acceptable at calibration-set scale, documented for larger sets.
     """
     cluster_x = X[members]
     if representative == "medoid":
@@ -323,7 +326,8 @@ def select_representatives(
 
     Determinism: all randomness flows through a single ``torch.Generator``
     seeded with ``seed``; restarts, seeding and tie-breaking are fully
-    ordered, so identical inputs and seed produce identical outputs.
+    ordered, so identical inputs and seed produce identical outputs on the
+    same device and build.
 
     Degenerate inputs:
 
@@ -362,6 +366,10 @@ def select_representatives(
     if k <= 0:
         raise ValueError(f"k must be a positive integer, got {k}")
     _validate_finite(X)
+    if n_init < 1:
+        raise ValueError(f"n_init must be >= 1, got {n_init}")
+    if max_iter < 1:
+        raise ValueError(f"max_iter must be >= 1, got {max_iter}")
 
     n = X.shape[0]
     if k >= n:
@@ -375,16 +383,20 @@ def select_representatives(
             inertia=0.0,
         )
 
-    if n_init < 1:
-        raise ValueError(f"n_init must be >= 1, got {n_init}")
-    if max_iter < 1:
-        raise ValueError(f"max_iter must be >= 1, got {max_iter}")
-
     work = X.detach().to(dtype=torch.float64, device=device)
     projected = _project(work, projection, n_components)
     labels, centers, inertia = _cluster(
         projected, k, seed=seed, max_iter=max_iter, n_init=n_init
     )
+
+    # Recompute the centers from the final assignment. ``_lloyd`` can return
+    # centers that pre-date the last label update or empty-cluster rescue, and
+    # the "centroid" representative rule must measure distance to the true
+    # cluster mean of the returned assignment, not to a stale center.
+    counts = torch.bincount(labels, minlength=k).clamp_min(1)
+    sums = torch.zeros_like(centers)
+    sums.index_add_(0, labels, projected)
+    centers = sums / counts.unsqueeze(1).to(projected.dtype)
 
     cluster_sizes = torch.bincount(labels, minlength=k)
     selected_indices = torch.empty(k, dtype=torch.int64)

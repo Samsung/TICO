@@ -46,11 +46,20 @@ class TestActivationFeatureCollector(unittest.TestCase):
         features = collect_activation_features(model, samples)
 
         # Correct FQNs of the two Linear layers of the Sequential model.
+        # Input capture (default): layer 0 sees the 8-dim model input and
+        # layer 2 sees the 6-dim ReLU output.
         self.assertEqual(set(features), {"0", "2"})
-        self.assertEqual(features["0"].shape, (3, 6))
-        self.assertEqual(features["2"].shape, (3, 4))
+        self.assertEqual(features["0"].shape, (3, 8))
+        self.assertEqual(features["2"].shape, (3, 6))
         self.assertTrue(all(v.is_floating_point() for v in features.values()))
         self.assertTrue(all(bool(torch.isfinite(v).all()) for v in features.values()))
+
+    def test_output_capture_space(self):
+        model = _two_layer_model()
+        features = collect_activation_features(model, self._samples(), capture="output")
+        # Output capture: layer 0 emits 6 dims, layer 2 emits 4 dims.
+        self.assertEqual(features["0"].shape, (3, 6))
+        self.assertEqual(features["2"].shape, (3, 4))
 
     def test_matches_naive_full_activation_path(self):
         """The incremental pooling equals the naive full-activation mean."""
@@ -59,11 +68,11 @@ class TestActivationFeatureCollector(unittest.TestCase):
 
         features = collect_activation_features(model, samples)
 
-        # Naive path: store every raw activation, then mean over tokens.
+        # Naive path: store every raw input activation, then mean over tokens.
         naive = {}
         captured = []
         handle = model[0].register_forward_hook(
-            lambda m, i, o: captured.append(o.detach())
+            lambda m, i, o: captured.append(i[0].detach())
         )
         try:
             with torch.no_grad():
@@ -78,8 +87,8 @@ class TestActivationFeatureCollector(unittest.TestCase):
         model = _two_layer_model()
         batch = torch.randn(4, 5, 8)
         features = collect_activation_features(model, [batch])
-        self.assertEqual(features["0"].shape, (4, 6))
-        self.assertEqual(features["2"].shape, (4, 4))
+        self.assertEqual(features["0"].shape, (4, 8))
+        self.assertEqual(features["2"].shape, (4, 6))
 
     def test_explicit_layer_names_subset(self):
         model = _two_layer_model()
@@ -105,7 +114,7 @@ class TestActivationFeatureCollector(unittest.TestCase):
         model = _two_layer_model()
         samples = [(torch.randn(1, 5, 8),) for _ in range(2)]
         features = collect_activation_features(model, samples)
-        self.assertEqual(features["0"].shape, (2, 6))
+        self.assertEqual(features["0"].shape, (2, 8))
 
     def test_missing_layer_name_raises(self):
         model = _two_layer_model()
@@ -120,6 +129,61 @@ class TestActivationFeatureCollector(unittest.TestCase):
                 self._samples(),
                 layer_types=(nn.Conv3d,),
             )
+
+    def test_rejects_unknown_capture_space(self):
+        with self.assertRaisesRegex(ValueError, "capture space"):
+            ActivationFeatureCollector(
+                _two_layer_model(),
+                capture="both",  # type: ignore[arg-type]
+            )
+
+    def test_no_parameter_model_requires_explicit_device(self):
+        model = nn.Sequential(nn.ReLU())
+        with self.assertRaisesRegex(ValueError, "no parameters"):
+            ActivationFeatureCollector(model, layer_names=["0"])
+        # An explicit device works for a parameter-less model.
+        collector = ActivationFeatureCollector(
+            model, layer_names=["0"], device=torch.device("cpu")
+        )
+        self.assertEqual(collector._device, torch.device("cpu"))
+
+    def test_features_reject_inconsistent_row_counts(self):
+        class Reuse(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.shared = nn.Linear(8, 8)
+                self.other = nn.Linear(8, 5)
+
+            def forward(self, x):
+                # `shared` runs twice per forward: its hook would see twice as
+                # many rows as `other`'s, silently misaligning samples.
+                return self.other(self.shared(self.shared(x)))
+
+        model = Reuse().eval()
+        collector = ActivationFeatureCollector(model)
+        with collector:
+            for sample in self._samples(2):
+                collector.step(sample)
+        with self.assertRaisesRegex(ValueError, "inconsistent row counts"):
+            collector.features()
+
+    def test_features_warn_about_never_executed_layers(self):
+        class Partial(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.used = nn.Linear(8, 4)
+                self.unused = nn.Linear(8, 3)
+
+            def forward(self, x):
+                return self.used(x)
+
+        model = Partial().eval()
+        with self.assertLogs(
+            "tico.quantization.algorithm.compression.collector", level="WARNING"
+        ) as logs:
+            features = collect_activation_features(model, self._samples(2))
+        self.assertEqual(set(features), {"used"})
+        self.assertTrue(any("unused" in line for line in logs.output))
 
     def test_hooks_removed_after_success(self):
         model = _two_layer_model()
@@ -175,7 +239,7 @@ class TestActivationFeatureCollector(unittest.TestCase):
             self.assertEqual(len(collector), 2)
             self.assertEqual(collector.layer_names, ("0", "2"))
         features = collector.features()
-        self.assertEqual(features["0"].shape, (2, 6))
+        self.assertEqual(features["0"].shape, (2, 8))
 
 
 class TestConcatenateLayerFeatures(unittest.TestCase):

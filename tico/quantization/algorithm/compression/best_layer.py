@@ -19,7 +19,9 @@ represents the whole calibration set. The criterion is the mean silhouette
 score of the k-means clustering of that layer's features (the heuristic used
 by the reference draft): the layer whose samples sit closest to their own
 clusters relative to the other clusters wins, meaning the compressed set built
-from it separates calibration inputs most cleanly. Ties break towards the
+from it separates calibration inputs most cleanly. Scores are computed in the
+same (optionally projected) space the clustering ran in, so they measure the
+metric the representatives were actually chosen with. Ties break towards the
 lexicographically smallest layer name. The silhouette implementation uses
 plain torch ops (no sklearn), so the module stays dependency-free.
 """
@@ -35,6 +37,7 @@ from tico.quantization.algorithm.compression.selection import (
     ProjectionMode,
     RepresentativeMode,
     SelectionResult,
+    _project,
     select_representatives,
 )
 
@@ -57,34 +60,46 @@ class BestLayerSelection:
 
 
 def _silhouette_score(X: torch.Tensor, labels: torch.Tensor) -> float:
-    """Mean silhouette score (torch implementation), O(N^2) memory.
+    """Mean silhouette score (vectorized torch), O(N^2) memory.
 
     For a sample ``i`` with ``a(i)`` the mean distance to the other members of
     its cluster and ``b(i)`` the smallest mean distance to another cluster,
     ``s(i) = (b(i) - a(i)) / max(a(i), b(i))``; singleton clusters score 0.
+    The pairwise-distance matrix dominates memory: ``N^2 * 8`` bytes in
+    float64 (about 0.5 GB at N=8000); chunk or subsample before calling for
+    very large ``N``.
     """
     n = X.shape[0]
-    dist = torch.cdist(X, X)
     unique = torch.unique(labels)
     if unique.numel() < 2:
         return 0.0
+    n_clusters = int(unique.numel())
 
-    scores = torch.zeros(n, dtype=X.dtype, device=X.device)
-    masks = {int(c): labels == c for c in unique.tolist()}
-    for i in range(n):
-        own = int(labels[i].item())
-        own_mask = masks[own]
-        if int(own_mask.sum().item()) == 1:
-            scores[i] = 0.0
-            continue
-        a = float(dist[i, own_mask].sum().item()) / (own_mask.sum().item() - 1)
-        b = float("inf")
-        for c, mask in masks.items():
-            if c == own:
-                continue
-            b = min(b, float(dist[i, mask].mean().item()))
-        denom = max(a, b)
-        scores[i] = 0.0 if denom <= 0.0 else (b - a) / denom
+    dist = torch.cdist(X, X)
+    # Map label values to dense cluster ids 0..k-1 (unique is sorted).
+    ids = torch.searchsorted(unique, labels)
+    membership = torch.zeros((n, n_clusters), dtype=X.dtype, device=X.device)
+    membership[torch.arange(n, device=X.device), ids] = 1.0
+
+    sizes = membership.sum(dim=0)  # (k,), each >= 1 by construction
+    sum_d = dist @ membership  # (N, k): distance sums from i to cluster c
+    mean_d = sum_d / sizes.clamp_min(1).unsqueeze(0)
+
+    rows = torch.arange(n, device=X.device)
+    own_sizes = sizes[ids]
+    # a(i): mean distance to the other members of the own cluster.
+    a = sum_d[rows, ids] / (own_sizes - 1).clamp_min(1)
+    # b(i): smallest mean distance to a *different* cluster.
+    mean_d_excl = mean_d.clone()
+    mean_d_excl[rows, ids] = float("inf")
+    b = mean_d_excl.min(dim=1).values
+
+    denom = torch.maximum(a, b)
+    scores = torch.where(
+        (own_sizes > 1) & (denom > 0.0),
+        (b - a) / denom.clamp_min(1e-300),
+        torch.zeros_like(denom),
+    )
     return float(scores.mean().item())
 
 
@@ -105,9 +120,15 @@ def select_best_layer(
     Each layer's ``(N, D)`` feature matrix is clustered independently with
     :func:`select_representatives` (same options and seed), scored by the mean
     silhouette coefficient of the resulting assignment, and the highest-
-    scoring layer is chosen. Layers are processed in sorted-name order, so
-    results are deterministic and ties resolve to the lexicographically
-    smallest name.
+    scoring layer is chosen. The silhouette is computed in the same
+    (optionally projected) space the clustering ran in, so the score measures
+    the metric the representatives were actually chosen with. Layers are
+    processed in sorted-name order, so results are deterministic and ties
+    resolve to the lexicographically smallest name.
+
+    Note: silhouette computation materializes an ``N x N`` pairwise-distance
+    matrix per layer (about ``N^2 * 8`` bytes in float64); chunk or subsample
+    the feature matrices for very large calibration sets.
 
     Args:
         features: ``{layer_fqn: (N, D) feature matrix}`` as produced by
@@ -158,10 +179,12 @@ def select_best_layer(
             n_init=n_init,
         )
         selections[name] = result
-        scores[name] = _silhouette_score(
+        scored = _project(
             X.detach().to(dtype=torch.float64, device=device),
-            result.assignments,
+            projection,
+            n_components,
         )
+        scores[name] = _silhouette_score(scored, result.assignments)
 
     chosen = max(sorted(scores), key=lambda name: scores[name])
     return BestLayerSelection(

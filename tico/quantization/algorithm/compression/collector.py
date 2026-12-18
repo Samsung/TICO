@@ -15,8 +15,10 @@
 """Model-agnostic activation-feature collector for calibration compression.
 
 Runs the calibration inputs through a model once and captures, per sample and
-per selected layer, one pooled feature vector. Layer selection uses the
-generic :func:`tico.quantization.algorithm.gptq.utils.find_layers` matcher, so
+per selected layer, one pooled feature vector of the layer *inputs* (the
+space the GPTQ Hessian is computed in; ``capture="output"`` switches to layer
+outputs). Layer selection uses the generic
+:func:`tico.quantization.algorithm.gptq.utils.find_layers` matcher, so
 the collector contains no model-family names or branches; family-specific
 layer lists arrive later via configuration (T11b).
 
@@ -29,16 +31,28 @@ accumulation) and only ``(N, D)`` pooled statistics are retained.
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Mapping, Sequence
-from typing import Any, Callable
+from typing import Any, Callable, Literal
 
 import torch
 from torch import nn
 
 from tico.quantization.algorithm.gptq.utils import find_layers
 
+logger = logging.getLogger(__name__)
+
 ForwardFn = Callable[[nn.Module, Any], Any]
 """Signature of an optional custom forward callable ``(model, sample)``."""
+
+CaptureSpace = Literal["input", "output"]
+"""Which activation of a captured layer is pooled.
+
+- ``"input"`` (default): the first positional input of the layer — the same
+  space the GPTQ Hessian accumulates, so cluster-size weights weight the
+  Hessian consistently.
+- ``"output"``: the first element of the layer output.
+"""
 
 
 def _resolve_layers(
@@ -70,6 +84,10 @@ def _pooled_per_sample(activation: torch.Tensor) -> torch.Tensor:
     The last dimension is the feature dimension; dimension 0 is the batch;
     every dimension in between (token positions, heads, ...) is averaged.
     Returns the pooled ``(B, D)`` fp32 tensor.
+
+    Note: a 1-D ``(D,)`` activation is treated as a single sample, not as a
+    batch of ``D`` one-element samples (matters for unbatched Conv1d-style
+    outputs).
     """
     act = activation.detach()
     if act.dim() == 1:
@@ -93,9 +111,12 @@ class ActivationFeatureCollector:
 
     Each :meth:`step` call must correspond to exactly one model forward
     invocation for one calibration sample (a batched sample yields one feature
-    row per batch element). Forward hooks are registered on ``__enter__`` and
-    always removed on ``__exit__``, including on exceptions. The model and the
-    inputs are never mutated, and forwards run under ``torch.no_grad()``.
+    row per batch element), and every captured layer must execute exactly once
+    per forward; :meth:`features` rejects inconsistent execution counts
+    because they silently break the row-to-sample alignment. Forward hooks
+    are registered on ``__enter__`` and always removed on ``__exit__``,
+    including on exceptions. The model and the inputs are never mutated, and
+    forwards run under ``torch.no_grad()``.
 
     Args:
         model: The model to run.
@@ -103,6 +124,8 @@ class ActivationFeatureCollector:
             all submodules matching ``layer_types`` are captured.
         layer_types: Module types used by the generic matcher when
             ``layer_names`` is ``None``.
+        capture: Which activation to pool (see :data:`CaptureSpace`); defaults
+            to layer inputs, matching the GPTQ Hessian metric space.
         device: Device the samples are moved to before the forward call;
             defaults to the model's parameter device.
         forward: Optional custom callable ``(model, sample)`` for models whose
@@ -115,12 +138,24 @@ class ActivationFeatureCollector:
         *,
         layer_names: Sequence[str] | None = None,
         layer_types: tuple[type[nn.Module], ...] = (nn.Linear,),
+        capture: CaptureSpace = "input",
         device: torch.device | None = None,
         forward: ForwardFn | None = None,
     ) -> None:
+        if capture not in ("input", "output"):
+            raise ValueError(
+                f"Unknown capture space: {capture!r}. Expected 'input' or 'output'"
+            )
         self._model = model
         self._layers = _resolve_layers(model, layer_names, layer_types)
-        self._device = device or next(model.parameters()).device
+        self._capture = capture
+        if device is not None:
+            self._device = device
+        else:
+            param = next(model.parameters(), None)
+            if param is None:
+                raise ValueError("model has no parameters; pass device= explicitly")
+            self._device = param.device
         self._forward = forward
         self._handles: list[torch.utils.hooks.RemovableHandle] = []
         self._chunks: dict[str, list[torch.Tensor]] = {}
@@ -136,14 +171,25 @@ class ActivationFeatureCollector:
 
             def hook(
                 _module: nn.Module,
-                _inputs: tuple,
+                inputs: tuple,
                 output: Any,
                 _name: str = name,
             ) -> None:
-                activation = output[0] if isinstance(output, tuple) else output
+                if self._capture == "input":
+                    if not inputs:
+                        raise ValueError(
+                            f"Layer {_name} received no positional inputs; "
+                            "its input activation cannot be pooled"
+                        )
+                    activation = inputs[0]
+                    if isinstance(activation, tuple):
+                        activation = activation[0]
+                else:
+                    activation = output[0] if isinstance(output, tuple) else output
                 if not isinstance(activation, torch.Tensor):
+                    kind = "input" if self._capture == "input" else "output"
                     raise TypeError(
-                        f"Layer {_name} produced a non-tensor output "
+                        f"Layer {_name} produced a non-tensor {kind} "
                         f"({type(activation)}); it cannot be pooled"
                     )
                 pooled = _pooled_per_sample(activation)
@@ -191,12 +237,35 @@ class ActivationFeatureCollector:
         """Return ``{layer_fqn: (N, D) float64 CPU tensor}``.
 
         Row ``i`` is the pooled feature of calibration sample ``i`` (batch
-        rows in order). Layers that never executed are omitted. The output is
-        the same whether a sample was executed in one forward or accumulated
-        incrementally, because each row's mean is pooled in fp32 on-device and
-        accumulated in fp64 on the CPU.
+        rows in order). Layers that never executed are omitted with a
+        warning. The output is the same whether a sample was executed in one
+        forward or accumulated incrementally, because each row's mean is
+        pooled in fp32 on-device and accumulated in fp64 on the CPU.
+
+        Raises:
+            ValueError: If captured layers disagree on the number of rows,
+                which means some layer executed more than once per forward
+                (e.g. a shared/recurrent module); consuming such matrices as
+                a per-sample feature table would silently misalign samples.
         """
-        return {name: torch.cat(chunks, dim=0) for name, chunks in self._chunks.items()}
+        skipped = [name for name in self._layers if name not in self._chunks]
+        if skipped:
+            logger.warning(
+                "Captured layers never executed and are omitted from the "
+                "features: %s",
+                skipped,
+            )
+        result = {
+            name: torch.cat(chunks, dim=0) for name, chunks in self._chunks.items()
+        }
+        counts = {name: tensor.shape[0] for name, tensor in result.items()}
+        if len(set(counts.values())) > 1:
+            raise ValueError(
+                "Captured layers produced inconsistent row counts "
+                f"{counts}; every captured layer must execute exactly once "
+                "per forward of the calibration samples"
+            )
+        return result
 
     def __len__(self) -> int:
         """Number of forward steps executed so far."""
@@ -226,6 +295,7 @@ def collect_activation_features(
     *,
     layer_names: Sequence[str] | None = None,
     layer_types: tuple[type[nn.Module], ...] = (nn.Linear,),
+    capture: CaptureSpace = "input",
     device: torch.device | None = None,
     forward: ForwardFn | None = None,
 ) -> dict[str, torch.Tensor]:
@@ -244,6 +314,8 @@ def collect_activation_features(
             every submodule matching ``layer_types``.
         layer_types: Module types for the generic matcher (default
             ``(torch.nn.Linear,)``).
+        capture: Which activation to pool (see :data:`CaptureSpace`); defaults
+            to layer inputs.
         device: Device for the forwards; defaults to the model's device.
         forward: Optional custom callable ``(model, sample)``.
 
@@ -253,12 +325,15 @@ def collect_activation_features(
 
     Raises:
         KeyError: If a requested ``layer_names`` entry is absent.
-        ValueError: If no layer matches and ``layer_names`` is ``None``.
+        ValueError: If no layer matches and ``layer_names`` is ``None``, the
+            model has no parameters and ``device`` is not given, or captured
+            layers disagree on row counts.
     """
     collector = ActivationFeatureCollector(
         model,
         layer_names=layer_names,
         layer_types=layer_types,
+        capture=capture,
         device=device,
         forward=forward,
     )
