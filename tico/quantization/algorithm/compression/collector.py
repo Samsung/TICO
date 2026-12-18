@@ -1,0 +1,325 @@
+# Copyright (c) 2026 Samsung Electronics Co., Ltd. All Rights Reserved
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#    http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Model-agnostic activation-feature collector for calibration compression.
+
+Runs the calibration inputs through a model once and captures, per sample and
+per selected layer, one pooled feature vector. Layer selection uses the
+generic :func:`tico.quantization.algorithm.gptq.utils.find_layers` matcher, so
+the collector contains no model-family names or branches; family-specific
+layer lists arrive later via configuration (T11b).
+
+Memory discipline (ported from the reference draft's "saving resources" /
+"batching" commits): raw activation tensors are never stored. Each forward
+hook immediately reduces its activation to per-sample means over all
+non-batch, non-feature dimensions (fp32 on-device pooling, fp64 CPU
+accumulation) and only ``(N, D)`` pooled statistics are retained.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from typing import Any, Callable
+
+import torch
+from torch import nn
+
+from tico.quantization.algorithm.gptq.utils import find_layers
+
+ForwardFn = Callable[[nn.Module, Any], Any]
+"""Signature of an optional custom forward callable ``(model, sample)``."""
+
+
+def _resolve_layers(
+    model: nn.Module,
+    layer_names: Sequence[str] | None,
+    layer_types: tuple[type[nn.Module], ...],
+) -> dict[str, nn.Module]:
+    """Return ``{fqn: module}`` for the requested layer set."""
+    if layer_names is None:
+        found = find_layers(model, layers=list(layer_types))
+        if not found:
+            raise ValueError(
+                "No layers matched layer_types="
+                f"{tuple(t.__name__ for t in layer_types)}; pass explicit "
+                "layer_names or widen layer_types"
+            )
+        return dict(found)
+
+    found = dict(model.named_modules())
+    missing = [name for name in layer_names if name not in found]
+    if missing:
+        raise KeyError(f"Layers not found in the model: {missing}")
+    return {name: found[name] for name in layer_names}
+
+
+def _pooled_per_sample(activation: torch.Tensor) -> torch.Tensor:
+    """Reduce one activation to per-sample mean vectors.
+
+    The last dimension is the feature dimension; dimension 0 is the batch;
+    every dimension in between (token positions, heads, ...) is averaged.
+    Returns the pooled ``(B, D)`` fp32 tensor.
+    """
+    act = activation.detach()
+    if act.dim() == 1:
+        # A bare feature vector: a single sample.
+        return act.reshape(1, -1).to(torch.float32)
+    flat = act.reshape(act.shape[0], -1, act.shape[-1])
+    # fp32 pooling on-device keeps memory bounded; converting the fp32 mean to
+    # fp64 afterwards is exact.
+    return flat.to(torch.float32).mean(dim=1)
+
+
+class ActivationFeatureCollector:
+    """Context-manager collector for per-sample, per-layer pooled activations.
+
+    Usage::
+
+        with ActivationFeatureCollector(model, layer_names=names) as collector:
+            for sample in calibration_samples:
+                collector.step(sample)
+        features = collector.features()  # {layer_fqn: (N, D) fp64 tensor}
+
+    Each :meth:`step` call must correspond to exactly one model forward
+    invocation for one calibration sample (a batched sample yields one feature
+    row per batch element). Forward hooks are registered on ``__enter__`` and
+    always removed on ``__exit__``, including on exceptions. The model and the
+    inputs are never mutated, and forwards run under ``torch.no_grad()``.
+
+    Args:
+        model: The model to run.
+        layer_names: Fully-qualified submodule names to capture. When ``None``,
+            all submodules matching ``layer_types`` are captured.
+        layer_types: Module types used by the generic matcher when
+            ``layer_names`` is ``None``.
+        device: Device the samples are moved to before the forward call;
+            defaults to the model's parameter device.
+        forward: Optional custom callable ``(model, sample)`` for models whose
+            invocation convention is more complex (extra kwargs, caches, ...).
+    """
+
+    def __init__(
+        self,
+        model: nn.Module,
+        *,
+        layer_names: Sequence[str] | None = None,
+        layer_types: tuple[type[nn.Module], ...] = (nn.Linear,),
+        device: torch.device | None = None,
+        forward: ForwardFn | None = None,
+    ) -> None:
+        self._model = model
+        self._layers = _resolve_layers(model, layer_names, layer_types)
+        self._device = device or next(model.parameters()).device
+        self._forward = forward
+        self._handles: list[torch.utils.hooks.RemovableHandle] = []
+        self._chunks: dict[str, list[torch.Tensor]] = {}
+        self._n_steps = 0
+
+    @property
+    def layer_names(self) -> tuple[str, ...]:
+        """Fully-qualified names of the captured layers, in capture order."""
+        return tuple(self._layers)
+
+    def __enter__(self) -> "ActivationFeatureCollector":
+        for name, module in self._layers.items():
+
+            def hook(
+                _module: nn.Module,
+                _inputs: tuple,
+                output: Any,
+                _name: str = name,
+            ) -> None:
+                activation = output[0] if isinstance(output, tuple) else output
+                if not isinstance(activation, torch.Tensor):
+                    raise TypeError(
+                        f"Layer {_name} produced a non-tensor output "
+                        f"({type(activation)}); it cannot be pooled"
+                    )
+                pooled = _pooled_per_sample(activation)
+                # Accumulate pooled statistics only: the raw activation is
+                # never retained.
+                self._chunks.setdefault(_name, []).append(
+                    pooled.to(torch.float64).cpu()
+                )
+
+            self._handles.append(module.register_forward_hook(hook))
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback) -> None:
+        self._remove_hooks()
+
+    def _remove_hooks(self) -> None:
+        for handle in self._handles:
+            handle.remove()
+        self._handles.clear()
+
+    @torch.no_grad()
+    def step(self, sample: Any) -> None:
+        """Run one model forward for one calibration sample.
+
+        The sample (tensor, mapping or sequence of tensors) is copied to the
+        collector device; nothing is mutated.
+        """
+        if not self._handles:
+            raise RuntimeError(
+                "ActivationFeatureCollector must be entered (used as a "
+                "context manager) before calling step()"
+            )
+        moved = _move_sample_to_device(sample, self._device)
+        if self._forward is not None:
+            self._forward(self._model, moved)
+        elif isinstance(moved, Mapping):
+            self._model(**moved)
+        elif isinstance(moved, Sequence) and not isinstance(moved, (str, bytes)):
+            self._model(*moved)
+        else:
+            self._model(moved)
+        self._n_steps += 1
+
+    def features(self) -> dict[str, torch.Tensor]:
+        """Return ``{layer_fqn: (N, D) float64 CPU tensor}``.
+
+        Row ``i`` is the pooled feature of calibration sample ``i`` (batch
+        rows in order). Layers that never executed are omitted. The output is
+        the same whether a sample was executed in one forward or accumulated
+        incrementally, because each row's mean is pooled in fp32 on-device and
+        accumulated in fp64 on the CPU.
+        """
+        return {name: torch.cat(chunks, dim=0) for name, chunks in self._chunks.items()}
+
+    def __len__(self) -> int:
+        """Number of forward steps executed so far."""
+        return self._n_steps
+
+
+def _move_sample_to_device(sample: Any, device: torch.device) -> Any:
+    """Move tensors within a sample to ``device`` without mutating it."""
+    if isinstance(sample, torch.Tensor):
+        return sample.to(device)
+    if isinstance(sample, Mapping):
+        return {
+            key: value.to(device) if isinstance(value, torch.Tensor) else value
+            for key, value in sample.items()
+        }
+    if isinstance(sample, Sequence) and not isinstance(sample, (str, bytes)):
+        return [
+            value.to(device) if isinstance(value, torch.Tensor) else value
+            for value in sample
+        ]
+    return sample
+
+
+def collect_activation_features(
+    model: nn.Module,
+    samples: Sequence[Any],
+    *,
+    layer_names: Sequence[str] | None = None,
+    layer_types: tuple[type[nn.Module], ...] = (nn.Linear,),
+    device: torch.device | None = None,
+    forward: ForwardFn | None = None,
+) -> dict[str, torch.Tensor]:
+    """Run ``samples`` through ``model`` once and pool their activations.
+
+    Convenience wrapper around :class:`ActivationFeatureCollector` that
+    registers hooks, executes every sample under ``torch.no_grad()`` and
+    always removes the hooks (including when a forward raises).
+
+    Args:
+        model: The model to run; not mutated.
+        samples: One entry per calibration sample: a tensor, a mapping of
+            keyword tensors, or a sequence of positional tensors. Batched
+            entries produce one feature row per batch element.
+        layer_names: Fully-qualified layer names to capture; ``None`` selects
+            every submodule matching ``layer_types``.
+        layer_types: Module types for the generic matcher (default
+            ``(torch.nn.Linear,)``).
+        device: Device for the forwards; defaults to the model's device.
+        forward: Optional custom callable ``(model, sample)``.
+
+    Returns:
+        ``{layer_fqn: (N, D) float64 CPU tensor}`` where ``N`` is the total
+        number of sample rows and ``D`` the layer feature dimension.
+
+    Raises:
+        KeyError: If a requested ``layer_names`` entry is absent.
+        ValueError: If no layer matches and ``layer_names`` is ``None``.
+    """
+    collector = ActivationFeatureCollector(
+        model,
+        layer_names=layer_names,
+        layer_types=layer_types,
+        device=device,
+        forward=forward,
+    )
+    with collector:
+        for sample in samples:
+            collector.step(sample)
+    return collector.features()
+
+
+def concatenate_layer_features(
+    features: Mapping[str, torch.Tensor],
+    *,
+    scale: Mapping[str, float] | None = None,
+    normalize: bool = False,
+) -> torch.Tensor:
+    """Concatenate per-layer feature matrices into one ``(N, sum(D_i))`` matrix.
+
+    This is the library-side equivalent of the reference draft's "all layers"
+    concat mode. Layer blocks are concatenated in sorted layer-name order
+    (deterministic).
+
+    Scaling semantics: by default raw feature values are concatenated, so
+    layers with larger magnitudes dominate the Euclidean distance used for
+    clustering. Pass ``normalize=True`` to divide each layer's block by the
+    mean L2 norm of its rows (computed per layer), giving every layer a
+    comparable contribution, or pass explicit per-layer multipliers through
+    ``scale`` (applied after normalization).
+
+    Args:
+        features: ``{layer_fqn: (N, D_i) tensor}``; every matrix must share
+            the same number of rows ``N``.
+        scale: Optional per-layer multiplicative factors.
+        normalize: When ``True``, standardize each layer block to unit mean
+            row norm before concatenation.
+
+    Returns:
+        A ``(N, sum(D_i))`` float64 CPU tensor.
+
+    Raises:
+        ValueError: If the mapping is empty or row counts disagree.
+    """
+    if not features:
+        raise ValueError("features must contain at least one layer")
+    names = sorted(features)
+    n_rows = features[names[0]].shape[0]
+    for name in names:
+        if features[name].shape[0] != n_rows:
+            raise ValueError(
+                "All layer feature matrices must have the same number of "
+                f"rows: {names[0]} has {n_rows}, {name} has "
+                f"{features[name].shape[0]}"
+            )
+
+    blocks: list[torch.Tensor] = []
+    for name in names:
+        block = features[name].detach().to(torch.float64).cpu()
+        if normalize:
+            mean_norm = float(block.norm(dim=1).mean().item())
+            if mean_norm > 0.0:
+                block = block / mean_norm
+        if scale is not None and name in scale:
+            block = block * float(scale[name])
+        blocks.append(block)
+    return torch.cat(blocks, dim=1)

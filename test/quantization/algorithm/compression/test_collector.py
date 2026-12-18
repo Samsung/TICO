@@ -1,0 +1,213 @@
+# Copyright (c) 2026 Samsung Electronics Co., Ltd. All Rights Reserved
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#    http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Tests for the model-agnostic activation-feature collector."""
+
+import unittest
+
+import torch
+from torch import nn
+
+from tico.quantization.algorithm.compression.collector import (
+    ActivationFeatureCollector,
+    collect_activation_features,
+    concatenate_layer_features,
+)
+
+
+def _two_layer_model(seed: int = 0) -> nn.Sequential:
+    torch.manual_seed(seed)
+    return nn.Sequential(
+        nn.Linear(8, 6),
+        nn.ReLU(),
+        nn.Linear(6, 4),
+    ).eval()
+
+
+class TestActivationFeatureCollector(unittest.TestCase):
+    def _samples(self, n: int = 3):
+        generator = torch.Generator().manual_seed(11)
+        return [torch.randn(1, 5, 8, generator=generator) for _ in range(n)]
+
+    def test_pooled_features_per_layer(self):
+        model = _two_layer_model()
+        samples = self._samples()
+        features = collect_activation_features(model, samples)
+
+        # Correct FQNs of the two Linear layers of the Sequential model.
+        self.assertEqual(set(features), {"0", "2"})
+        self.assertEqual(features["0"].shape, (3, 6))
+        self.assertEqual(features["2"].shape, (3, 4))
+        self.assertTrue(all(v.is_floating_point() for v in features.values()))
+        self.assertTrue(all(bool(torch.isfinite(v).all()) for v in features.values()))
+
+    def test_matches_naive_full_activation_path(self):
+        """The incremental pooling equals the naive full-activation mean."""
+        model = _two_layer_model()
+        samples = self._samples()
+
+        features = collect_activation_features(model, samples)
+
+        # Naive path: store every raw activation, then mean over tokens.
+        naive = {}
+        captured = []
+        handle = model[0].register_forward_hook(
+            lambda m, i, o: captured.append(o.detach())
+        )
+        try:
+            with torch.no_grad():
+                for sample in samples:
+                    model(sample)
+        finally:
+            handle.remove()
+        naive["0"] = torch.cat(captured, dim=0).mean(dim=1).to(torch.float64)
+        self.assertTrue(torch.allclose(features["0"], naive["0"], rtol=0.0, atol=1e-12))
+
+    def test_batched_sample_yields_one_row_per_batch_element(self):
+        model = _two_layer_model()
+        batch = torch.randn(4, 5, 8)
+        features = collect_activation_features(model, [batch])
+        self.assertEqual(features["0"].shape, (4, 6))
+        self.assertEqual(features["2"].shape, (4, 4))
+
+    def test_explicit_layer_names_subset(self):
+        model = _two_layer_model()
+        features = collect_activation_features(
+            model, self._samples(), layer_names=["2"]
+        )
+        self.assertEqual(set(features), {"2"})
+
+    def test_mapping_samples(self):
+        class Wrapper(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.inner = _two_layer_model()
+
+            def forward(self, x):
+                return self.inner(x)
+
+        samples = [{"x": torch.randn(1, 5, 8)} for _ in range(2)]
+        features = collect_activation_features(Wrapper(), samples)
+        self.assertEqual(set(features), {"inner.0", "inner.2"})
+
+    def test_positional_sequence_samples(self):
+        model = _two_layer_model()
+        samples = [(torch.randn(1, 5, 8),) for _ in range(2)]
+        features = collect_activation_features(model, samples)
+        self.assertEqual(features["0"].shape, (2, 6))
+
+    def test_missing_layer_name_raises(self):
+        model = _two_layer_model()
+        with self.assertRaisesRegex(KeyError, "not found"):
+            collect_activation_features(model, self._samples(), layer_names=["nope"])
+
+    def test_no_matching_layer_raises(self):
+        model = _two_layer_model()
+        with self.assertRaisesRegex(ValueError, "No layers matched"):
+            collect_activation_features(
+                model,
+                self._samples(),
+                layer_types=(nn.Conv3d,),
+            )
+
+    def test_hooks_removed_after_success(self):
+        model = _two_layer_model()
+        collect_activation_features(model, self._samples())
+        for module in model.modules():
+            self.assertEqual(len(module._forward_hooks), 0)
+
+    def test_hooks_removed_on_exception(self):
+        class Exploding(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.inner = nn.Linear(8, 4)
+
+            def forward(self, x):
+                raise RuntimeError("boom")
+
+        wrapper = nn.Sequential(nn.Linear(8, 8), Exploding())
+        with self.assertRaisesRegex(RuntimeError, "boom"):
+            collect_activation_features(wrapper, self._samples())
+        for module in wrapper.modules():
+            self.assertEqual(len(module._forward_hooks), 0)
+
+    def test_no_grad_respected(self):
+        model = _two_layer_model()
+        samples = [torch.randn(1, 5, 8, requires_grad=True)]
+        features = collect_activation_features(model, samples)
+        self.assertFalse(features["0"].requires_grad)
+        # The input flag is untouched.
+        self.assertTrue(samples[0].requires_grad)
+
+    def test_model_and_inputs_not_mutated(self):
+        model = _two_layer_model()
+        params = {n: p.clone() for n, p in model.named_parameters()}
+        samples = self._samples()
+        originals = [s.clone() for s in samples]
+        collect_activation_features(model, samples)
+        for n, p in model.named_parameters():
+            self.assertTrue(torch.equal(params[n], p))
+        for before, after in zip(originals, samples):
+            self.assertTrue(torch.equal(before, after))
+
+    def test_step_requires_context_manager(self):
+        collector = ActivationFeatureCollector(_two_layer_model())
+        with self.assertRaisesRegex(RuntimeError, "context manager"):
+            collector.step(torch.randn(1, 5, 8))
+
+    def test_context_manager_and_features(self):
+        model = _two_layer_model()
+        samples = self._samples(2)
+        with ActivationFeatureCollector(model) as collector:
+            for sample in samples:
+                collector.step(sample)
+            self.assertEqual(len(collector), 2)
+            self.assertEqual(collector.layer_names, ("0", "2"))
+        features = collector.features()
+        self.assertEqual(features["0"].shape, (2, 6))
+
+
+class TestConcatenateLayerFeatures(unittest.TestCase):
+    def test_concat_sorted_and_scaled(self):
+        a = torch.ones(3, 2)
+        b = torch.full((3, 3), 2.0)
+        out = concatenate_layer_features({"b": b, "a": a})
+        self.assertEqual(out.shape, (3, 5))
+        # Blocks are concatenated in sorted key order.
+        self.assertTrue(torch.equal(out[:, :2], a.to(torch.float64)))
+        self.assertTrue(torch.equal(out[:, 2:], b.to(torch.float64)))
+
+        scaled = concatenate_layer_features({"a": a, "b": b}, scale={"b": 0.5})
+        self.assertTrue(torch.equal(scaled[:, 2:], b.to(torch.float64) * 0.5))
+
+    def test_normalize_equalizes_layer_contribution(self):
+        small = torch.ones(3, 2) * 0.001
+        big = torch.ones(3, 2) * 1000.0
+        out = concatenate_layer_features({"small": small, "big": big}, normalize=True)
+        # After normalization both blocks have comparable row norms.
+        self.assertAlmostEqual(
+            out[:, :2].norm(dim=1).mean().item(),
+            out[:, 2:].norm(dim=1).mean().item(),
+            places=9,
+        )
+
+    def test_rejects_inconsistent_rows(self):
+        with self.assertRaisesRegex(ValueError, "same number of rows"):
+            concatenate_layer_features({"a": torch.ones(3, 2), "b": torch.ones(4, 2)})
+        with self.assertRaisesRegex(ValueError, "at least one layer"):
+            concatenate_layer_features({})
+
+
+if __name__ == "__main__":
+    unittest.main()

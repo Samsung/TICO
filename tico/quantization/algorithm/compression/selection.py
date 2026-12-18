@@ -1,0 +1,403 @@
+# Copyright (c) 2026 Samsung Electronics Co., Ltd. All Rights Reserved
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#    http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Deterministic K-Means calibration-set selection kernel.
+
+This module is a pure, model-free algorithm-layer utility (no ``torch.export``,
+no WrapQ, no model-family imports). It replaces an ``N``-sample calibration set
+with ``k`` representative samples, each weighted by its cluster size, so that a
+weighted Hessian computed over the compressed set approximates the weighted
+Hessian of the full set. The weights produced here are consumable by the
+opt-in ``GPTQConfig.sample_weights`` knob (per-batch scalars), but this module
+does not depend on, or modify, any GPTQ code.
+
+The K-Means implementation (k-means++ seeding followed by Lloyd iterations) is
+written with plain torch ops so that no sklearn/scipy dependency is added.
+Everything is driven by an explicit ``torch.Generator`` seed: identical input
+and seed always yield identical output. There is no hidden RNG use, no
+wall-clock dependence and no hash dependence.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+from typing import Literal
+
+import torch
+
+ProjectionMode = Literal["none", "pca"]
+"""Feature pre-projection applied before clustering.
+
+- ``"none"``: cluster the raw feature matrix (a true no-op path).
+- ``"pca"``: mean-center and project onto the leading principal components
+  (via ``torch.linalg.svd``), keeping ``n_components`` dimensions.
+"""
+
+RepresentativeMode = Literal["medoid", "centroid"]
+"""How to pick one representative sample per cluster.
+
+- ``"medoid"``: the cluster member with the smallest total intra-cluster
+  distance (matches the reference draft behavior).
+- ``"centroid"``: the cluster member nearest to the cluster centroid.
+
+Both are computed in the clustering space, i.e. after the optional
+``projection`` has been applied.
+"""
+
+_FLOAT_DTYPES = (
+    torch.float16,
+    torch.bfloat16,
+    torch.float32,
+    torch.float64,
+)
+
+
+@dataclasses.dataclass(frozen=True)
+class SelectionResult:
+    """Output of the calibration-set selection kernel.
+
+    All tensors live on the CPU; ``selected_indices`` index into the rows of
+    the original (unprojected) input matrix.
+
+    Attributes:
+        selected_indices: 1-D ``int64`` tensor of shape ``(k,)`` with the index
+            of the chosen representative of each cluster, ordered by cluster
+            id (cluster ``0`` first).
+        assignments: 1-D ``int64`` tensor of shape ``(N,)`` mapping every input
+            sample to its cluster id.
+        weights: 1-D ``float`` tensor of shape ``(k,)`` holding the cluster
+            sizes (``weights[i] == cluster_sizes[i]`` and
+            ``weights.sum() == N``), aligned with ``selected_indices``. Feed
+            these to ``GPTQConfig.sample_weights`` so that each representative
+            contributes once per member of its cluster.
+        cluster_sizes: 1-D ``int64`` tensor of shape ``(k,)`` with the number
+            of samples per cluster.
+        inertia: Final within-cluster sum of squared distances, computed in the
+            clustering space (after the optional projection).
+        chosen_layer: Layer key that produced the feature matrix when the
+            multi-layer best-layer helper was used, ``None`` otherwise.
+    """
+
+    selected_indices: torch.Tensor
+    assignments: torch.Tensor
+    weights: torch.Tensor
+    cluster_sizes: torch.Tensor
+    inertia: float
+    chosen_layer: str | None = None
+
+
+def _validate_feature_matrix(X: torch.Tensor) -> None:
+    if not isinstance(X, torch.Tensor):
+        raise TypeError(f"X must be a torch.Tensor, got {type(X)}")
+    if X.dim() != 2:
+        raise ValueError(f"X must be a 2-D (N, D) tensor, got {X.dim()} dims")
+    if X.numel() > 0 and X.dtype not in _FLOAT_DTYPES:
+        raise ValueError(f"X must have a floating-point dtype, got {X.dtype}")
+    if X.shape[0] == 0:
+        raise ValueError("X must contain at least one sample")
+
+
+def _validate_finite(X: torch.Tensor) -> None:
+    if not bool(torch.isfinite(X).all()):
+        raise ValueError("X contains NaN or infinity; features must be finite")
+
+
+def _project(
+    X: torch.Tensor, projection: ProjectionMode, n_components: int
+) -> torch.Tensor:
+    """Apply the requested dimensionality reduction to a float64 ``X``."""
+    if projection == "none":
+        return X
+    if projection != "pca":
+        raise ValueError(
+            f"Unknown projection mode: {projection!r}. Expected 'none' or 'pca'"
+        )
+
+    n, d = X.shape
+    if min(n, d) < 2:
+        # Not enough rows/columns for two components; keep the raw features.
+        return X
+    n_comp = max(2, min(n_components, n, d))
+    centered = X - X.mean(dim=0, keepdim=True)
+    # torch.linalg.svd with full_matrices=False returns Vh of shape (r, d).
+    _, _, vh = torch.linalg.svd(centered, full_matrices=False)
+    return centered @ vh.T[:, :n_comp]
+
+
+def _squared_distances(X: torch.Tensor, centers: torch.Tensor) -> torch.Tensor:
+    """Pairwise squared Euclidean distances, shape (N, k)."""
+    x_sq = (X * X).sum(dim=1, keepdim=True)
+    c_sq = (centers * centers).sum(dim=1).unsqueeze(0)
+    d2 = x_sq + c_sq - 2.0 * (X @ centers.T)
+    return d2.clamp_min_(0.0)
+
+
+def _kmeans_pp_init(
+    X: torch.Tensor, k: int, generator: torch.Generator
+) -> torch.Tensor:
+    """k-means++ seeding driven by an explicit (CPU) generator."""
+    n = X.shape[0]
+    centers = torch.empty((k, X.shape[1]), dtype=X.dtype, device=X.device)
+
+    first = int(torch.randint(n, (1,), generator=generator).item())
+    centers[0] = X[first]
+
+    closest = _squared_distances(X, centers[0:1]).squeeze(1)
+    for c in range(1, k):
+        total = closest.sum()
+        if bool(total <= 0.0):
+            # All remaining points coincide with the chosen centers (e.g.
+            # identical rows). Pick a deterministic arbitrary index.
+            nxt = int(torch.randint(n, (1,), generator=generator).item())
+        else:
+            probs = (closest / total).cpu()
+            nxt = int(torch.multinomial(probs, 1, generator=generator).item())
+        centers[c] = X[nxt]
+        d2_new = _squared_distances(X, X[nxt : nxt + 1]).squeeze(1)
+        closest = torch.minimum(closest, d2_new)
+    return centers
+
+
+def _assign(
+    X: torch.Tensor, centers: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Assign every sample to its nearest center.
+
+    ``argmin`` returns the first maximal index, so ties break towards the
+    lowest cluster id deterministically.
+    """
+    d2 = _squared_distances(X, centers)
+    labels = d2.argmin(dim=1)
+    return labels, d2
+
+
+def _rescue_empty_clusters(
+    X: torch.Tensor, labels: torch.Tensor, k: int
+) -> torch.Tensor:
+    """Re-point empty clusters so that every cluster owns at least one sample.
+
+    For each empty cluster, the sample farthest from its assigned center (ties
+    break towards the lowest index) is stolen from a donor cluster with more
+    than one member. Mutates and returns ``labels``.
+    """
+    n = labels.numel()
+    counts = torch.bincount(labels, minlength=k)
+    if bool((counts > 0).all()):
+        return labels
+
+    d2 = _squared_distances_to_own(X, labels, k)
+    for c in range(k):
+        if counts[c] > 0:
+            continue
+        # Only steal from clusters with more than one member.
+        eligible = (counts[labels] > 1).nonzero(as_tuple=True)[0]
+        if eligible.numel() == 0:
+            # k <= N guarantees this cannot happen; keep a deterministic
+            # fallback nevertheless.
+            eligible = torch.arange(n, device=labels.device)
+        donor = int(eligible[int(d2[eligible].argmax().item())].item())
+        labels[donor] = c
+        counts = torch.bincount(labels, minlength=k)
+        d2 = _squared_distances_to_own(X, labels, k)
+    return labels
+
+
+def _squared_distances_to_own(
+    X: torch.Tensor, labels: torch.Tensor, k: int
+) -> torch.Tensor:
+    """Per-sample squared distance to its own cluster mean, shape (N,)."""
+    counts = torch.bincount(labels, minlength=k).clamp_min(1)
+    sums = torch.zeros((k, X.shape[1]), dtype=X.dtype, device=X.device)
+    sums.index_add_(0, labels, X)
+    means = sums / counts.unsqueeze(1).to(X.dtype)
+    diff = X - means[labels]
+    return (diff * diff).sum(dim=1)
+
+
+def _lloyd(
+    X: torch.Tensor,
+    centers: torch.Tensor,
+    max_iter: int,
+) -> tuple[torch.Tensor, torch.Tensor, float]:
+    """Run Lloyd iterations; returns (labels, centers, inertia)."""
+    k = centers.shape[0]
+    labels, _ = _assign(X, centers)
+    prev_labels: torch.Tensor | None = None
+    for _ in range(max_iter):
+        labels = _rescue_empty_clusters(X, labels, k)
+        counts = torch.bincount(labels, minlength=k).clamp_min(1)
+        sums = torch.zeros_like(centers)
+        sums.index_add_(0, labels, X)
+        centers = sums / counts.unsqueeze(1).to(X.dtype)
+
+        labels, _ = _assign(X, centers)
+        if prev_labels is not None and bool(torch.equal(labels, prev_labels)):
+            # Assignment-stopping rule: converged.
+            break
+        prev_labels = labels
+
+    labels = _rescue_empty_clusters(X, labels, k)
+    inertia = float(_squared_distances_to_own(X, labels, k).sum().item())
+    return labels, centers, inertia
+
+
+def _cluster(
+    X: torch.Tensor,
+    k: int,
+    *,
+    seed: int,
+    max_iter: int,
+    n_init: int,
+) -> tuple[torch.Tensor, torch.Tensor, float]:
+    """Best-of-``n_init`` k-means runs. Returns (labels, centers, inertia)."""
+    generator = torch.Generator()
+    generator.manual_seed(int(seed))
+    best: tuple[torch.Tensor, torch.Tensor, float] | None = None
+    for _ in range(n_init):
+        centers = _kmeans_pp_init(X, k, generator)
+        labels, centers, inertia = _lloyd(X, centers, max_iter)
+        # Strict '<' keeps the first restart on ties: deterministic.
+        if best is None or inertia < best[2]:
+            best = (labels, centers, inertia)
+    assert best is not None
+    return best
+
+
+def _select_in_cluster(
+    X: torch.Tensor,
+    members: torch.Tensor,
+    centers: torch.Tensor,
+    cluster_id: int,
+    representative: RepresentativeMode,
+) -> int:
+    """Pick the representative row (global index) of one cluster.
+
+    Ties break towards the lowest global index (``argmin`` semantics).
+    """
+    cluster_x = X[members]
+    if representative == "medoid":
+        if members.numel() == 1:
+            return int(members[0].item())
+        pdist = torch.cdist(cluster_x, cluster_x)
+        total = pdist.sum(dim=1)
+        return int(members[int(total.argmin().item())].item())
+    if representative == "centroid":
+        d2 = _squared_distances(cluster_x, centers[cluster_id : cluster_id + 1])
+        return int(members[int(d2.squeeze(1).argmin().item())].item())
+    raise ValueError(
+        f"Unknown representative mode: {representative!r}. "
+        "Expected 'medoid' or 'centroid'"
+    )
+
+
+def select_representatives(
+    X: torch.Tensor,
+    k: int,
+    *,
+    seed: int = 0,
+    projection: ProjectionMode = "none",
+    n_components: int = 64,
+    representative: RepresentativeMode = "medoid",
+    device: torch.device | None = None,
+    max_iter: int = 300,
+    n_init: int = 10,
+) -> SelectionResult:
+    """Select ``k`` weighted representative samples from a feature matrix.
+
+    The kernel clusters the rows of ``X`` (shape ``(N, D)``) with k-means++
+    seeding plus Lloyd iterations and returns, per cluster, the index of one
+    representative sample and the cluster size as its weight, so that
+    ``weights.sum() == N``. Weighted by these sizes, the compressed set
+    approximates the full calibration set (e.g. its weighted Hessian).
+
+    Determinism: all randomness flows through a single ``torch.Generator``
+    seeded with ``seed``; restarts, seeding and tie-breaking are fully
+    ordered, so identical inputs and seed produce identical outputs.
+
+    Degenerate inputs:
+
+    - ``k >= N``: every sample is selected as its own representative with unit
+      weight (no clustering is run).
+    - ``k <= 0`` or empty ``X``: ``ValueError``.
+    - NaN/inf entries in ``X``: ``ValueError``.
+    - Identical rows: handled explicitly (empty clusters are re-seeded).
+
+    Args:
+        X: Feature matrix of shape ``(N, D)``; must be finite and 2-D.
+        k: Number of representatives (clusters).
+        seed: Seed for the deterministic generator driving k-means++.
+        projection: Optional dimensionality reduction applied before
+            clustering (see :data:`ProjectionMode`). Representative selection
+            happens in the clustering space, i.e. after projection.
+        n_components: Number of principal components kept when
+            ``projection="pca"``; clamped to ``max(2, min(N, D))``.
+        representative: Per-cluster selection rule (see
+            :data:`RepresentativeMode`).
+        device: Optional device on which clustering runs. The input stays
+            caller-owned; results are always moved back to the CPU.
+        max_iter: Upper bound on Lloyd iterations per restart. Iteration also
+            stops once the cluster assignment stops changing.
+        n_init: Number of independent k-means++ restarts; the run with the
+            lowest inertia wins (first wins on ties).
+
+    Returns:
+        A frozen :class:`SelectionResult`.
+
+    Raises:
+        TypeError: If ``X`` is not a ``torch.Tensor``.
+        ValueError: On invalid shapes/dtypes, non-finite values, or ``k <= 0``.
+    """
+    _validate_feature_matrix(X)
+    if k <= 0:
+        raise ValueError(f"k must be a positive integer, got {k}")
+    _validate_finite(X)
+
+    n = X.shape[0]
+    if k >= n:
+        # Degenerate compression: keep every sample with unit weight.
+        indices = torch.arange(n, dtype=torch.int64)
+        return SelectionResult(
+            selected_indices=indices,
+            assignments=indices.clone(),
+            weights=torch.ones(n, dtype=torch.float64),
+            cluster_sizes=torch.ones(n, dtype=torch.int64),
+            inertia=0.0,
+        )
+
+    if n_init < 1:
+        raise ValueError(f"n_init must be >= 1, got {n_init}")
+    if max_iter < 1:
+        raise ValueError(f"max_iter must be >= 1, got {max_iter}")
+
+    work = X.detach().to(dtype=torch.float64, device=device)
+    projected = _project(work, projection, n_components)
+    labels, centers, inertia = _cluster(
+        projected, k, seed=seed, max_iter=max_iter, n_init=n_init
+    )
+
+    cluster_sizes = torch.bincount(labels, minlength=k)
+    selected_indices = torch.empty(k, dtype=torch.int64)
+    for c in range(k):
+        members = (labels == c).nonzero(as_tuple=True)[0]
+        selected_indices[c] = _select_in_cluster(
+            projected, members, centers, c, representative
+        )
+
+    return SelectionResult(
+        selected_indices=selected_indices,
+        assignments=labels.to(dtype=torch.int64).cpu(),
+        weights=cluster_sizes.to(dtype=torch.float64).cpu(),
+        cluster_sizes=cluster_sizes.to(dtype=torch.int64).cpu(),
+        inertia=inertia,
+    )

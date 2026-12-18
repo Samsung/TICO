@@ -1,0 +1,171 @@
+# Copyright (c) 2026 Samsung Electronics Co., Ltd. All Rights Reserved
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#    http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Best-layer selection for calibration-set compression.
+
+Given per-layer feature matrices, pick the layer whose clustering best
+represents the whole calibration set. The criterion is the mean silhouette
+score of the k-means clustering of that layer's features (the heuristic used
+by the reference draft): the layer whose samples sit closest to their own
+clusters relative to the other clusters wins, meaning the compressed set built
+from it separates calibration inputs most cleanly. Ties break towards the
+lexicographically smallest layer name. The silhouette implementation uses
+plain torch ops (no sklearn), so the module stays dependency-free.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+from collections.abc import Mapping
+
+import torch
+
+from tico.quantization.algorithm.compression.selection import (
+    ProjectionMode,
+    RepresentativeMode,
+    SelectionResult,
+    select_representatives,
+)
+
+
+@dataclasses.dataclass(frozen=True)
+class BestLayerSelection:
+    """Output of the multi-layer best-layer heuristic.
+
+    Attributes:
+        chosen_layer: Layer key whose clustering scored highest.
+        scores: ``{layer: mean silhouette score}`` for every scored layer.
+        selections: ``{layer: SelectionResult}`` for every scored layer, so
+            the caller can reuse the chosen layer's clustering without
+            recomputation.
+    """
+
+    chosen_layer: str
+    scores: dict[str, float]
+    selections: dict[str, SelectionResult]
+
+
+def _silhouette_score(X: torch.Tensor, labels: torch.Tensor) -> float:
+    """Mean silhouette score (torch implementation), O(N^2) memory.
+
+    For a sample ``i`` with ``a(i)`` the mean distance to the other members of
+    its cluster and ``b(i)`` the smallest mean distance to another cluster,
+    ``s(i) = (b(i) - a(i)) / max(a(i), b(i))``; singleton clusters score 0.
+    """
+    n = X.shape[0]
+    dist = torch.cdist(X, X)
+    unique = torch.unique(labels)
+    if unique.numel() < 2:
+        return 0.0
+
+    scores = torch.zeros(n, dtype=X.dtype, device=X.device)
+    masks = {int(c): labels == c for c in unique.tolist()}
+    for i in range(n):
+        own = int(labels[i].item())
+        own_mask = masks[own]
+        if int(own_mask.sum().item()) == 1:
+            scores[i] = 0.0
+            continue
+        a = float(dist[i, own_mask].sum().item()) / (own_mask.sum().item() - 1)
+        b = float("inf")
+        for c, mask in masks.items():
+            if c == own:
+                continue
+            b = min(b, float(dist[i, mask].mean().item()))
+        denom = max(a, b)
+        scores[i] = 0.0 if denom <= 0.0 else (b - a) / denom
+    return float(scores.mean().item())
+
+
+def select_best_layer(
+    features: Mapping[str, torch.Tensor],
+    k: int,
+    *,
+    seed: int = 0,
+    projection: ProjectionMode = "none",
+    n_components: int = 64,
+    representative: RepresentativeMode = "medoid",
+    device: torch.device | None = None,
+    max_iter: int = 300,
+    n_init: int = 10,
+) -> BestLayerSelection:
+    """Cluster every layer's features and pick the most representative layer.
+
+    Each layer's ``(N, D)`` feature matrix is clustered independently with
+    :func:`select_representatives` (same options and seed), scored by the mean
+    silhouette coefficient of the resulting assignment, and the highest-
+    scoring layer is chosen. Layers are processed in sorted-name order, so
+    results are deterministic and ties resolve to the lexicographically
+    smallest name.
+
+    Args:
+        features: ``{layer_fqn: (N, D) feature matrix}`` as produced by
+            :func:`tico.quantization.algorithm.compression.collector.
+            collect_activation_features`.
+        k: Number of representatives; must satisfy ``2 <= k < N`` for the
+            silhouette criterion to be defined.
+        seed: Seed forwarded to every per-layer clustering.
+        projection: Forwarded to :func:`select_representatives`.
+        n_components: Forwarded to :func:`select_representatives`.
+        representative: Forwarded to :func:`select_representatives`.
+        device: Forwarded to :func:`select_representatives`.
+        max_iter: Forwarded to :func:`select_representatives`.
+        n_init: Forwarded to :func:`select_representatives`.
+
+    Returns:
+        A frozen :class:`BestLayerSelection` with per-layer scores and
+        selections.
+
+    Raises:
+        ValueError: If ``features`` is empty or ``k`` is outside ``[2, N)``.
+    """
+    if not features:
+        raise ValueError("features must contain at least one layer")
+    if k < 2:
+        raise ValueError(
+            "Best-layer selection requires k >= 2 (silhouette criterion), " f"got {k}"
+        )
+
+    scores: dict[str, float] = {}
+    selections: dict[str, SelectionResult] = {}
+    for name in sorted(features):
+        X = features[name]
+        if k >= X.shape[0]:
+            raise ValueError(
+                f"Best-layer selection requires k < N; layer {name!r} has "
+                f"N={X.shape[0]} rows"
+            )
+        result = select_representatives(
+            X,
+            k,
+            seed=seed,
+            projection=projection,
+            n_components=n_components,
+            representative=representative,
+            device=device,
+            max_iter=max_iter,
+            n_init=n_init,
+        )
+        selections[name] = result
+        scores[name] = _silhouette_score(
+            X.detach().to(dtype=torch.float64, device=device),
+            result.assignments,
+        )
+
+    chosen = max(sorted(scores), key=lambda name: scores[name])
+    return BestLayerSelection(
+        chosen_layer=chosen,
+        scores=scores,
+        selections=selections,
+    )
