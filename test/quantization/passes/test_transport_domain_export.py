@@ -27,6 +27,8 @@ import torch
 import torch.ao.quantization.fx._decomposed  # Register explicit Quantize.
 from tico.circle import CircleDocument
 from tico.circle.runtime import CircleReferenceRuntime, ExecutionMode
+from tico.passes.decompose_fake_quantize import DecomposeFakeQuantize
+from tico.quantization.passes.resolve_transport_domains import ResolveTransportDomains
 from tico.utils.errors import NotYetSupportedError
 
 
@@ -321,7 +323,7 @@ class TransportDomainExportTest(unittest.TestCase):
                         )
 
     def _check_concat_clamp_order(
-        self, *, step, coarse_scale, limit, raw_scale, reshape=False
+        self, *, step, coarse_scale, limit, raw_scale, reshape=False, nested=False
     ):
         class ConcatOrder(torch.nn.Module):
             def __init__(self, fine_first):
@@ -343,6 +345,8 @@ class TransportDomainExportTest(unittest.TestCase):
                 else:
                     coarse, fine = request(coarse_scale), request(0.125)
                 value = joined.reshape(2, 2) if reshape else joined
+                if nested:
+                    value = torch.cat((value, value), dim=0)
                 return torch.clamp(value, -limit, limit), fine, coarse
 
         x, y = torch.tensor([[1.0, -1.0]]), torch.tensor([[2.0, -2.0]])
@@ -350,10 +354,20 @@ class TransportDomainExportTest(unittest.TestCase):
         for optimize in (False, True):
             for fine_first in (True, False):
                 with self.subTest(
-                    limit=limit, optimize=optimize, fine_first=fine_first
+                    limit=limit, optimize=optimize, fine_first=fine_first, nested=nested
                 ):
                     model = ConcatOrder(fine_first).eval()
+                    if not optimize and nested:
+                        exported = torch.export.export(model, (x, y))
+                        DecomposeFakeQuantize().call(exported)
+                        resolver = ResolveTransportDomains()
+                        resolver.call(exported)
+                        self.assertFalse(resolver.call(exported).modified)
                     runtime = self._saved_runtime(model, x, y, optimize=optimize)
+                    for tensor, scale in zip(
+                        runtime.input_tensors, (2 * step, step), strict=True
+                    ):
+                        self._assert_grid(tensor, (scale, 128))
                     # NATIVE does not define integer MINIMUM/MAXIMUM.
                     outputs = runtime.run(
                         [x.numpy(), y.numpy()], mode=ExecutionMode.FAKE_QUANTIZE
@@ -378,6 +392,71 @@ class TransportDomainExportTest(unittest.TestCase):
             raw_scale=0.1875,
             reshape=True,
         )
+
+    def test_nested_concat_preserves_clamp_execution_candidates(self):
+        for nested in (False, True):
+            self._check_concat_clamp_order(
+                step=0.375,
+                coarse_scale=0.1875,
+                limit=0.5625,
+                raw_scale=0.1875,
+                nested=nested,
+            )
+
+    def test_nested_concat_checks_each_input_and_literal(self):
+        class Outer(torch.nn.Module):
+            literal: torch.Tensor
+
+            def __init__(self):
+                super().__init__()
+                self.register_buffer("literal", torch.tensor([[8190.0, -8190.0]]))
+
+            def forward(self, x, y, z=None):
+                a = torch.fake_quantize_per_tensor_affine(x, 0.5, 128, 0, 255)
+                b = torch.fake_quantize_per_tensor_affine(y, 0.25, 128, 0, 255)
+                inner = torch.cat((a, b), dim=1)
+                operands = [inner.reshape(1, 2, 2), self.literal.reshape(1, 1, 2)]
+                if z is not None:
+                    extra = torch.fake_quantize_per_tensor_affine(z, 0.125, 128, 0, 255)
+                    operands.append(extra.reshape(1, 1, 2))
+                outer = torch.cat(operands, dim=1)
+                coarse = torch.fake_quantize_per_tensor_affine(
+                    outer, 0.25, 0, -32768, 32767
+                )
+                fine = torch.fake_quantize_per_tensor_affine(
+                    inner, 0.125, 0, -32768, 32767
+                )
+                return outer, fine, coarse
+
+        model = Outer().eval()
+        x, y = torch.tensor([[1.0, -1.0]]), torch.tensor([[2.0, -2.0]])
+        codes = [np.array([[130, 126]], np.uint8), np.array([[136, 120]], np.uint8)]
+        for optimize in (False, True):
+            with self.subTest(optimize=optimize):
+                runtime = self._saved_runtime(model, x, y, optimize=optimize)
+                for tensor, scale in zip(
+                    runtime.input_tensors, (0.5, 0.25), strict=True
+                ):
+                    self._assert_grid(tensor, (scale, 128))
+                outputs = runtime.run(codes, mode=ExecutionMode.NATIVE).outputs
+                for tensor, output, ref, scale in zip(
+                    runtime.output_tensors,
+                    outputs,
+                    model(x, y),
+                    (0.25, 0.125, 0.25),
+                    strict=True,
+                ):
+                    self._assert_grid(tensor, (scale, 0), np.int16)
+                    np.testing.assert_array_equal(
+                        output, (ref.numpy() / scale).astype(np.int16)
+                    )
+                    np.testing.assert_array_equal(
+                        output.astype(np.float32) * scale, ref.numpy()
+                    )
+                # The extra input can contain odd .125 codes. Only the inner
+                # concat has proof that its .125 values also fit the .25 grid.
+                with self.assertRaisesRegex(NotYetSupportedError, "no safe domain"):
+                    self._saved_runtime(model, x, y, x.clone(), optimize=optimize)
 
     def test_standalone_quantize_and_fake_quantize_keep_independent_concat_grids(self):
         for optimize in (False, True):

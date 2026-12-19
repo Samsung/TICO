@@ -12,11 +12,48 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import unittest
+
 import torch
-from tico.passes.decompose_fake_quantize import DecomposeFakeQuantize
+import torch.ao.quantization.fx._decomposed  # Register explicit Q/DQ.
+from tico.passes.decompose_fake_quantize import (
+    DecomposeFakeQuantize,
+    FROM_FAKE_QUANTIZE,
+)
+from tico.utils.convert import traced_run_decompositions
 
 from test.support.helper import num_of_ops
 from test.support.pass_value_test import SinglePassValueTest
+
+
+class DecomposeFakeQuantizePerTensor(unittest.TestCase):
+    def test_only_original_fake_quantizer_retains_its_rounding_origin(self):
+        class Parallel(torch.nn.Module):
+            def forward(self, value):
+                fake = torch.fake_quantize_per_tensor_affine(
+                    value, 0.03, 0, -32768, 32767
+                )
+                qd = torch.ops.quantized_decomposed
+                args = (0.03, 0, -32768, 32767, torch.int16)
+                codes = qd.quantize_per_tensor.default(value, *args)
+                return fake, qd.dequantize_per_tensor.default(codes, *args)
+
+        ep = torch.export.export(Parallel(), (torch.tensor([-0.555, 0.555]),))
+        decompose = DecomposeFakeQuantize()
+        with ep.graph_module._set_replace_hook(ep.graph_signature.get_replace_hook()):
+            self.assertTrue(decompose.call(ep).modified)
+            self.assertFalse(decompose.call(ep).modified)
+
+        ep = traced_run_decompositions(ep)
+        output = next(node for node in ep.graph.nodes if node.op == "output")
+        fake, explicit = (dq.args[0] for dq in output.all_input_nodes)
+        self.assertEqual(
+            fake.target, torch.ops.quantized_decomposed.quantize_per_tensor.default
+        )
+        self.assertEqual(fake.target, explicit.target)
+        self.assertEqual(fake.args, explicit.args)
+        self.assertTrue(fake.meta["custom"][FROM_FAKE_QUANTIZE])
+        self.assertNotIn(FROM_FAKE_QUANTIZE, explicit.meta.get("custom", {}))
 
 
 class FakeQuantizePerChannel(torch.nn.Module):

@@ -42,6 +42,12 @@ from tico.utils.trace_decorators import (
 from tico.utils.utils import quant_min_max, set_new_meta_val
 from tico.utils.validate_args_kwargs import ClampArgs
 
+# A route identifies the observer as well as the grid. Implicit storage
+# carries no quantizer, and keeps the default offline bound encoding.
+QuantizeRoute = tuple[TensorDomain, bool | None]
+CLAMP_FAKE_QUANTIZE = "_clamp_fake_quantize"
+
+
 _SUPPORTED_DTYPES: dict[str, torch.dtype] = {
     "uint8": torch.uint8,
     "int16": torch.int16,
@@ -227,11 +233,29 @@ def _dequantize_constant(
     return (tensor.to(torch.float64) - zero_point) * scale
 
 
+def _request_codes(
+    values: torch.Tensor, domain: QuantParam, *, from_fake: bool
+) -> torch.Tensor:
+    """Reproduce the original per-tensor quantizer on FLOAT32 values."""
+    assert domain.scale and domain.zero_point
+    scale = domain.scale[0]
+    # ATen fake quantization takes the reciprocal of the FLOAT32 scale.
+    # Decomposed Quantize takes the reciprocal of the Python scalar first.
+    inverse = (
+        torch.tensor(scale, dtype=torch.float32).reciprocal()
+        if from_fake
+        else 1.0 / scale
+    )
+    codes = torch.round(values * inverse) + domain.zero_point[0]
+    return codes.clamp(*quant_min_max(domain.dtype))
+
+
 def _quantize_real_bound(
     tensor: torch.Tensor,
     qparam: QuantParam,
     *,
     context: str,
+    from_fake: bool | None = None,
 ) -> torch.Tensor:
     """Quantize one real-valued bound into a Clamp activation domain."""
     scale, zero_point, qmin, qmax, dtype = _validate_qparam(
@@ -242,6 +266,8 @@ def _quantize_real_bound(
     if torch.isnan(real).any():
         raise ValueError(f"Quantized Clamp bound {context} contains NaN.")
 
+    if from_fake is not None:
+        return _request_codes(real.float(), qparam, from_fake=from_fake).to(dtype)
     quantized = torch.round(real / scale) + zero_point
     quantized = torch.clamp(quantized, min=qmin, max=qmax)
     return quantized.to(dtype=dtype)
@@ -260,8 +286,10 @@ def clamp_observers(
     node: torch.fx.Node,
     source: QuantParam,
     execution: QuantParam,
-    requests: dict[TensorDomain, QuantParam],
-) -> tuple[bool, set[TensorDomain]] | None:
+    requests: dict[QuantizeRoute, QuantParam],
+    *,
+    from_fake: bool | None,
+) -> tuple[bool, set[QuantizeRoute]] | None:
     """Prove which observers can share one integer Clamp, before rewriting it.
 
     The source grid bounds the possible values. It may be any proven lossless
@@ -299,8 +327,8 @@ def clamp_observers(
     ends = ((ends - source.zero_point[0]) * step).reshape((2,) + (1,) * lo.ndim)
     expected = ends.clamp(lo, hi)
     # Input conversion and offline bound encoding have different tie rules.
-    low = _quantize_real_bound(lo, execution, context=node.name)
-    high = _quantize_real_bound(hi, execution, context=node.name)
+    low = _quantize_real_bound(lo, execution, context=node.name, from_fake=from_fake)
+    high = _quantize_real_bound(hi, execution, context=node.name, from_fake=from_fake)
     codes = _circle_codes(ends, execution).clamp(low, high)
     restored = (codes - zp) * scale
     # A constant result, or a range whose only possible interior code
@@ -311,7 +339,8 @@ def clamp_observers(
     )
     raw = exact_interior and torch.equal(expected, restored)
     preserved = set()
-    for grid, request in requests.items():
+    for route, request in requests.items():
+        grid, fake = route
         if grid.axis is not None or request.dtype not in ("uint4", "uint8", "int16"):
             continue
         assert request.scale and request.zero_point
@@ -322,11 +351,9 @@ def clamp_observers(
         # since encoding a bound offline can change its rounding.
         if not exact_interior and request.scale[0] != scale:
             continue
-        reference = (
-            torch.round(expected * (1.0 / request.scale[0])) + request.zero_point[0]
-        ).clamp(*quant_min_max(request.dtype))
+        reference = _request_codes(expected, request, from_fake=bool(fake))
         if torch.equal(_circle_codes(restored, request), reference):
-            preserved.add(grid)
+            preserved.add(route)
     return raw, preserved
 
 
@@ -404,6 +431,7 @@ def _legalize_bound(
         real_bound,
         qparam,
         context=f"{clamp_node.name}.{name}",
+        from_fake=clamp_node.meta.get(CLAMP_FAKE_QUANTIZE),
     )
     if _is_identity_bound(
         quantized,

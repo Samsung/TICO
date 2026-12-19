@@ -431,8 +431,20 @@ even when the full input range would overflow that grid. A different intermediat
 grid must also preserve the interior to avoid double rounding. Standalone
 Quantize observes the same codes and cannot anchor a floating Clamp.
 
-The resolver prefers a single execution domain that satisfies all observers.
-Incompatible requests split before Clamp, and their clipping effects stay local.
+A storage grid alone cannot identify the rounding performed by a quantizer.
+Per-tensor fake quantization takes the reciprocal of the FLOAT32 scale, while
+an explicit decomposed Quantize takes the reciprocal of the Python scalar.
+`DecomposeFakeQuantize` records the origin on the generated Quantize in FX
+custom metadata. The resolver carries that distinction through layouts.
+Clamp analysis and bound encoding use the same rule for each request. Two
+requests can share a Clamp when the observed codes agree. Otherwise the paths
+split before Clamp, even when the dtype, scale and zero point match.
+
+MXINT8 has a block scale, so the affine lattice proof does not apply. A single
+direct affine Q/DQ output can still specify the Clamp domain when there is no
+raw or competing user. The input retains its MX axis and block representation
+up to the explicit conversion.
+
 An established Clamp output domain remains authoritative. `LegalizeQuantizedClamp`
 owns bound encoding, input alignment and identity removal. Only the resolver
 infers transport domains.
@@ -792,7 +804,9 @@ explicit with a `QUANTIZE`:
   round-trip every static floating operand using its actual payload. Float users
   keep their original buffers. The resolver retains all proven grids through
   value-preserving layouts and split results so arithmetic consumers can choose
-  their own execution grid independently of declaration order.
+  their own execution grid independently of declaration order. A nested concat
+  checks each candidate against every operand. An upstream proof applies only
+  to that operand and stops at an explicit quantization boundary.
 - Raw outputs and arithmetic users retain the ordinary storage policy, including
   the largest-scale mixed INT16 fallback. If the ordinary grid would change a
   literal or there is no ordinary grid, a lossless requested grid is required.

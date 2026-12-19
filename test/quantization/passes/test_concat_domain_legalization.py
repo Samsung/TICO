@@ -38,6 +38,7 @@ import torch
 from tico.circle import CircleDocument
 from tico.circle.runtime import CircleReferenceRuntime, ExecutionMode
 from tico.ops import Concat
+from tico.passes.decompose_fake_quantize import DecomposeFakeQuantize
 from tico.quantization.config.ptq import PTQConfig
 from tico.quantization.config.specs import affine
 from tico.quantization.passes.resolve_transport_domains import ResolveTransportDomains
@@ -329,6 +330,8 @@ class ConcatDomainLegalizationPassTest(unittest.TestCase):
                     request(layout, 0.125),
                     request(part, 0.125),
                     request(part, 0.5),
+                    # Same storage and inputs as the coarse Q/DQ route.
+                    torch.fake_quantize_per_tensor_affine(part, 0.5, 128, 0, 255),
                     x,
                     y,
                 )
@@ -337,6 +340,10 @@ class ConcatDomainLegalizationPassTest(unittest.TestCase):
             Parallel().eval(),
             (torch.tensor([[0.125, 0.0]]), torch.tensor([[0.5, 20.0]])),
         )
+        with exported.graph_module._set_replace_hook(
+            exported.graph_signature.get_replace_hook()
+        ):
+            DecomposeFakeQuantize().call(exported)
         graph = exported.graph
         x, y = (node for node in graph.nodes if node.op == "placeholder")
         fine, coarse = _qp("uint8", 0.125, 128), _qp("uint8", 0.5, 128)
@@ -356,8 +363,9 @@ class ConcatDomainLegalizationPassTest(unittest.TestCase):
         self.assertEqual(outputs[-2:], (x, y))
         self.assertEqual(
             tuple(n.meta[QPARAM_KEY] for n in outputs),
-            (coarse, fine, fine, coarse, fine, coarse),
+            (coarse, fine, fine, coarse, coarse, fine, coarse),
         )
+        self.assertIs(outputs[3], outputs[4])
 
     def test_split_concat_preserves_raw_codes_and_marker_paths_on_replay(self) -> None:
         class SharedSplit(torch.nn.Module):

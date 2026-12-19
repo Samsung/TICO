@@ -89,31 +89,42 @@ class _ClampPaths(torch.nn.Module):
         step: float | None,
         limit: float,
         requests: tuple[tuple[str, float], ...],
-        reshape: bool,
+        reshape: tuple[int, int] | None,
+        *,
+        reverse_requests: bool = False,
     ) -> None:
         super().__init__()
         self.step = step
         self.limit = limit
         self.requests = requests
         self.reshape = reshape
+        self.reverse_requests = reverse_requests
 
     def forward(self, value: torch.Tensor) -> tuple[torch.Tensor, ...]:
         if self.step is not None:
             value = torch.fake_quantize_per_tensor_affine(value, self.step, 128, 0, 255)
         y = torch.clamp(value, -self.limit, self.limit)
-        if self.reshape:
-            y = y.reshape(16, 16)
+        if self.reshape is not None:
+            y = y.reshape(self.reshape)
         outputs = []
-        for kind, scale in self.requests:
-            if kind == "codes":
+        requests = self.requests[::-1] if self.reverse_requests else self.requests
+        for kind, scale in requests:
+            if kind in ("codes", "qdq"):
                 result = torch.ops.quantized_decomposed.quantize_per_tensor.default(
                     y, scale, 0, -32768, 32767, torch.int16
                 )
+                if kind == "qdq":
+                    result = (
+                        torch.ops.quantized_decomposed.dequantize_per_tensor.default(
+                            result, scale, 0, -32768, 32767, torch.int16
+                        )
+                    )
             else:
                 params = (128, 0, 255) if kind == "uint8" else (0, -32768, 32767)
                 result = torch.fake_quantize_per_tensor_affine(y, scale, *params)
             outputs.append(result)
-        return tuple(outputs)
+        # Keep the output contract fixed when swapping declaration order.
+        return tuple(outputs[::-1] if self.reverse_requests else outputs)
 
 
 class _TensorBoundClamp(torch.nn.Module):
@@ -250,7 +261,7 @@ class TestLegalizeQuantizedClamp(unittest.TestCase):
             (0.5, 0.625, (("int16", 0.375), ("uint8", 1 / 256))),
         ):
             value = torch.arange(-128, 128, dtype=torch.float32).reshape(1, 256) * step
-            for reshape in (False, True):
+            for reshape in (None, (16, 16)):
                 model = _ClampPaths(step, limit, requests, reshape).eval()
                 expected = model(value)
                 with self.subTest(requests=requests, reshape=reshape, replay=True):
@@ -280,9 +291,60 @@ class TestLegalizeQuantizedClamp(unittest.TestCase):
                             )
                             self._assert_grid(program.tensor(slot), dtype, scale, zp)
 
+    def test_decimal_clamp_preserves_quantizer_rounding(self) -> None:
+        value = torch.tensor([[-1.0, -0.5, 0.5, 1.0]])
+        # The two eager quantizers can round the same bound to different
+        # codes on the same grid. On either side of it they agree.
+        limit = np.float32(0.555)
+        pair = ("int16", "codes")
+        for bound, kinds, reverse, reshape in (
+            (0.555, ("int16",), False, None),
+            (0.555, ("codes",), False, None),
+            (0.555, pair, False, None),
+            (0.555, pair, True, None),
+            (0.555, ("int16", "qdq"), False, (2, 2)),
+            (float(np.nextafter(limit, np.float32(0))), pair, False, None),
+            (float(np.nextafter(limit, np.float32(1))), pair, False, None),
+        ):
+            requests = tuple((kind, 0.03) for kind in kinds)
+            model = _ClampPaths(
+                0.05, bound, requests, reshape, reverse_requests=reverse
+            ).eval()
+            expected = [
+                (
+                    (ref, ref.float() * 0.03)
+                    if ref.dtype == torch.int16
+                    else (torch.round(ref / 0.03).short(), ref)
+                )
+                for ref in model(value)
+            ]
+            with self.subTest(
+                bound=bound, kinds=kinds, reverse=reverse, reshape=reshape
+            ):
+                exported = _fold_fake_quant(model, (value,))
+                self.assertFalse(ResolveTransportDomains().call(exported).modified)
+                if len(expected) == 2 and torch.equal(expected[0][0], expected[1][0]):
+                    self.assertEqual(len(_clamp_nodes(exported)), 1)
+                for optimize in (False, True):
+                    with self.subTest(optimize=optimize):
+                        runtime = _saved_runtime(model, value, optimize)
+                        self._assert_grid(runtime.input_tensors[0], "UINT8", 0.05, 128)
+                        outputs = runtime.run(
+                            [value.numpy()], mode=ExecutionMode.FAKE_QUANTIZE
+                        ).outputs
+                        for tensor, output, (codes, ref) in zip(
+                            runtime.output_tensors, outputs, expected, strict=True
+                        ):
+                            self._assert_grid(tensor, "INT16", 0.03, 0)
+                            np.testing.assert_array_equal(
+                                np.rint(output / np.float32(0.03)).astype(np.int16),
+                                codes.numpy(),
+                            )
+                            np.testing.assert_array_equal(output, ref.numpy())
+
     def test_standalone_quantize_leaves_float_clamp_in_float(self) -> None:
         value = torch.arange(-128, 128, dtype=torch.float32).reshape(1, 256) * 0.125
-        for reshape in (False, True):
+        for reshape in (None, (16, 16)):
             model = _ClampPaths(None, 0.625, (("codes", 0.125),), reshape).eval()
             exported = _fold_fake_quant(model, (value,))
             self.assertNotIn(QPARAM_KEY, _clamp_nodes(exported)[0].meta)
