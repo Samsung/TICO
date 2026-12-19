@@ -21,10 +21,11 @@ from pathlib import Path
 import numpy as np
 import tico
 import torch
+import torch.ao.quantization.fx._decomposed  # Register standalone Quantize.
 
 from tico.circle import CircleDocument
 from tico.circle.runtime import CircleReferenceRuntime, ExecutionMode
-from tico.circle.runtime.program import tensor_type_name
+from tico.circle.runtime.program import RuntimeTensor, tensor_type_name
 from tico.passes import ops
 from tico.passes.decompose_fake_quantize import DecomposeFakeQuantize
 from tico.passes.remove_unused_placeholder import RemoveUnusedPlaceholder
@@ -80,6 +81,39 @@ class _RequestedClamp(torch.nn.Module):
         params = (128, 0, 255) if self.uint4 else (0, -32768, 32767)
         result = torch.fake_quantize_per_tensor_affine(clamped, 0.125, *params)
         return (result, anchor) if self.inferred else (result,)
+
+
+class _ClampPaths(torch.nn.Module):
+    def __init__(
+        self,
+        step: float | None,
+        limit: float,
+        requests: tuple[tuple[str, float], ...],
+        reshape: bool,
+    ) -> None:
+        super().__init__()
+        self.step = step
+        self.limit = limit
+        self.requests = requests
+        self.reshape = reshape
+
+    def forward(self, value: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        if self.step is not None:
+            value = torch.fake_quantize_per_tensor_affine(value, self.step, 128, 0, 255)
+        y = torch.clamp(value, -self.limit, self.limit)
+        if self.reshape:
+            y = y.reshape(16, 16)
+        outputs = []
+        for kind, scale in self.requests:
+            if kind == "codes":
+                result = torch.ops.quantized_decomposed.quantize_per_tensor.default(
+                    y, scale, 0, -32768, 32767, torch.int16
+                )
+            else:
+                params = (128, 0, 255) if kind == "uint8" else (0, -32768, 32767)
+                result = torch.fake_quantize_per_tensor_affine(y, scale, *params)
+            outputs.append(result)
+        return tuple(outputs)
 
 
 class _TensorBoundClamp(torch.nn.Module):
@@ -193,6 +227,81 @@ def _clamp_nodes(
 class TestLegalizeQuantizedClamp(unittest.TestCase):
     """Validate qparam alignment and offline bound quantization."""
 
+    def _assert_grid(
+        self, tensor: RuntimeTensor, dtype: str, scale: float, zp: int
+    ) -> None:
+        self.assertEqual(tensor_type_name(tensor.tensor_type), dtype)
+        assert tensor.quantization is not None
+        self.assertEqual(tensor.quantization.scale, (float(np.float32(scale)),))
+        self.assertEqual(tensor.quantization.zero_point, (zp,))
+
+    def test_clamp_requests_over_all_uint8_codes(self) -> None:
+        for step, limit, requests in (
+            (0.5, 0.625, (("int16", 0.125),)),
+            (0.5, 0.625, (("uint8", 0.125),)),
+            (0.5, 0.625, (("int16", 0.125), ("int16", 0.0625))),
+            (0.2, 0.35, (("int16", 0.05),)),
+            (0.5, 0.625, (("codes", 0.125),)),
+            # The .25 observer rounds the reachable bound 2.5 to even.
+            # Requantizing the .125 result in Circle would round it away.
+            (0.5, 0.625, (("int16", 0.125), ("int16", 0.25))),
+            # Neither grid can feed the other. INT16 rounds .5 to .375,
+            # while UINT8 clips .625 below .5, changing its INT16 code.
+            (0.5, 0.625, (("int16", 0.375), ("uint8", 1 / 256))),
+        ):
+            value = torch.arange(-128, 128, dtype=torch.float32).reshape(1, 256) * step
+            for reshape in (False, True):
+                model = _ClampPaths(step, limit, requests, reshape).eval()
+                expected = model(value)
+                with self.subTest(requests=requests, reshape=reshape, replay=True):
+                    exported = _fold_fake_quant(model, (value,))
+                    self.assertFalse(ResolveTransportDomains().call(exported).modified)
+                for optimize in (False, True):
+                    with self.subTest(
+                        requests=requests, reshape=reshape, optimize=optimize
+                    ):
+                        runtime = _saved_runtime(model, value, optimize)
+                        outputs = runtime.run(
+                            [value.numpy()], mode=ExecutionMode.FAKE_QUANTIZE
+                        ).outputs
+                        program = runtime.program
+                        self._assert_grid(
+                            program.tensor(program.inputs[0]), "UINT8", step, 128
+                        )
+                        for slot, result, ref, (kind, scale) in zip(
+                            program.outputs, outputs, expected, requests, strict=True
+                        ):
+                            # FAKE_QUANTIZE also returns standalone codes as reals.
+                            if kind == "codes":
+                                ref = ref.float() * scale
+                            np.testing.assert_array_equal(result, ref.numpy())
+                            dtype, zp = (
+                                ("UINT8", 128) if kind == "uint8" else ("INT16", 0)
+                            )
+                            self._assert_grid(program.tensor(slot), dtype, scale, zp)
+
+    def test_standalone_quantize_leaves_float_clamp_in_float(self) -> None:
+        value = torch.arange(-128, 128, dtype=torch.float32).reshape(1, 256) * 0.125
+        for reshape in (False, True):
+            model = _ClampPaths(None, 0.625, (("codes", 0.125),), reshape).eval()
+            exported = _fold_fake_quant(model, (value,))
+            self.assertNotIn(QPARAM_KEY, _clamp_nodes(exported)[0].meta)
+            for optimize in (False, True):
+                with self.subTest(reshape=reshape, optimize=optimize):
+                    runtime = _saved_runtime(model, value, optimize)
+                    program = runtime.program
+                    self.assertEqual(
+                        program.tensor(program.inputs[0]).dtype, np.float32
+                    )
+                    self._assert_grid(
+                        program.tensor(program.outputs[0]), "INT16", 0.125, 0
+                    )
+                    # The arithmetic is floating point here, so NATIVE can check the codes.
+                    outputs = runtime.run(
+                        [value.numpy()], mode=ExecutionMode.NATIVE
+                    ).outputs
+                    np.testing.assert_array_equal(outputs[0], model(value)[0].numpy())
+
     def test_single_request_preserves_bounds_and_input_storage(self) -> None:
         for uint4 in (False, True):
             sample = torch.tensor(
@@ -219,17 +328,8 @@ class TestLegalizeQuantizedClamp(unittest.TestCase):
                         ):
                             np.testing.assert_array_equal(result, reference.numpy())
                         program = runtime.program
-                        for slot, (dtype, scale, zp) in (
-                            (program.inputs[0], source),
-                            (program.outputs[0], target),
-                        ):
-                            tensor = program.tensor(slot)
-                            self.assertEqual(
-                                tensor_type_name(tensor.tensor_type), dtype
-                            )
-                            assert tensor.quantization is not None
-                            self.assertEqual(tensor.quantization.scale, (scale,))
-                            self.assertEqual(tensor.quantization.zero_point, (zp,))
+                        self._assert_grid(program.tensor(program.inputs[0]), *source)
+                        self._assert_grid(program.tensor(program.outputs[0]), *target)
 
     def test_coarse_request_keeps_exact_clamp_input_domain(self) -> None:
         class CoarseRequest(torch.nn.Module):

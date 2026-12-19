@@ -42,7 +42,7 @@ from tico.utils.mx.dtypes import (
     mx_dtype_from_elem_format,
     normalize_mx_axis,
 )
-from tico.utils.utils import get_quant_dtype, quant_min_max
+from tico.utils.utils import get_quant_dtype, quant_min_max, quant_storage_dtype
 
 _UNARY_TRANSPORTS = frozenset(
     {
@@ -83,6 +83,17 @@ def same_domain(lhs: QuantParam, rhs: QuantParam) -> bool:
     return TensorDomain.from_qparam(lhs) == TensorDomain.from_qparam(rhs)
 
 
+def exact_step_ratio(source: float, target: float) -> int | None:
+    """Return the number of serialized target steps per source step, if exact."""
+    # .9 / .3 is integral in Python, but three FLOAT32 steps of .3
+    # do not reproduce the FLOAT32 value of .9.
+    source, target = torch.tensor([source, target], dtype=torch.float32).tolist()
+    if not (source > 0 and target > 0):
+        return None
+    ratio = source / target
+    return int(ratio) if ratio >= 1 and ratio.is_integer() else None
+
+
 def can_represent_domain(source: QuantParam, target: QuantParam) -> bool:
     """Prove that every source code maps exactly into a supported affine grid."""
     for domain in (source, target):
@@ -98,15 +109,34 @@ def can_represent_domain(source: QuantParam, target: QuantParam) -> bool:
     # fit to avoid saturation. Narrow-range clipping remains a separate op.
     first, last = quant_min_max(source.dtype)
     low, high = quant_min_max(target.dtype)
-    if target.scale[0] <= 0:
-        return False
-    ratio = source.scale[0] / target.scale[0]
+    ratio = exact_step_ratio(source.scale[0], target.scale[0])
     return (
-        ratio >= 1
-        and ratio.is_integer()
+        ratio is not None
         and (first - source.zero_point[0]) * ratio + target.zero_point[0] >= low
         and (last - source.zero_point[0]) * ratio + target.zero_point[0] <= high
     )
+
+
+def can_represent_literal(value: torch.Tensor, target: QuantParam) -> bool:
+    """Check the actual constant encoding, including rounding and saturation."""
+    if (
+        target.dtype not in ("uint4", "uint8", "int16")
+        or target.quantized_dimension is not None
+        or not target.scale
+        or not target.zero_point
+    ):
+        return False
+    args = (
+        float(target.scale[0]),
+        target.zero_point[0],
+        *quant_min_max(target.dtype),
+        quant_storage_dtype(target.dtype),
+    )
+    # Use the same kernel as constant materialization. Only the new codes
+    # belong to the quantized connection, never the shared float buffer.
+    ops = torch.ops.quantized_decomposed
+    codes = ops.quantize_per_tensor.default(value.detach(), *args)
+    return torch.equal(ops.dequantize_per_tensor.default(codes, *args), value)
 
 
 def constant_tensors(

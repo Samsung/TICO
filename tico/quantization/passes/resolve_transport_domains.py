@@ -17,14 +17,13 @@
 from __future__ import annotations
 
 import copy
-from collections.abc import Iterable
 from dataclasses import dataclass
 
 import torch
 from torch.export import ExportedProgram
 
 from tico.passes import ops
-from tico.quantization.passes.legalize_quantized_clamp import prefer_clamp_request
+from tico.quantization.passes.legalize_quantized_clamp import clamp_observers
 from tico.quantization.passes.preserve_embedding_quantization import (
     EXPLICIT_EMBEDDING,
     FLOAT_EMBEDDING,
@@ -34,6 +33,7 @@ from tico.quantization.passes.propagate_qparam_forward import (
 )
 from tico.quantization.passes.transport_domains import (
     can_represent_domain,
+    can_represent_literal,
     constant_tensors,
     is_transport,
     map_transport_domain,
@@ -93,9 +93,7 @@ def _uniform_inputs(inputs: list[torch.fx.Node]) -> bool:
     )
 
 
-def _concat_fallback(
-    inputs: list[torch.fx.Node], requests: Iterable[QuantParam] = ()
-) -> QuantParam | None:
+def _concat_fallback(inputs: list[torch.fx.Node]) -> QuantParam | None:
     """Choose the ordinary copy grid before encoding any float operands."""
     known = [source.meta[QPARAM_KEY] for source in inputs if QPARAM_KEY in source.meta]
     if not known:
@@ -110,11 +108,59 @@ def _concat_fallback(
         for domain in known
     ):
         return max(known, key=lambda domain: domain.scale[0])
-    if len(known) == len(inputs):
-        for request in requests:
-            if all(can_represent_domain(domain, request) for domain in known):
-                return request
     return None
+
+
+def _grid_key(domain: QuantParam):
+    """Stable tie break for otherwise interchangeable per-tensor grids."""
+    return domain.dtype, domain.scale, domain.zero_point
+
+
+def _concat_storage_domains(
+    node: torch.fx.Node,
+    inputs: list[torch.fx.Node],
+    requests: dict[TensorDomain, QuantParam],
+    constants: dict[torch.fx.Node, torch.Tensor],
+    *,
+    raw: bool,
+) -> tuple[QuantParam, dict[TensorDomain, QuantParam]]:
+    """Select storage and retain the other proven representations of its values."""
+    fallback = _concat_fallback(inputs) if raw else None
+    candidates = dict(requests)
+    if fallback is not None:
+        candidates[TensorDomain.from_qparam(fallback)] = fallback
+    operands = set(inputs)
+    known = [src.meta[QPARAM_KEY] for src in operands if QPARAM_KEY in src.meta]
+    literals = [
+        src
+        for src in operands
+        if QPARAM_KEY not in src.meta and not src.meta.get(FLOAT_EMBEDDING)
+    ]
+    exact = {}
+    for grid, domain in candidates.items():
+        if not all(
+            src in constants and can_represent_literal(constants[src], domain)
+            for src in literals
+        ):
+            if domain is fallback:
+                fallback = None
+            continue
+        if len(known) + len(literals) == len(operands) and all(
+            can_represent_domain(source, domain) for source in known
+        ):
+            exact[grid] = domain
+    if fallback is not None:
+        # Preserve ordinary mixed INT16 and protected embedding contracts.
+        return fallback, exact
+    if exact:
+        return min(exact.values(), key=_grid_key), exact
+    if requests and not raw:
+        # Each request can quantize its own inputs, independently of the others.
+        return min(requests.values(), key=_grid_key), {}
+    raise NotYetSupportedError(
+        f"Concat {node.name} has no safe domain for a raw or arithmetic user. "
+        "Specify a domain for the shared output."
+    )
 
 
 def _residual_uses(nodes: list[torch.fx.Node]) -> set[torch.fx.Node]:
@@ -379,6 +425,9 @@ class ResolveTransportDomains(PassBase):
             if dq.meta.get(EXPLICIT_EMBEDDING):
                 continue
             _assign(dq, domain)
+            if source.target in ops.aten.clamp and not is_mx_dtype(domain.dtype):
+                # Direct and transported Clamp requests need the same proof.
+                continue
             if is_transport(source):
                 # Affine marker requests are grouped during backward inference.
                 # Keep bare assignments separate from independent consumers.
@@ -479,6 +528,8 @@ class ResolveTransportDomains(PassBase):
 
     def _forward_known_domains(self, exported_program, desired, proposals=None):
         alternatives: dict[torch.fx.Node, dict[TensorDomain, torch.fx.Node]] = {}
+        storage: dict[torch.fx.Node, dict[TensorDomain, QuantParam]] = {}
+        constants = constant_tensors(exported_program) if proposals is not None else {}
         for node in list(exported_program.graph.nodes):
             if alternatives and node.target == torch.ops.aten.split_with_sizes.default:
                 # getitem transports refer to the split's tensor input. Keep
@@ -497,11 +548,20 @@ class ResolveTransportDomains(PassBase):
                     # have just acquired a domain from an upstream proposal.
                     if proposals is None:
                         continue
-                    domains = proposals.get(node, {})
-                    if node not in self._residual and len(domains) == 1:
-                        requested = next(iter(domains.values()))
-                        if prefer_clamp_request(exported_program, node, requested):
-                            _assign(node, requested)
+                    source = _arg(node, 0)
+                    if (
+                        QPARAM_KEY in source.meta
+                        and not source.meta.get(FLOAT_EMBEDDING)
+                        and not node.meta.get(FLOAT_EMBEDDING)
+                    ):
+                        self._route_clamp(
+                            exported_program,
+                            node,
+                            proposals.get(node, {})
+                            | self._standalone_clamps.get(node, {}),
+                            storage.get(source, {}),
+                            alternatives,
+                        )
                 propagate_arithmetic_domain(node)
                 if (
                     proposals is not None
@@ -545,16 +605,40 @@ class ResolveTransportDomains(PassBase):
                     if grid in alternatives.get(source, {}):
                         node.replace_input_with(source, alternatives[source][grid])
                 inputs = transport_inputs(node)
-            elif proposals is not None and node in proposals:
+            elif (
+                proposals is not None
+                and destination is None
+                and QPARAM_KEY not in node.meta
+            ):
                 # Only per-tensor affine grids are invariant along the path.
                 # Axis-dependent domains still use the ordinary mapping rules.
                 grids = {
                     grid: domain
-                    for grid, domain in proposals[node].items()
+                    for grid, domain in proposals.get(node, {}).items()
                     if grid.axis is None
                 }
+                if (
+                    node.target == torch.ops.aten.cat.default
+                    and not _uniform_inputs(inputs)
+                    and (
+                        grids
+                        or (
+                            node in self._residual
+                            and any(src in self._floating_constants for src in inputs)
+                        )
+                    )
+                ):
+                    destination, storage[node] = _concat_storage_domains(
+                        node,
+                        inputs,
+                        grids,
+                        constants,
+                        raw=node in self._residual,
+                    )
                 if grids:
-                    destination = self._route_grids(node, inputs, grids, alternatives)
+                    self._route_grids(
+                        node, grids, alternatives, destination, storage.get(node, {})
+                    )
             if node.target == torch.ops.aten.cat.default:
                 self._concat(node, inputs, destination)
             elif QPARAM_KEY not in inputs[0].meta:
@@ -562,6 +646,8 @@ class ResolveTransportDomains(PassBase):
             else:
                 actual = map_transport_domain(inputs[0].meta[QPARAM_KEY], node)
                 _assign(node, actual)
+                if inputs[0] in storage and node not in self._assigned_transport:
+                    storage[node] = storage[inputs[0]]
                 self._bare_request(node, actual, destination)
             # A bare request may have inserted a conversion for downstream users.
             # Consume it once so the final sweep cannot insert it a second time.
@@ -570,30 +656,80 @@ class ResolveTransportDomains(PassBase):
 
         return alternatives
 
+    def _route_clamp(self, exported_program, node, grids, storage, alternatives):
+        """Plan the original and any independent paths before assigning Clamp."""
+        if not grids and (not storage or node not in self._residual):
+            return
+        source = _arg(node, 0).meta[QPARAM_KEY]
+        direct = {
+            TensorDomain.from_qparam(user.meta[QPARAM_KEY])
+            for user in node.users
+            if user in self._marker_quantizers
+        }
+        candidates = dict(grids)
+        candidates.update(storage)
+        current = TensorDomain.from_qparam(source)
+        candidates[current] = source
+        options = {}
+        for grid, domain in candidates.items():
+            # A lossless alternative carries the very same input values even
+            # if the selected storage grid has additional, unreachable codes.
+            lattice = storage.get(grid, source)
+            result = clamp_observers(exported_program, node, lattice, domain, grids)
+            if result is None:
+                # Dynamic and pre-encoded bounds retain the existing contract.
+                if len(direct) == 1:
+                    _assign(node, candidates[next(iter(direct))])
+                return
+            options[grid] = result
+
+        # An observer without a proven integer route needs the original
+        # values followed by its explicit Q (e.g. unsupported Clamp dtypes).
+        remaining = {grid for _, covered in options.values() for grid in covered}
+        need_raw = node in self._residual or remaining != grids.keys()
+        routes = []
+        while need_raw or remaining:
+            eligible = [
+                grid
+                for grid, (exact, covered) in options.items()
+                if (exact if need_raw else covered & remaining)
+            ]
+            if not eligible:
+                raise NotYetSupportedError(
+                    f"Clamp {node.name} has no execution domain preserving its raw values."
+                )
+            best = min(
+                eligible,
+                key=lambda grid: (
+                    -len(options[grid][1] & remaining),
+                    grid not in direct,
+                    grid != current,
+                    _grid_key(candidates[grid]),
+                ),
+            )
+            served = options[best][1] & remaining
+            routes.append((candidates[best], served))
+            remaining -= served
+            need_raw = False
+
+        # Split before rounding. Every marker retains its own clipping effect.
+        for domain, served in routes[1:]:
+            with node.graph.inserting_before(node):
+                variant = node.graph.node_copy(node)
+            _assign(variant, domain)
+            for grid in served:
+                alternatives.setdefault(node, {})[grid] = variant
+        _assign(node, routes[0][0])
+
     def _route_grids(
         self,
         node: torch.fx.Node,
-        inputs: list[torch.fx.Node],
         grids: dict[TensorDomain, QuantParam],
         alternatives: dict[torch.fx.Node, dict[TensorDomain, torch.fx.Node]],
-    ) -> QuantParam | None:
+        destination: QuantParam | None,
+        exact: dict[TensorDomain, QuantParam],
+    ) -> None:
         """Share an affine path per grid, copying only where paths diverge."""
-        mixed = node.target == torch.ops.aten.cat.default and not _uniform_inputs(
-            inputs
-        )
-        destination = None
-        if mixed:
-            # The original path also serves any raw and arithmetic consumers.
-            # A sole requested path must not go through a lossy fallback.
-            if node not in self._residual:
-                destination = next(iter(grids.values()))
-            else:
-                destination = _concat_fallback(inputs, grids.values())
-                if destination is None:
-                    raise NotYetSupportedError(
-                        f"Concat {node.name} has no safe domain for a raw or arithmetic user. "
-                        "Specify a domain for the shared output."
-                    )
         for grid, domain in grids.items():
             replacements = {
                 source: alternatives[source][grid]
@@ -601,7 +737,7 @@ class ResolveTransportDomains(PassBase):
                 if grid in alternatives.get(source, {})
             }
             if not replacements and (
-                destination is None or same_domain(destination, domain)
+                destination is None or same_domain(destination, domain) or grid in exact
             ):
                 continue
             # Copy before legalizing the original so neither destination
@@ -618,15 +754,21 @@ class ResolveTransportDomains(PassBase):
                     variant, map_transport_domain(sources[0].meta[QPARAM_KEY], variant)
                 )
             alternatives.setdefault(node, {})[grid] = variant
-        # Uniform concats retain the proven input grid. Any grid change
-        # remains on the requesting branch at its original Q/DQ marker.
-        return destination
 
     def _infer_missing(self, exported_program, desired):
         proposals: dict[torch.fx.Node, dict[TensorDomain, QuantParam]] = {}
+        self._standalone_clamps: dict[torch.fx.Node, dict[TensorDomain, QuantParam]] = (
+            {}
+        )
 
         def propose(node, domain, *, infer_source=True):
             if not infer_source and not is_transport(node):
+                # Standalone Q observes an integer Clamp, but must never
+                # serve as a storage proposal for a floating producer.
+                if node.target in ops.aten.clamp:
+                    self._standalone_clamps.setdefault(node, {})[
+                        TensorDomain.from_qparam(domain)
+                    ] = domain
                 return
             if (
                 QPARAM_KEY in node.meta
@@ -678,7 +820,9 @@ class ResolveTransportDomains(PassBase):
         # every destination, including those mapped through a shared layout,
         # before committing any mixed concat to a grid.
         for request in self.requests:
-            if is_transport(request.source) and not is_mx_dtype(request.domain.dtype):
+            if (
+                is_transport(request.source) or request.source.target in ops.aten.clamp
+            ) and not is_mx_dtype(request.domain.dtype):
                 propose(request.source, request.domain)
         # Standalone Quantize also observes a particular grid. It can request
         # a concat path but cannot establish storage on a floating producer.
@@ -692,9 +836,12 @@ class ResolveTransportDomains(PassBase):
             ):
                 continue
             source = _arg(node, 0)
-            if is_transport(source) and QPARAM_KEY not in source.meta:
+            if (
+                is_transport(source) or source.target in ops.aten.clamp
+            ) and QPARAM_KEY not in source.meta:
                 domain = node.meta[QPARAM_KEY]
-                propose(source, domain, infer_source=False)
+                if node not in self._marker_quantizers:
+                    propose(source, domain, infer_source=False)
                 quantizers[node] = (source, TensorDomain.from_qparam(domain))
         self._residual = _residual_uses(nodes)
         # Apply upstream proposals before downstream ones, giving newly enabled

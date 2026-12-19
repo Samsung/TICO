@@ -44,6 +44,7 @@ from tico.quantization.passes.qparam_safe_const_prop import QParamSafeConstPropP
 from tico.quantization.passes.remove_weight_dequant_op import RemoveWeightDequantOp
 from tico.quantization.passes.resolve_transport_domains import ResolveTransportDomains
 from tico.quantization.passes.transport_domains import (
+    can_represent_domain,
     constant_tensors,
     is_transport,
     map_transport_domain,
@@ -119,6 +120,14 @@ class TransportDomainMappingTest(unittest.TestCase):
             setattr(changed, name, value)
             with self.subTest(field=name):
                 self.assertFalse(same_domain(lhs, changed))
+
+    def test_lossless_grid_uses_serialized_steps_and_full_code_range(self):
+        wide = QuantParam(scale=[0.3], zero_point=[0], dtype="int16")
+        # Although 0.9 / 0.3 == 3, code 1 loses precision after serialization.
+        self.assertNotEqual(np.float32(0.9), np.float32(0.3) * np.float32(3))
+        self.assertFalse(can_represent_domain(_affine(0.9), wide))
+        self.assertTrue(can_represent_domain(_affine(0.6), wide))
+        self.assertFalse(can_represent_domain(_affine(0.6), _affine(0.3)))
 
     def test_domain_snapshot_is_immutable_and_detached(self):
         qparam = _affine()

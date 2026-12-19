@@ -29,7 +29,7 @@ from torch.export import ExportedProgram
 
 from tico.passes import ops
 from tico.quantization.passes.preserve_embedding_quantization import FLOAT_EMBEDDING
-from tico.quantization.passes.transport_domains import can_represent_domain
+from tico.quantization.passes.transport_domains import exact_step_ratio, TensorDomain
 from tico.serialize.quant_param import QPARAM_KEY, QuantParam
 from tico.utils import logging
 from tico.utils.errors import NotYetSupportedError
@@ -247,42 +247,87 @@ def _quantize_real_bound(
     return quantized.to(dtype=dtype)
 
 
-def prefer_clamp_request(
-    exported_program: ExportedProgram, node: torch.fx.Node, requested: QuantParam
-) -> bool:
-    """Use a sole downstream grid only if it improves the Clamp losslessly."""
-    args = ClampArgs(*node.args, **node.kwargs)  # type: ignore[arg-type]
-    source = args.input.meta.get(QPARAM_KEY)
+def _circle_codes(values: torch.Tensor, domain: QuantParam) -> torch.Tensor:
+    """Circle rounds FLOAT32 ties away from zero on an affine conversion."""
+    assert domain.scale and domain.zero_point
+    scaled = values / domain.scale[0]
+    rounded = scaled.trunc() + scaled.sign() * (scaled.frac().abs() >= 0.5)
+    return (rounded + domain.zero_point[0]).clamp(*quant_min_max(domain.dtype))
+
+
+def clamp_observers(
+    exported_program: ExportedProgram,
+    node: torch.fx.Node,
+    source: QuantParam,
+    execution: QuantParam,
+    requests: dict[TensorDomain, QuantParam],
+) -> tuple[bool, set[TensorDomain]] | None:
+    """Prove which observers can share one integer Clamp, before rewriting it.
+
+    The source grid bounds the possible values. It may be any proven lossless
+    representation of the input. Only the surviving interior needs a lattice
+    proof. Both clipped tails reduce to the reachable endpoints.
+    """
     if (
-        not isinstance(source, QuantParam)
-        or args.input.meta.get(FLOAT_EMBEDDING)
-        or node.meta.get(FLOAT_EMBEDDING)
-        or requested.dtype not in _SUPPORTED_DTYPES
-        or _same_quantization_domain(source, requested)
-        or not can_represent_domain(source, requested)
+        execution.dtype not in _SUPPORTED_DTYPES
+        or execution.quantized_dimension is not None
+        or source.dtype not in ("uint4", "uint8", "int16")
+        or source.quantized_dimension is not None
     ):
-        return False
-
-    def exact(bound: torch.Tensor, domain: QuantParam) -> bool:
-        codes = _quantize_real_bound(bound, domain, context=node.name)
-        return torch.equal(
-            _dequantize_constant(codes, domain, context=node.name), bound
+        return False, set()
+    args = ClampArgs(*node.args, **node.kwargs)  # type: ignore[arg-type]
+    limits = []
+    for value, default in ((args.min, -math.inf), (args.max, math.inf)):
+        bound = (
+            _get_constant_tensor(exported_program, value)
+            if value is not None
+            else torch.tensor(default)
         )
-
-    needs_change = source.dtype not in _SUPPORTED_DTYPES
-    for value in (args.min, args.max):
-        if value is None:
-            continue
-        bound = _get_constant_tensor(exported_program, value)
         if bound is None or (
             isinstance(value, torch.fx.Node) and QPARAM_KEY in value.meta
         ):
-            return False
-        bound = bound.to(device="cpu", dtype=torch.float64)
-        if not exact(bound, requested):
-            return False
-        needs_change = needs_change or not exact(bound, source)
-    return needs_change
+            return None
+        limits.append(bound.to(device="cpu", dtype=torch.float32))
+    lo, hi = torch.broadcast_tensors(*limits)
+    if not torch.all(lo <= hi):
+        return None
+
+    assert source.scale and source.zero_point
+    step = source.scale[0]
+    scale, zp, _, _, _ = _validate_qparam(execution, context=node.name)
+    ends = torch.tensor(quant_min_max(source.dtype), dtype=torch.float32)
+    ends = ((ends - source.zero_point[0]) * step).reshape((2,) + (1,) * lo.ndim)
+    expected = ends.clamp(lo, hi)
+    # Input conversion and offline bound encoding have different tie rules.
+    low = _quantize_real_bound(lo, execution, context=node.name)
+    high = _quantize_real_bound(hi, execution, context=node.name)
+    codes = _circle_codes(ends, execution).clamp(low, high)
+    restored = (codes - zp) * scale
+    # A constant result, or a range whose only possible interior code
+    # represents zero, needs no step constraint.
+    bottom, top = expected.unbind()
+    exact_interior = exact_step_ratio(step, scale) is not None or bool(
+        torch.all((bottom == top) | ((bottom >= -step) & (top <= step)))
+    )
+    raw = exact_interior and torch.equal(expected, restored)
+    preserved = set()
+    for grid, request in requests.items():
+        if grid.axis is not None or request.dtype not in ("uint4", "uint8", "int16"):
+            continue
+        assert request.scale and request.zero_point
+        # Keep the original Circle rounding on interior values: either the
+        # execution grid preserves them or its input conversion already uses
+        # the observer's step. Only the latter can commute through Clamp
+        # without an exact interior. Check the tails against the original Q,
+        # since encoding a bound offline can change its rounding.
+        if not exact_interior and request.scale[0] != scale:
+            continue
+        reference = (
+            torch.round(expected * (1.0 / request.scale[0])) + request.zero_point[0]
+        ).clamp(*quant_min_max(request.dtype))
+        if torch.equal(_circle_codes(restored, request), reference):
+            preserved.add(grid)
+    return raw, preserved
 
 
 def _is_identity_bound(

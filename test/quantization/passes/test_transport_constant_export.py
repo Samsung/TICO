@@ -51,6 +51,22 @@ class _SharedLiteralConcat(torch.nn.Module):
         return output, self.literal + float_offset, self.literal
 
 
+class _RawLiteralConcat(torch.nn.Module):
+    literal: torch.Tensor
+
+    def __init__(self, scales, magnitude):
+        super().__init__()
+        self.scales = scales
+        self.register_buffer("literal", torch.tensor([[magnitude, -magnitude]]))
+
+    def forward(self, x, y, offset):
+        a = torch.fake_quantize_per_tensor_affine(x, self.scales[0], 128, 0, 255)
+        b = torch.fake_quantize_per_tensor_affine(y, self.scales[1], 128, 0, 255)
+        raw = torch.cat((a, b, self.literal), dim=1)
+        wide = torch.fake_quantize_per_tensor_affine(raw, 0.125, 0, -32768, 32767)
+        return raw, wide, self.literal, self.literal + offset
+
+
 class TransportConstantExportTest(unittest.TestCase):
     sample = torch.tensor([[-0.5, 0.0, 1.0, 2.0]], dtype=torch.float32)
     float_offset = torch.tensor([[0.125, -0.25], [0.5, -1.0]], dtype=torch.float32)
@@ -152,3 +168,66 @@ class TransportConstantExportTest(unittest.TestCase):
                 self._check_saved_constant(
                     signed=False, transpose=True, optimize=optimize
                 )
+
+    def _check_raw_literal(self, scales, magnitude, code, optimize):
+        args = (
+            torch.tensor([[1.0, -1.0]]),
+            torch.tensor([[2.0, -2.0]]),
+            self.float_offset[:1],
+        )
+        model = _RawLiteralConcat(scales, magnitude).eval()
+        original = model.literal.clone()
+        expected = [value.numpy().copy() for value in model(*args)]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "raw_literal.circle"
+            config = tico.CompileConfigV1(circle_optimize=optimize)
+            tico.convert(model, args, config=config).save(path)
+            document = CircleDocument.load(path)
+            document.verify(raise_on_error=True)
+            runtime = CircleReferenceRuntime(document)
+
+        raw, wide, literal, addition = runtime.output_tensors
+        first, second, _ = runtime.input_tensors
+        for tensor, dtype, scale, zp in (
+            (first, np.uint8, scales[0], 128),
+            (second, np.uint8, scales[1], 128),
+            (wide, np.int16, 0.125, 0),
+        ):
+            self.assertEqual(tensor.dtype, dtype)
+            assert tensor.quantization is not None
+            self.assertEqual(tensor.quantization.scale, (scale,))
+            self.assertEqual(tensor.quantization.zero_point, (zp,))
+
+        inputs = [value.numpy() for value in args]
+        codes = [
+            (value / scale + 128).astype(np.uint8)
+            for value, scale in zip(inputs[:2], scales, strict=True)
+        ]
+        native = runtime.run([*codes, inputs[2]], mode=ExecutionMode.NATIVE).outputs
+        np.testing.assert_array_equal(native[1], [[8, -8, 16, -16, code, -code]])
+        grid = raw.quantization
+        assert grid is not None
+        np.testing.assert_array_equal(
+            (native[0].astype(np.float32) - grid.zero_point[0]) * grid.scale[0],
+            expected[0],
+        )
+        for index, tensor in enumerate((literal, addition), start=2):
+            self.assertEqual(tensor.dtype, np.float32)
+            self.assertIsNone(tensor.quantization)
+            np.testing.assert_array_equal(native[index], expected[index])
+        fake = runtime.run(inputs, mode=ExecutionMode.FAKE_QUANTIZE)
+        for got, ref in zip(fake.outputs, expected, strict=True):
+            np.testing.assert_array_equal(got, ref)
+        torch.testing.assert_close(model.literal, original, rtol=0, atol=0)
+
+    def test_raw_concat_keeps_literal_values_and_float_users(self):
+        cases = (
+            ((0.125, 0.125), 20.0, 160),
+            ((0.5, 0.25), 20.0, 160),
+            # In range for UINT8, but 0.375 falls between its 0.25 steps.
+            ((0.25, 0.25), 0.375, 3),
+        )
+        for scales, magnitude, code in cases:
+            for optimize in (False, True):
+                with self.subTest(scales=scales, optimize=optimize):
+                    self._check_raw_literal(scales, magnitude, code, optimize)

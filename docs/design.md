@@ -389,8 +389,9 @@ slice, expand, nonnegative zero padding, concat, and individual
 requests and standalone affine Quantize consumers. A standalone Quantize can
 request its own concat path without assigning storage to a floating producer.
 Each request's destination grid is separate from its executable range and
-clipping effect. Direct requests on non-transport producers establish source
-anchors first, so an earlier layout branch cannot claim a shared source.
+clipping effect. Direct requests on ordinary arithmetic producers establish
+source anchors first, so an earlier layout branch cannot claim a shared source.
+Clamp considers direct and transported requests together.
 The resolver then walks known inputs in dependency order, mapping
 transport domains and applying arithmetic fallbacks. An unassigned Clamp waits
 until its downstream uses are known. The resolver reconciles each bare transport
@@ -420,11 +421,21 @@ Protected CPU embedding float values retain their separate boundary policy.
 fallbacks for INT16 negation, Clamp and custom MaxPool. These rules fill missing
 output qparams and preserve established ones. Clamp normally inherits its input
 grid, including when the input becomes known during proposal application.
-With one requested grid and no raw or arithmetic sibling, Clamp can use that
-grid if the input dtype is unsupported or its grid would round a bound. The
-requested grid must support Clamp and represent every input code and constant
-bound exactly. `LegalizeQuantizedClamp` owns bound encoding, input alignment
-and identity removal. Only the resolver infers transport domains.
+For a known integer input, the resolver considers its grid, any other proven
+lossless storage grids, and the requested output grids. The Clamp rules in
+`legalize_quantized_clamp.py` check the surviving interior and the reachable
+endpoints. A raw observer needs the original values. An explicit quantizer needs
+the codes it would produce on those values, including rounding and saturation.
+Converting the input to the requested grid before Clamp can preserve those codes
+even when the full input range would overflow that grid. A different intermediate
+grid must also preserve the interior to avoid double rounding. Standalone
+Quantize observes the same codes and cannot anchor a floating Clamp.
+
+The resolver prefers a single execution domain that satisfies all observers.
+Incompatible requests split before Clamp, and their clipping effects stay local.
+An established Clamp output domain remains authoritative. `LegalizeQuantizedClamp`
+owns bound encoding, input alignment and identity removal. Only the resolver
+infers transport domains.
 `InsertQuantizeOnDtypeMismatch` owns arithmetic compatibility for Linear, Add, Mul,
 BMM and ReLU. It does not infer transport domains or legalize concat. MXINT8-input
 Linear can natively produce INT16, so that case keeps both domains without an
@@ -777,12 +788,17 @@ explicit with a `QUANTIZE`:
   operand reuses one conversion.
 - Before rewriting a mixed concat with no established domain, the resolver groups
   direct requests and requests mapped back through transports by destination grid.
-  Each distinct affine grid gets a concat from the original operands, sharing
-  work for equivalent grids. This keeps one branch's rounding or saturation from
-  affecting another. Raw outputs and arithmetic users keep their ordinary
-  domain through shared layouts and split results, including the largest-scale
-  INT16 fallback. If no fallback exists, sharing requires a requested grid
-  that represents every input code exactly. Otherwise conversion fails.
+  A lossless grid must store every possible code from each integer input and
+  round-trip every static floating operand using its actual payload. Float users
+  keep their original buffers. The resolver retains all proven grids through
+  value-preserving layouts and split results so arithmetic consumers can choose
+  their own execution grid independently of declaration order.
+- Raw outputs and arithmetic users retain the ordinary storage policy, including
+  the largest-scale mixed INT16 fallback. If the ordinary grid would change a
+  literal or there is no ordinary grid, a lossless requested grid is required.
+  Requests that need independent rounding or saturation use separate paths from
+  the original operands. An explicitly quantized branch can therefore request
+  a lossy conversion without imposing it on a sibling.
 - An input that is itself a requantization keeps that earlier rounding and saturation
   step; the concat conversion is chained after it, never merged into it.
 

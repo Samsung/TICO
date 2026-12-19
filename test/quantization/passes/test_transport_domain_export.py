@@ -320,6 +320,65 @@ class TransportDomainExportTest(unittest.TestCase):
                             _MixedGridConcat(reshape=reshape, first=first), optimize
                         )
 
+    def _check_concat_clamp_order(
+        self, *, step, coarse_scale, limit, raw_scale, reshape=False
+    ):
+        class ConcatOrder(torch.nn.Module):
+            def __init__(self, fine_first):
+                super().__init__()
+                self.fine_first = fine_first
+
+            def forward(self, x, y):
+                a = torch.fake_quantize_per_tensor_affine(x, 2 * step, 128, 0, 255)
+                b = torch.fake_quantize_per_tensor_affine(y, step, 128, 0, 255)
+                joined = torch.cat((a, b), dim=1)
+
+                def request(scale):
+                    return torch.fake_quantize_per_tensor_affine(
+                        joined, scale, 0, -32768, 32767
+                    )
+
+                if self.fine_first:
+                    fine, coarse = request(0.125), request(coarse_scale)
+                else:
+                    coarse, fine = request(coarse_scale), request(0.125)
+                value = joined.reshape(2, 2) if reshape else joined
+                return torch.clamp(value, -limit, limit), fine, coarse
+
+        x, y = torch.tensor([[1.0, -1.0]]), torch.tensor([[2.0, -2.0]])
+        scales = (raw_scale, 0.125, coarse_scale)
+        for optimize in (False, True):
+            for fine_first in (True, False):
+                with self.subTest(
+                    limit=limit, optimize=optimize, fine_first=fine_first
+                ):
+                    model = ConcatOrder(fine_first).eval()
+                    runtime = self._saved_runtime(model, x, y, optimize=optimize)
+                    # NATIVE does not define integer MINIMUM/MAXIMUM.
+                    outputs = runtime.run(
+                        [x.numpy(), y.numpy()], mode=ExecutionMode.FAKE_QUANTIZE
+                    ).outputs
+                    program = runtime.program
+                    for index, actual, expected, scale in zip(
+                        program.outputs, outputs, model(x, y), scales, strict=True
+                    ):
+                        np.testing.assert_array_equal(actual, expected.numpy())
+                        self._assert_grid(program.tensor(index), (scale, 0), np.int16)
+
+    def test_concat_request_order_preserves_raw_clamp(self):
+        # Both requests represent every input code. Only the fine grid in
+        # the first case and the coarse grid in the second preserve the bounds.
+        self._check_concat_clamp_order(
+            step=0.25, coarse_scale=0.25, limit=0.625, raw_scale=0.125
+        )
+        self._check_concat_clamp_order(
+            step=0.375,
+            coarse_scale=0.1875,
+            limit=0.5625,
+            raw_scale=0.1875,
+            reshape=True,
+        )
+
     def test_standalone_quantize_and_fake_quantize_keep_independent_concat_grids(self):
         for optimize in (False, True):
             for first in ("fine", "coarse"):
@@ -329,6 +388,46 @@ class TransportDomainExportTest(unittest.TestCase):
                             reshape=False, first=first, code_scale=code_scale
                         )
                         self._check_mixed_concat(model, optimize)
+
+    def test_nested_concat_preserves_independent_inner_paths(self):
+        class Nested(torch.nn.Module):
+            literal: torch.Tensor
+
+            def __init__(self):
+                super().__init__()
+                self.register_buffer("literal", torch.zeros(2, 1))
+
+            def forward(self, x, y):
+                def u8(value, scale):
+                    return torch.fake_quantize_per_tensor_affine(
+                        value, scale, 128, 0, 255
+                    )
+
+                inner = torch.cat((u8(x, 0.125), u8(y, 0.5)), dim=1)
+                outer = torch.cat((inner.reshape(2, 2), self.literal), dim=1)
+                return u8(outer, 0.125), u8(outer, 0.5)
+
+        x, y = torch.tensor([[0.125, 0.0]]), torch.tensor([[0.5, 20.0]])
+        codes = [np.array([[129, 128]], np.uint8), np.array([[129, 168]], np.uint8)]
+        # Zero fits either grid, but the inner concat loses 20 on the fine
+        # grid and 0.125 on the coarse grid. Both paths must reach the outer cat.
+        model = Nested().eval()
+        for optimize in (False, True):
+            with self.subTest(optimize=optimize):
+                runtime = self._saved_runtime(model, x, y, optimize=optimize)
+                fine, coarse = runtime.run(codes, mode=ExecutionMode.NATIVE).outputs
+                np.testing.assert_array_equal(fine, [[129, 128, 128], [132, 255, 128]])
+                np.testing.assert_array_equal(
+                    coarse, [[128, 128, 128], [129, 168, 128]]
+                )
+                fake = runtime.run(
+                    [x.numpy(), y.numpy()], mode=ExecutionMode.FAKE_QUANTIZE
+                ).outputs
+                for tensor, scale, actual, expected in zip(
+                    runtime.output_tensors, (0.125, 0.5), fake, model(x, y), strict=True
+                ):
+                    self._assert_grid(tensor, (scale, 128))
+                    np.testing.assert_array_equal(actual, expected.numpy())
 
     def test_concat_slice_request_preserves_other_consumers(self):
         # The requested UINT8 slice excludes 100, which would saturate to
