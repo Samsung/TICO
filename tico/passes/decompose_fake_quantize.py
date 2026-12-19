@@ -26,6 +26,9 @@ from tico.utils.passes import PassBase, PassResult
 from tico.utils.trace_decorators import trace_graph_diff_on_pass
 from tico.utils.validate_args_kwargs import FakeQuantizePerChannelArgs
 
+# FX preserves the custom namespace across ExportedProgram.run_decompositions.
+FROM_FAKE_QUANTIZE = "tico_from_fake_quantize"
+
 
 def get_quant_type(min: int, max: int) -> torch.dtype:
     if min == 0 and max == 15:
@@ -89,6 +92,9 @@ class DecomposeFakeQuantize(PassBase):
                         kwargs=quant_kwargs,
                         origin=node,
                     )
+                    # An explicit Q/DQ pair can have the same arguments but
+                    # compute its reciprocal at a different precision.
+                    quant.meta["custom"] = {FROM_FAKE_QUANTIZE: True}
                     dequnt = create_node(
                         g,
                         qd.dequantize_per_tensor.default,

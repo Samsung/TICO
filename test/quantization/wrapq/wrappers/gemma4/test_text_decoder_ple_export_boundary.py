@@ -21,7 +21,7 @@ import torch
 from tico.passes.decompose_fake_quantize_tensor_qparams import (
     DecomposeFakeQuantizeTensorQParams,
 )
-from tico.quantization.passes.fold_quant_ops import FoldQuantOps
+from tico.quantization.passes.resolve_transport_domains import ResolveTransportDomains
 from tico.quantization.wrapq.dtypes import DType
 from tico.quantization.wrapq.mode import Mode
 from tico.quantization.wrapq.observers.base import ObserverBase
@@ -119,7 +119,7 @@ class TestGemma4TextPLEExportBoundary(unittest.TestCase):
         """Export a module and fold fake-quant operations into node metadata."""
         exported_program = torch.export.export(module.eval(), args, kwargs=kwargs)
         DecomposeFakeQuantizeTensorQParams().call(exported_program)
-        FoldQuantOps().call(exported_program)
+        ResolveTransportDomains().call(exported_program)
         return exported_program
 
     def _assert_ple_placeholder_is_quantized(

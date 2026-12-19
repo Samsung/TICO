@@ -24,6 +24,7 @@ from circle_schema import circle
 from torch._subclasses.fake_tensor import FakeTensor
 
 from tico.quantization.passes.mx_qparam import remap_mx_split_output
+from tico.quantization.passes.transport_domains import same_domain
 from tico.serialize.circle_graph import CircleSubgraph
 from tico.serialize.circle_mapping import circle_legalize_dtype_to, to_circle_dtype
 from tico.serialize.operators.hashable_opcode import OpCode
@@ -108,9 +109,9 @@ class SplitWithSizesVisitor(NodeVisitor):
             if idx in users_by_index:
                 users = users_by_index[idx]
                 for user_node in users:
-                    if (
-                        output_qparam is not None
-                        and user_node.meta.get(QPARAM_KEY) != output_qparam
+                    if output_qparam is not None and (
+                        user_node.meta.get(QPARAM_KEY) is None
+                        or not same_domain(user_node.meta[QPARAM_KEY], output_qparam)
                     ):
                         raise NotYetSupportedError(
                             f"SplitV output {user_node.name} must preserve its input "

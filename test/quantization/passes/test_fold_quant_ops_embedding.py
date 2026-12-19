@@ -27,11 +27,11 @@ from tico.passes.decompose_fake_quantize import DecomposeFakeQuantize
 from tico.quantization import convert as quantize, prepare
 from tico.quantization.config.ptq import PTQConfig
 from tico.quantization.config.specs import affine
-from tico.quantization.passes.fold_quant_ops import FoldQuantOps
 from tico.quantization.passes.remove_weight_dequant_op import RemoveWeightDequantOp
+from tico.quantization.passes.resolve_transport_domains import ResolveTransportDomains
 from tico.quantization.wrapq.dtypes import DType
 from tico.quantization.wrapq.qscheme import QScheme
-from tico.serialize.quant_param import QPARAM_KEY
+from tico.serialize.quant_param import QPARAM_KEY, QuantParam
 
 
 class _EmbeddingWeight(torch.nn.Module):
@@ -83,7 +83,7 @@ class FoldQuantOpsEmbeddingTest(unittest.TestCase):
         tokens = torch.tensor([[0, 1]], dtype=torch.int64)
         program = torch.export.export(_QuantizedEmbedding().eval(), (tokens,))
         DecomposeFakeQuantize().call(program)
-        FoldQuantOps().call(program)
+        ResolveTransportDomains().call(program)
         embedding = _nodes(program, torch.ops.aten.embedding.default)[0]
         qparam = embedding.meta[QPARAM_KEY]
         self.assertEqual(qparam.dtype, "uint8")
@@ -98,7 +98,7 @@ class FoldQuantOpsEmbeddingTest(unittest.TestCase):
         self.assertEqual(weight_qparam.zero_point, [0, 0])
         self.assertEqual(weight_qparam.quantized_dimension, 0)
         # Tensor annotations are stable when the passes run again.
-        FoldQuantOps().call(program)
+        ResolveTransportDomains().call(program)
         RemoveWeightDequantOp().call(program)
         self.assertIs(embedding.args[0], weight)
         self.assertEqual(embedding.meta[QPARAM_KEY], qparam)
@@ -114,7 +114,7 @@ class FoldQuantOpsEmbeddingTest(unittest.TestCase):
         inputs = (torch.tensor([[0, 1]]), torch.tensor([[0.1, 0.2, 0.3, 0.4]]))
         program = torch.export.export(module, inputs)
         DecomposeFakeQuantize().call(program)
-        FoldQuantOps().call(program)
+        ResolveTransportDomains().call(program)
         RemoveWeightDequantOp().call(program)
         embedding = _nodes(program, torch.ops.aten.embedding.default)[0]
         linear = _nodes(program, torch.ops.aten.linear.default)[0]
@@ -136,14 +136,18 @@ class FoldQuantOpsEmbeddingTest(unittest.TestCase):
         target = torch.ops.quantized_decomposed.dequantize_per_tensor.default
         dequantizer = _nodes(program, target)[0]
         dequantizer.args = (dequantizer.args[0], 0.4, *dequantizer.args[2:])
-        FoldQuantOps().call(program)
+        ResolveTransportDomains().call(program)
         self.assertEqual(len(_nodes(program, target)), 1)
         embedding = _nodes(program, torch.ops.aten.embedding.default)[0]
         quantizer = _nodes(
             program, torch.ops.quantized_decomposed.quantize_per_tensor.default
         )[0]
         self.assertNotIn(QPARAM_KEY, embedding.meta)
-        self.assertNotIn(QPARAM_KEY, quantizer.meta)
+        self.assertEqual(
+            quantizer.meta[QPARAM_KEY],
+            QuantParam(scale=[0.3], zero_point=[128], dtype="uint8"),
+        )
+        self.assertEqual(dequantizer.args[1], 0.4)
 
     def _assert_quantized_embedding_circle(self, converted, *, explicit=False):
         document = CircleDocument.from_bytes(converted.circle_binary)

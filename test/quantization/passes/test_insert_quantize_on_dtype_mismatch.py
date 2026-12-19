@@ -20,6 +20,8 @@ from tico.passes.convert_layout_op_to_reshape import ConvertLayoutOpToReshape
 from tico.quantization.passes.insert_quantize_on_dtype_mismatch import (
     InsertQuantizeOnDtypeMismatch,
 )
+from tico.quantization.passes.resolve_transport_domains import ResolveTransportDomains
+from tico.quantization.passes.transport_domains import validate_transport_domains
 from tico.serialize.quant_param import QPARAM_KEY, QuantParam
 from tico.utils.errors import NotYetSupportedError
 
@@ -140,7 +142,33 @@ class InsertQuantizeOnDtypeMismatchTest(unittest.TestCase):
         )
 
 
-class PermuteTest(InsertQuantizeOnDtypeMismatchTest):
+class TransportDomainMismatchTest(InsertQuantizeOnDtypeMismatchTest):
+    """Layout conversion preserves source and requested graph-output domains."""
+
+    def run_test(self):
+        source = self.target.args[0]
+        source_domain = copy.deepcopy(source.meta[QPARAM_KEY])
+        requested = copy.deepcopy(self.target.meta[QPARAM_KEY])
+        ResolveTransportDomains().call(self.ep)
+        self.assertEqual(source.meta[QPARAM_KEY], source_domain)
+        # Conversion placement is private; the layout itself must copy one
+        # domain and the external output must retain the requested domain.
+        self.assertEqual(
+            self.target.meta[QPARAM_KEY], self.target.args[0].meta[QPARAM_KEY]
+        )
+        output = next(node for node in self.ep.graph.nodes if node.op == "output")
+        self.assertEqual(output.args[0][0].meta[QPARAM_KEY], requested)
+        quantizes = [
+            node
+            for node in self.ep.graph.nodes
+            if node.target == torch.ops.quantized_decomposed.quantize_per_tensor.default
+        ]
+        self.assertEqual(len(quantizes), 1)
+        self.assertEqual(quantizes[0].meta[QPARAM_KEY], requested)
+        validate_transport_domains(self.ep)
+
+
+class PermuteTest(TransportDomainMismatchTest):
     def test_i8o16(self):
         self.setup(
             SimplePermute(),
@@ -150,9 +178,6 @@ class PermuteTest(InsertQuantizeOnDtypeMismatchTest):
         )
         self.run_test()
 
-    # Quantize Op is inserted before Permute, so desired_dtype of Reshape is uint8
-    # After conversion)
-    # Input (s16) -> Quantize (u8) -> Permute (u8)
     def test_i16o8(self):
         self.setup(
             SimplePermute(),
@@ -205,7 +230,7 @@ class BMMTest(InsertQuantizeOnDtypeMismatchTest):
         self.run_test()
 
 
-class ReshapeTest(InsertQuantizeOnDtypeMismatchTest):
+class ReshapeTest(TransportDomainMismatchTest):
     def test_i8o16(self):
         self.setup(
             ReshapeTorchAPI(),
@@ -215,9 +240,6 @@ class ReshapeTest(InsertQuantizeOnDtypeMismatchTest):
         )
         self.run_test()
 
-    # Quantize Op is inserted before Reshape, so desired_dtype of Reshape is uint8
-    # After conversion)
-    # Input (s16) -> Quantize (u8) -> Reshape (u8)
     def test_i16o8(self):
         self.setup(
             ReshapeTorchAPI(),
@@ -356,7 +378,7 @@ class CatTest(InsertQuantizeOnDtypeMismatchTest):
         # Manually set output dtype to be same as input
         self.target.meta[QPARAM_KEY].dtype = "uint8"
         self.assertEqual(self.target.meta[QPARAM_KEY].dtype, self.input_dtype)
-        target_pass = InsertQuantizeOnDtypeMismatch()
+        target_pass = ResolveTransportDomains()
         target_pass.call(self.ep)
         self.assertEqual(self.target.meta[QPARAM_KEY].dtype, "uint8")
         self.assertEqual(
@@ -372,7 +394,7 @@ class CatTest(InsertQuantizeOnDtypeMismatchTest):
         )
         self.target.meta[QPARAM_KEY].dtype = "uint8"  # Target output is uint8
 
-        target_pass = InsertQuantizeOnDtypeMismatch()
+        target_pass = ResolveTransportDomains()
         target_pass.call(self.ep)
 
         self.assertEqual(self.target.meta[QPARAM_KEY].dtype, "int16")
@@ -386,7 +408,7 @@ class CatTest(InsertQuantizeOnDtypeMismatchTest):
             desired_dtype="float32",
         )
         self.target.meta[QPARAM_KEY].dtype = "float32"
-        target_pass = InsertQuantizeOnDtypeMismatch()
+        target_pass = ResolveTransportDomains()
         with self.assertRaises(NotYetSupportedError):
             target_pass.call(self.ep)
 
@@ -452,7 +474,7 @@ class MixedCatDtypeMismatchTest(unittest.TestCase):
             for node in nodes
             if QPARAM_KEY in node.meta
         }
-        InsertQuantizeOnDtypeMismatch().call(ep)
+        ResolveTransportDomains().call(ep)
         self.assertEqual(list(ep.graph.nodes), nodes)
         self.assertEqual(str(ep.graph), graph)
         for node, qparam in qparams.items():
@@ -481,7 +503,7 @@ class MixedCatDtypeMismatchTest(unittest.TestCase):
                             node.meta["val"].dtype == torch.float32 for node in operands
                         )
                     )
-                    InsertQuantizeOnDtypeMismatch().call(ep)
+                    ResolveTransportDomains().call(ep)
                     self.assertEqual(concat.meta[QPARAM_KEY], destination)
                     for converted, source, qparam in zip(
                         concat.args[0], operands, sources
@@ -508,7 +530,7 @@ class MixedCatDtypeMismatchTest(unittest.TestCase):
                     operand.meta["val"] = operand.meta["val"].to(
                         dtype=getattr(torch, qparam.dtype)
                     )
-                InsertQuantizeOnDtypeMismatch().call(ep)
+                ResolveTransportDomains().call(ep)
                 for converted, source in zip(concat.args[0], operands):
                     self._assert_conversion(converted, source, destination)
                     self.assertEqual(
@@ -530,7 +552,7 @@ class MixedCatDtypeMismatchTest(unittest.TestCase):
         )
         operands = tuple(concat.args[0])
         original_domains = [copy.deepcopy(node.meta[QPARAM_KEY]) for node in operands]
-        InsertQuantizeOnDtypeMismatch().call(ep)
+        ResolveTransportDomains().call(ep)
         converted = concat.args[0]
         self.assertIs(converted[0], operands[0])
         self.assertIs(converted[3], operands[3])
@@ -558,7 +580,7 @@ class MixedCatDtypeMismatchTest(unittest.TestCase):
         ep, concat = self._export(sources, destination, order=(0, 1, 2, 2, 0))
         operands = tuple(concat.args[0])
         axis = concat.args[1]
-        InsertQuantizeOnDtypeMismatch().call(ep)
+        ResolveTransportDomains().call(ep)
         converted = concat.args[0]
         self.assertEqual(len(converted), len(operands))
         self.assertIs(converted[0], operands[0])
@@ -592,7 +614,7 @@ class MixedCatDtypeMismatchTest(unittest.TestCase):
             for node in ep.graph.nodes
             if QPARAM_KEY in node.meta and node is not concat
         }
-        InsertQuantizeOnDtypeMismatch().call(ep)
+        ResolveTransportDomains().call(ep)
         self.assertEqual(ep.graph_signature, signature)
         self.assertEqual(output.args, output_args)
         self.assertEqual(branch.args, branch_args)
@@ -614,7 +636,7 @@ class MixedCatDtypeMismatchTest(unittest.TestCase):
                 )
                 ep, concat = self._export([qparam, qparam, qparam], qparam)
                 graph = str(ep.graph)
-                InsertQuantizeOnDtypeMismatch().call(ep)
+                ResolveTransportDomains().call(ep)
                 self.assertEqual(str(ep.graph), graph)
                 self.assertEqual(concat.meta[QPARAM_KEY], qparam)
                 self._assert_stable(ep)
@@ -624,7 +646,7 @@ class MixedCatDtypeMismatchTest(unittest.TestCase):
         destination = QuantParam(scale=[0.25], zero_point=[149], dtype="uint8")
         ep, concat = self._export([source, source], destination)
         operands = tuple(concat.args[0])
-        InsertQuantizeOnDtypeMismatch().call(ep)
+        ResolveTransportDomains().call(ep)
         self.assertEqual(tuple(concat.args[0]), operands)
         self.assertEqual(concat.meta[QPARAM_KEY].dtype, "int16")
         output = next(node for node in ep.graph.nodes if node.op == "output")
@@ -652,31 +674,49 @@ class MixedCatDtypeMismatchTest(unittest.TestCase):
                 ep, _ = self._export([destination, source], destination)
                 with self.assertRaisesRegex(
                     NotYetSupportedError,
-                    "distinct-domain concat.*per-tensor affine uint8/int16",
+                    "(Transport domain|transport edge|concat)",
                 ):
-                    InsertQuantizeOnDtypeMismatch().call(ep)
+                    ResolveTransportDomains().call(ep)
 
-    def test_missing_or_incomplete_qparams_remain_unchanged(self):
+    def test_missing_input_domain_is_inferred_from_concat_request(self):
+        source = QuantParam(scale=[0.25], zero_point=[117], dtype="uint8")
+        ep, concat = self._export([source, source], source)
+        missing = concat.args[0][1]
+        del missing.meta[QPARAM_KEY]
+        ResolveTransportDomains().call(ep)
+        self.assertEqual(missing.meta[QPARAM_KEY], source)
+        validate_transport_domains(ep)
+
+    def test_missing_output_request_cannot_hide_incompatible_input_domains(self):
+        sources = [
+            QuantParam(scale=[0.25], zero_point=[117], dtype="uint8"),
+            QuantParam(scale=[0.125], zero_point=[0], dtype="int16"),
+        ]
+        ep, concat = self._export(sources, sources[0])
+        del concat.meta[QPARAM_KEY]
+        with self.assertRaisesRegex(NotYetSupportedError, "Transport domain"):
+            ResolveTransportDomains().call(ep)
+            validate_transport_domains(ep)
+
+    def test_incomplete_domains_fail_validation_instead_of_remaining_unchecked(self):
         sources = [
             QuantParam(scale=[0.25], zero_point=[117], dtype="uint8"),
             QuantParam(scale=[0.125], zero_point=[0], dtype="int16"),
         ]
         for missing_from in ("input", "output"):
-            for field in (None, "dtype", "scale", "zero_point"):
+            for field in ("dtype", "scale", "zero_point"):
                 with self.subTest(missing_from=missing_from, field=field):
                     ep, concat = self._export(sources, sources[0])
                     node = concat.args[0][1] if missing_from == "input" else concat
-                    if field is None:
-                        del node.meta[QPARAM_KEY]
-                    else:
-                        setattr(
-                            node.meta[QPARAM_KEY],
-                            field,
-                            "" if field == "dtype" else None,
-                        )
-                    graph = str(ep.graph)
-                    InsertQuantizeOnDtypeMismatch().call(ep)
-                    self.assertEqual(str(ep.graph), graph)
+                    setattr(
+                        node.meta[QPARAM_KEY], field, "" if field == "dtype" else None
+                    )
+                    # This is a proof of the final graph, not a request to
+                    # manufacture a missing frozen scale or zero point.
+                    with self.assertRaisesRegex(
+                        NotYetSupportedError, "Transport domain"
+                    ):
+                        validate_transport_domains(ep)
 
 
 class LinearDtypeMismatchTest(InsertQuantizeOnDtypeMismatchTest):
@@ -837,7 +877,7 @@ class BMMDtypeMismatchTest(InsertQuantizeOnDtypeMismatchTest):
             target_pass.call(self.ep)
 
 
-class PermuteDtypeMismatchTest(InsertQuantizeOnDtypeMismatchTest):
+class PermuteDtypeMismatchTest(TransportDomainMismatchTest):
     def test_no_mismatch_permute(self):
         self.setup(
             SimplePermute(),
@@ -847,7 +887,7 @@ class PermuteDtypeMismatchTest(InsertQuantizeOnDtypeMismatchTest):
         )
         self.target.meta[QPARAM_KEY].dtype = "uint8"
         self.assertEqual(self.target.meta[QPARAM_KEY].dtype, self.input_dtype)
-        target_pass = InsertQuantizeOnDtypeMismatch()
+        target_pass = ResolveTransportDomains()
         target_pass.call(self.ep)
         self.assertEqual(self.target.meta[QPARAM_KEY].dtype, "uint8")
 
@@ -861,13 +901,7 @@ class PermuteDtypeMismatchTest(InsertQuantizeOnDtypeMismatchTest):
         self.assertEqual(self.target.meta[QPARAM_KEY].dtype, "int16")
         self.assertEqual(self.target.args[0].meta[QPARAM_KEY].dtype, "uint8")
 
-        target_pass = InsertQuantizeOnDtypeMismatch()
-        target_pass.call(self.ep)
-
-        # After pass, node's dtype should be u8 (converted from i16)
-        # A quantize op (i16) should be inserted after
-        self.assertEqual(self.target.meta[QPARAM_KEY].dtype, "uint8")
-        self.assertEqual(list(self.target.users)[0].meta[QPARAM_KEY].dtype, "int16")
+        self.run_test()
 
     def test_unsupported_permute_dtype(self):
         self.setup(
@@ -877,12 +911,12 @@ class PermuteDtypeMismatchTest(InsertQuantizeOnDtypeMismatchTest):
             desired_dtype="float32",
         )
         self.target.meta[QPARAM_KEY].dtype = "float32"
-        target_pass = InsertQuantizeOnDtypeMismatch()
+        target_pass = ResolveTransportDomains()
         with self.assertRaises(NotYetSupportedError):
             target_pass.call(self.ep)
 
 
-class ReshapeDtypeMismatchTest(InsertQuantizeOnDtypeMismatchTest):
+class ReshapeDtypeMismatchTest(TransportDomainMismatchTest):
     def test_no_mismatch_reshape(self):
         self.setup(
             ReshapeTorchAPI(),
@@ -892,7 +926,7 @@ class ReshapeDtypeMismatchTest(InsertQuantizeOnDtypeMismatchTest):
         )
         self.target.meta[QPARAM_KEY].dtype = "uint8"
         self.assertEqual(self.target.meta[QPARAM_KEY].dtype, self.input_dtype)
-        target_pass = InsertQuantizeOnDtypeMismatch()
+        target_pass = ResolveTransportDomains()
         target_pass.call(self.ep)
         self.assertEqual(self.target.meta[QPARAM_KEY].dtype, "uint8")
 
@@ -906,13 +940,7 @@ class ReshapeDtypeMismatchTest(InsertQuantizeOnDtypeMismatchTest):
         self.assertEqual(self.target.meta[QPARAM_KEY].dtype, "int16")
         self.assertEqual(self.target.args[0].meta[QPARAM_KEY].dtype, "uint8")
 
-        target_pass = InsertQuantizeOnDtypeMismatch()
-        target_pass.call(self.ep)
-
-        # After pass, node's dtype should be u8 (converted from i16)
-        # A quantize op (i16) should be inserted after
-        self.assertEqual(self.target.meta[QPARAM_KEY].dtype, "uint8")
-        self.assertEqual(list(self.target.users)[0].meta[QPARAM_KEY].dtype, "int16")
+        self.run_test()
 
     def test_unsupported_reshape_dtype(self):
         self.setup(
@@ -922,7 +950,7 @@ class ReshapeDtypeMismatchTest(InsertQuantizeOnDtypeMismatchTest):
             desired_dtype="float32",
         )
         self.target.meta[QPARAM_KEY].dtype = "float32"
-        target_pass = InsertQuantizeOnDtypeMismatch()
+        target_pass = ResolveTransportDomains()
         with self.assertRaises(NotYetSupportedError):
             target_pass.call(self.ep)
 

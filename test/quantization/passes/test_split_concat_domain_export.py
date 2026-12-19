@@ -25,9 +25,7 @@ import torch
 from tico.circle import CircleDocument
 from tico.circle.runtime import CircleReferenceRuntime, ExecutionMode
 from tico.passes.decompose_fake_quantize import DecomposeFakeQuantize
-from tico.quantization.passes.fold_quant_ops import FoldQuantOps
-from tico.quantization.passes.propagate_qparam_backward import PropagateQParamBackward
-from tico.quantization.passes.propagate_qparam_forward import PropagateQParamForward
+from tico.quantization.passes.resolve_transport_domains import ResolveTransportDomains
 from tico.serialize.quant_param import QPARAM_KEY
 
 
@@ -74,12 +72,15 @@ class SplitConcatDomainExportTest(unittest.TestCase):
     def test_fold_discovers_split_source_before_removing_qdq(self):
         exported = torch.export.export(_SplitConcat().eval(), (self.sample,))
         DecomposeFakeQuantize().call(exported)
-        FoldQuantOps().call(exported)
+        ResolveTransportDomains().call(exported)
         quantizers = [
             node
             for node in exported.graph.nodes
             if node.target == torch.ops.quantized_decomposed.quantize_per_tensor.default
         ]
+        self.assertEqual(len(quantizers), 4)
+        # The common owner also reconciles both CAT input connections.
+        quantizers = [node for node in quantizers if node.args[1] in (0.5, 0.75)]
         self.assertEqual(len(quantizers), 2)
         for quantizer, scale, zp in zip(quantizers, (0.5, 0.75), (2, 73)):
             self.assertEqual(quantizer.meta[QPARAM_KEY].scale, [scale])
@@ -88,9 +89,8 @@ class SplitConcatDomainExportTest(unittest.TestCase):
             assert isinstance(split_output, torch.fx.Node)
             self.assertEqual(split_output.meta[QPARAM_KEY].scale, [0.125])
             self.assertEqual(split_output.meta[QPARAM_KEY].zero_point, [128])
-        PropagateQParamForward().call(exported)
-        PropagateQParamBackward().call(exported)
-        # A downstream CAT must not retarget an established branch boundary.
+        self.assertFalse(ResolveTransportDomains().call(exported).modified)
+        # Reconciliation must not retarget an established branch boundary.
         for quantizer, scale, zp in zip(quantizers, (0.5, 0.75), (2, 73)):
             self.assertEqual(quantizer.args[1:3], (scale, zp))
             self.assertEqual(quantizer.meta[QPARAM_KEY].scale, [scale])

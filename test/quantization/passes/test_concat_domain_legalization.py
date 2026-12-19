@@ -38,13 +38,11 @@ import torch
 from tico.circle import CircleDocument
 from tico.circle.runtime import CircleReferenceRuntime, ExecutionMode
 from tico.ops import Concat
+from tico.passes.decompose_fake_quantize import DecomposeFakeQuantize
 from tico.quantization.config.ptq import PTQConfig
 from tico.quantization.config.specs import affine
-from tico.quantization.passes.insert_quantize_on_dtype_mismatch import (
-    InsertQuantizeOnDtypeMismatch,
-)
-from tico.quantization.passes.propagate_qparam_backward import PropagateQParamBackward
-from tico.quantization.passes.propagate_qparam_forward import PropagateQParamForward
+from tico.quantization.passes.resolve_transport_domains import ResolveTransportDomains
+from tico.quantization.passes.transport_domains import validate_transport_domains
 from tico.quantization.wrapq.dtypes import DType
 from tico.quantization.wrapq.observers.affine_base import AffineObserverBase
 from tico.quantization.wrapq.qscheme import QScheme
@@ -152,16 +150,27 @@ class ConcatDomainLegalizationPassTest(unittest.TestCase):
     def _assert_stable(self, exported) -> None:
         nodes = list(exported.graph.nodes)
         text = str(exported.graph)
-        qparams = {
-            node: copy.deepcopy(node.meta[QPARAM_KEY])
-            for node in nodes
-            if QPARAM_KEY in node.meta
-        }
-        InsertQuantizeOnDtypeMismatch().call(exported)
+        qparams = {node: copy.deepcopy(node.meta.get(QPARAM_KEY)) for node in nodes}
+        self.assertFalse(ResolveTransportDomains().call(exported).modified)
         self.assertEqual(list(exported.graph.nodes), nodes)
         self.assertEqual(str(exported.graph), text)
         for node, qparam in qparams.items():
-            self.assertEqual(node.meta[QPARAM_KEY], qparam)
+            self.assertEqual(node.meta.get(QPARAM_KEY), qparam)
+
+    def _resolve_and_replay(self, exported):
+        with exported.graph_module._set_replace_hook(
+            exported.graph_signature.get_replace_hook()
+        ):
+            self.assertTrue(ResolveTransportDomains().call(exported).modified)
+            validate_transport_domains(exported)
+            for _ in range(2):
+                self._assert_stable(exported)
+                validate_transport_domains(exported)
+        outputs = exported.graph.output_node().args[0]
+        self.assertEqual(
+            tuple(n.name for n in outputs), exported.graph_signature.user_outputs
+        )
+        return outputs
 
     def test_width_same_dtype_mismatch_converts_only_differing_input(self) -> None:
         cases = {
@@ -192,7 +201,7 @@ class ConcatDomainLegalizationPassTest(unittest.TestCase):
                     exported, cat, (lhs_node, rhs_node) = self._prepare(
                         module, (lhs, rhs), output
                     )
-                    InsertQuantizeOnDtypeMismatch().call(exported)
+                    ResolveTransportDomains().call(exported)
                     operands = tuple(cat.args[0])
                     # The matching connection is untouched, the other one is
                     # converted; producers keep their own domains.
@@ -211,7 +220,7 @@ class ConcatDomainLegalizationPassTest(unittest.TestCase):
         lhs, rhs = _qp("uint8", 0.125, 128), _qp("uint8", 0.0625, 96)
         output = _qp("uint8", 0.25, 64)
         exported, cat, nodes = self._prepare(WidthConcatModule(), (lhs, rhs), output)
-        InsertQuantizeOnDtypeMismatch().call(exported)
+        ResolveTransportDomains().call(exported)
         for operand, source in zip(cat.args[0], nodes):
             self._assert_quantize(operand, source, output)
         self.assertEqual(nodes[0].meta[QPARAM_KEY], lhs)
@@ -227,7 +236,7 @@ class ConcatDomainLegalizationPassTest(unittest.TestCase):
                 nodes[1].meta[QPARAM_KEY].min = [-3.0]
                 nodes[1].meta[QPARAM_KEY].max = [5.0]
                 before = str(exported.graph)
-                InsertQuantizeOnDtypeMismatch().call(exported)
+                ResolveTransportDomains().call(exported)
                 self.assertEqual(str(exported.graph), before)
                 self.assertEqual(tuple(cat.args[0]), tuple(nodes))
                 self.assertFalse(
@@ -247,7 +256,7 @@ class ConcatDomainLegalizationPassTest(unittest.TestCase):
                     WidthConcatModule(), (shared, shared), output
                 )
                 graph_output = exported.graph.output_node()
-                InsertQuantizeOnDtypeMismatch().call(exported)
+                ResolveTransportDomains().call(exported)
                 # Concat stays in the shared input grid; no derived grid is
                 # synthesized. One Quantize moves the whole result to B.
                 self.assertEqual(tuple(cat.args[0]), tuple(nodes))
@@ -270,7 +279,7 @@ class ConcatDomainLegalizationPassTest(unittest.TestCase):
             WidthConcatModule(), (uint4, uint8), uint4
         )
 
-        InsertQuantizeOnDtypeMismatch().call(exported)
+        ResolveTransportDomains().call(exported)
 
         first, quantize = cat.args[0]
         self.assertIs(first, past)
@@ -290,7 +299,7 @@ class ConcatDomainLegalizationPassTest(unittest.TestCase):
             if node.target == torch.ops.aten.permute.default
         )
         graph_output = exported.graph.output_node()
-        InsertQuantizeOnDtypeMismatch().call(exported)
+        ResolveTransportDomains().call(exported)
         first, second, third = tuple(cat.args[0])
         self.assertIs(first, third)
         self._assert_quantize(first, lhs_node, rhs)
@@ -303,6 +312,102 @@ class ConcatDomainLegalizationPassTest(unittest.TestCase):
         self.assertIs(permute.args[0], lhs_node)
         self.assertIn(lhs_node, graph_output.all_input_nodes)
         self._assert_stable(exported)
+
+    def test_parallel_concat_destinations_are_reused_on_replay(self) -> None:
+        def request(value, scale):
+            args = (scale, 128, 0, 255, torch.uint8)
+            return torch.ops.quantized_decomposed.dequantize_per_tensor.default(
+                _QUANTIZE(value, *args), *args
+            )
+
+        class Parallel(torch.nn.Module):
+            def forward(self, x, y):
+                cat = torch.cat((x, y, x), dim=1)
+                layout = cat.reshape(3, 2)
+                part = torch.split(layout, [2, 1])[0]
+                return (
+                    request(cat, 0.5),
+                    request(layout, 0.125),
+                    request(part, 0.125),
+                    request(part, 0.5),
+                    # Same storage and inputs as the coarse Q/DQ route.
+                    torch.fake_quantize_per_tensor_affine(part, 0.5, 128, 0, 255),
+                    x,
+                    y,
+                )
+
+        exported = torch.export.export(
+            Parallel().eval(),
+            (torch.tensor([[0.125, 0.0]]), torch.tensor([[0.5, 20.0]])),
+        )
+        with exported.graph_module._set_replace_hook(
+            exported.graph_signature.get_replace_hook()
+        ):
+            DecomposeFakeQuantize().call(exported)
+        graph = exported.graph
+        x, y = (node for node in graph.nodes if node.op == "placeholder")
+        fine, coarse = _qp("uint8", 0.125, 128), _qp("uint8", 0.5, 128)
+        x.meta[QPARAM_KEY], y.meta[QPARAM_KEY] = copy.deepcopy((fine, coarse))
+        outputs = self._resolve_and_replay(exported)
+        cats = [n for n in graph.nodes if n.target == torch.ops.aten.cat.default]
+        self.assertCountEqual([n.meta[QPARAM_KEY] for n in cats], [fine, coarse])
+        for cat in cats:
+            first, second, repeated = cat.args[0]
+            self.assertIs(first, repeated)
+            if cat.meta[QPARAM_KEY] == fine:
+                self.assertIs(first, x)
+                self._assert_quantize(second, y, fine)
+            else:
+                self._assert_quantize(first, x, coarse)
+                self.assertIs(second, y)
+        self.assertEqual(outputs[-2:], (x, y))
+        self.assertEqual(
+            tuple(n.meta[QPARAM_KEY] for n in outputs),
+            (coarse, fine, fine, coarse, coarse, fine, coarse),
+        )
+        self.assertIs(outputs[3], outputs[4])
+
+    def test_split_concat_preserves_raw_codes_and_marker_paths_on_replay(self) -> None:
+        class SharedSplit(torch.nn.Module):
+            def forward(self, x, y):
+                layout = torch.cat((x, y), dim=1).reshape(2, 2)
+                part, raw = torch.split(layout, [1, 1], dim=1)
+                codes = _QUANTIZE(part, 0.125, 0, -32768, 32767, torch.int16)
+                args = (0.5, 128, 0, 255, torch.uint8)
+                marker = torch.ops.quantized_decomposed.dequantize_per_tensor.default(
+                    _QUANTIZE(part, *args), *args
+                )
+                return raw, codes, marker
+
+        exported = torch.export.export(
+            SharedSplit().eval(),
+            (torch.tensor([[0.125, 1.5]]), torch.tensor([[100.0, 80.0]])),
+        )
+        graph = exported.graph
+        x, y = (node for node in graph.nodes if node.op == "placeholder")
+        fine, coarse = _qp("int16", 0.125, 0), _qp("int16", 0.5, 0)
+        clipped = _qp("uint8", 0.5, 128)
+        x.meta[QPARAM_KEY], y.meta[QPARAM_KEY] = copy.deepcopy((fine, coarse))
+
+        # The raw split result needs the INT16 fallback. On the other result
+        # the UINT8 grid rounds 0.125 to zero and saturates 100 at 63.5.
+        raw, codes, marker = self._resolve_and_replay(exported)
+        self.assertEqual((x.meta[QPARAM_KEY], y.meta[QPARAM_KEY]), (fine, coarse))
+        self.assertEqual(raw.meta[QPARAM_KEY], coarse)
+        self._assert_quantize(codes, codes.args[0], fine)
+        self.assertEqual(codes.args[0].meta[QPARAM_KEY], fine)
+        self.assertEqual(marker.meta[QPARAM_KEY], clipped)
+        cats = [n for n in graph.nodes if n.target == torch.ops.aten.cat.default]
+        self.assertCountEqual(
+            [n.meta[QPARAM_KEY] for n in cats], [fine, coarse, clipped]
+        )
+        for cat in cats:
+            domain = cat.meta[QPARAM_KEY]
+            for operand, source in zip(cat.args[0], (x, y), strict=True):
+                if source.meta[QPARAM_KEY] == domain:
+                    self.assertIs(operand, source)
+                else:
+                    self._assert_quantize(operand, source, domain)
 
     def test_unsupported_granularity_is_rejected_explicitly(self) -> None:
         for dtype in ("uint8", "uint4"):
@@ -319,7 +424,7 @@ class ConcatDomainLegalizationPassTest(unittest.TestCase):
                     _qp("uint8", 0.125, 128),
                 )
                 with self.assertRaisesRegex(NotYetSupportedError, "per-tensor affine"):
-                    InsertQuantizeOnDtypeMismatch().call(exported)
+                    ResolveTransportDomains().call(exported)
 
     def test_propagation_preserves_established_domains_for_every_direction(
         self,
@@ -332,13 +437,15 @@ class ConcatDomainLegalizationPassTest(unittest.TestCase):
         for module in (WidthConcatModule(), ChannelConcatModule()):
             with self.subTest(module=type(module).__name__, direction="forward"):
                 exported, cat, nodes = self._prepare(module, (lhs, lhs), output)
-                PropagateQParamForward().call(exported)
-                self.assertEqual(cat.meta[QPARAM_KEY], output)
+                ResolveTransportDomains().call(exported)
+                self.assertEqual(
+                    exported.graph.output_node().args[0][0].meta[QPARAM_KEY], output
+                )
                 for node in nodes:
                     self.assertEqual(node.meta[QPARAM_KEY], lhs)
             with self.subTest(module=type(module).__name__, direction="backward"):
                 exported, cat, nodes = self._prepare(module, (lhs, rhs), output)
-                PropagateQParamBackward().call(exported)
+                ResolveTransportDomains().call(exported)
                 self.assertEqual(nodes[0].meta[QPARAM_KEY], lhs)
                 self.assertEqual(nodes[1].meta[QPARAM_KEY], rhs)
                 self.assertEqual(cat.meta[QPARAM_KEY], output)
@@ -350,13 +457,13 @@ class ConcatDomainLegalizationPassTest(unittest.TestCase):
                 exported, cat, args = _export_cat(module)
                 for node in args.tensors:
                     node.meta[QPARAM_KEY] = copy.deepcopy(domain)
-                PropagateQParamForward().call(exported)
+                ResolveTransportDomains().call(exported)
                 self.assertEqual(cat.meta[QPARAM_KEY], domain)
                 self.assertIsNot(cat.meta[QPARAM_KEY], args.tensors[0].meta[QPARAM_KEY])
             with self.subTest(module=type(module).__name__, direction="backward"):
                 exported, cat, args = _export_cat(module)
                 cat.meta[QPARAM_KEY] = copy.deepcopy(domain)
-                PropagateQParamBackward().call(exported)
+                ResolveTransportDomains().call(exported)
                 for node in args.tensors:
                     self.assertEqual(node.meta[QPARAM_KEY], domain)
                     self.assertIsNot(node.meta[QPARAM_KEY], cat.meta[QPARAM_KEY])

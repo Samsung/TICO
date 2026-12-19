@@ -21,7 +21,7 @@ from tico.passes.decompose_fake_quantize_tensor_qparams import (
 )
 from tico.quantization import convert, prepare
 from tico.quantization.config.ptq import PTQConfig
-from tico.quantization.passes.fold_quant_ops import FoldQuantOps
+from tico.quantization.passes.resolve_transport_domains import ResolveTransportDomains
 from tico.serialize.quant_param import QPARAM_KEY
 
 from test.support.helper import num_of_ops
@@ -121,7 +121,7 @@ class FoldQuantOpsTest(unittest.TestCase):
             if node.target == torch.ops.aten.sigmoid.default:
                 self.assertFalse(QPARAM_KEY in node.meta)
 
-        target_pass = FoldQuantOps()
+        target_pass = ResolveTransportDomains()
         target_pass.call(ep)
 
         self.assertEqual(
@@ -163,7 +163,7 @@ class FoldQuantOpsTest(unittest.TestCase):
             3,
         )
 
-        target_pass = FoldQuantOps()
+        target_pass = ResolveTransportDomains()
         target_pass.call(ep)
 
         self.assertEqual(
@@ -201,7 +201,7 @@ class FoldQuantOpsTest(unittest.TestCase):
             num_of_ops(ep, [torch.ops.circle_custom.dequantize_mx.default]), 1
         )
 
-        FoldQuantOps().call(ep)
+        ResolveTransportDomains().call(ep)
 
         self.assertEqual(
             num_of_ops(ep, [torch.ops.circle_custom.quantize_mx.default]), 0
@@ -221,7 +221,7 @@ class FoldQuantOpsTest(unittest.TestCase):
     def test_equivalent_positive_and_negative_mx_axes_are_one_domain(self):
         ep = torch.export.export(MXRequantize().eval(), (torch.ones(2, 32),))
         DecomposeFakeQuantize().call(ep)
-        FoldQuantOps().call(ep)
+        ResolveTransportDomains().call(ep)
 
         self.assertEqual(
             num_of_ops(ep, [torch.ops.circle_custom.quantize_mx.default]), 0
@@ -234,7 +234,7 @@ class FoldQuantOpsTest(unittest.TestCase):
             MXRequantize(output_format="fp4").eval(), (torch.ones(2, 32),)
         )
         DecomposeFakeQuantize().call(ep)
-        FoldQuantOps().call(ep)
+        ResolveTransportDomains().call(ep)
 
         quantizes = [
             node
@@ -249,7 +249,7 @@ class FoldQuantOpsTest(unittest.TestCase):
     def test_mx_embedding_output_owns_first_activation_domain(self):
         ep = torch.export.export(MXEmbedding().eval(), (torch.tensor([0, 2]),))
         DecomposeFakeQuantize().call(ep)
-        FoldQuantOps().call(ep)
+        ResolveTransportDomains().call(ep)
 
         embedding = next(
             node
@@ -293,7 +293,7 @@ class FoldQuantOpsTest(unittest.TestCase):
                         )
                         dequantizes.append(dq)
                 output.args = ((producer, *dequantizes),)
-                FoldQuantOps().call(ep)
+                ResolveTransportDomains().call(ep)
 
                 self.assertEqual(producer.meta[QPARAM_KEY].dtype, "mxint8")
                 self.assertEqual(producer.meta[QPARAM_KEY].quantized_dimension, 1)
@@ -317,5 +317,5 @@ class FoldQuantOpsTest(unittest.TestCase):
                 )
                 output = next(node for node in ep.graph.nodes if node.op == "output")
                 self.assertEqual(output.args[0], (producer, producer, quantize))
-                FoldQuantOps().call(ep)
+                ResolveTransportDomains().call(ep)
                 self.assertEqual(output.args[0], (producer, producer, quantize))

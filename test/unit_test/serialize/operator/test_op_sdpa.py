@@ -336,25 +336,99 @@ class SDPAExportTest(unittest.TestCase):
         ).eval()
         inputs = _inputs()
         circle_model = tico.convert(module, inputs)
-        _, graph = _load(circle_model)
-
-        self.assertEqual(len(graph.operators), 1)
-        operator = graph.operators[0]
-        for index in (0, 1, 2, int(operator.outputs[0])):
-            tensor = graph.tensors[index]
-            self.assertEqual(tensor.type, INT16)
+        model, graph = _load(circle_model)
+        sdpa = [
+            operator
+            for operator in graph.operators
+            if model.operatorCodes[operator.opcodeIndex].builtinCode == CUSTOM
+            and model.operatorCodes[operator.opcodeIndex].customCode == b"SDPA"
+        ]
+        self.assertEqual(len(sdpa), 1)
+        operator = sdpa[0]
+        runtime = CircleReferenceRuntime(circle_model.circle_binary)
+        quantizes = [op for op in runtime.program.operators if op.name == "QUANTIZE"]
+        maxima = [op for op in runtime.program.operators if op.name == "MAXIMUM"]
+        # This fixture excludes INT16's -32768 code at all four boundaries.
+        # Circle Quantize uses the full storage range, so each narrow marker
+        # needs an explicit same-grid lower clamp as well as its Quantize.
+        self.assertEqual(len(quantizes), 4)
+        self.assertEqual(len(maxima), 4)
+        self.assertEqual(len(graph.operators), 9)
+        for tensor in graph.tensors:
+            if tensor.type != INT16:
+                continue
             np.testing.assert_allclose(tensor.quantization.scale, [Q_SCALE], rtol=1e-6)
             self.assertEqual([int(z) for z in tensor.quantization.zeroPoint], [0])
+
+        quantize_outputs = {op.outputs[0]: op for op in quantizes}
+        maximum_outputs = {op.outputs[0]: op for op in maxima}
+        for maximum in maxima:
+            bounds = [
+                runtime.program.tensor(index)
+                for index in maximum.inputs
+                if runtime.program.tensor(index).is_constant
+            ]
+            self.assertEqual(len(bounds), 1)
+            bound = bounds[0]
+            self.assertEqual(bound.dtype, np.dtype(np.int16))
+            assert bound.constant is not None
+            np.testing.assert_array_equal(bound.constant.reshape(-1), [-32767])
+            activation = next(index for index in maximum.inputs if index != bound.index)
+            self.assertIn(activation, quantize_outputs)
+            for index in (*maximum.inputs, *maximum.outputs):
+                self.assertEqual(
+                    runtime.program.tensor(index).quantization, bound.quantization
+                )
+        for index in operator.inputs[:3]:
+            self.assertIn(int(index), maximum_outputs)
+        self.assertIn(runtime.program.outputs[0], maximum_outputs)
         key_valid = graph.tensors[3]
         self.assertEqual(key_valid.type, UINT8)
         self.assertTrue(
             key_valid.quantization is None or key_valid.quantization.scale is None
         )
 
-        expected = module(*inputs).numpy()
-        actual = CircleReferenceRuntime(circle_model.circle_binary).run(
-            inputs, mode=ExecutionMode.FAKE_QUANTIZE
+        # Native SDPA/MAXIMUM arithmetic is backend-defined. Execute the saved
+        # Quantize prefix natively, then compare the saved clamp prefix's fake
+        # semantics with an independent maximum on integer endpoint codes.
+        from tico.circle import CircleDocument
+        from tico.circle.operations import extract_by_operator_indices
+
+        source_document = CircleDocument.from_bytes(circle_model.circle_binary)
+        maximum = maximum_outputs[int(operator.inputs[0])]
+        quantize = next(
+            quantize_outputs[index]
+            for index in maximum.inputs
+            if index in quantize_outputs
         )
+        quantize_prefix = CircleReferenceRuntime(
+            extract_by_operator_indices(source_document, [quantize.index]).document
+        )
+        endpoint_codes = np.resize(
+            np.array([-32768, -32767, 0, 32767], dtype=np.int16),
+            quantize_prefix.input_tensors[0].shape,
+        )
+        native = quantize_prefix.run([endpoint_codes], mode=ExecutionMode.NATIVE)
+        np.testing.assert_array_equal(native.outputs[0], endpoint_codes)
+        clamp_prefix = CircleReferenceRuntime(
+            extract_by_operator_indices(
+                source_document, [quantize.index, maximum.index]
+            ).document
+        )
+        grid = clamp_prefix.output_tensors[0].quantization
+        assert grid is not None
+        serialized_scale = grid.scale[0]
+        expected_codes = np.maximum(endpoint_codes, np.int16(-32767))
+        clipped = clamp_prefix.run(
+            [endpoint_codes.astype(np.float32) * serialized_scale],
+            mode=ExecutionMode.FAKE_QUANTIZE,
+        )
+        np.testing.assert_array_equal(
+            clipped.outputs[0], expected_codes.astype(np.float32) * serialized_scale
+        )
+
+        expected = module(*inputs).numpy()
+        actual = runtime.run(inputs, mode=ExecutionMode.FAKE_QUANTIZE)
         # Both sides round to the same INT16 output grid; allow one step.
         np.testing.assert_allclose(actual.outputs[0], expected, rtol=0, atol=Q_SCALE)
 

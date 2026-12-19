@@ -14,15 +14,21 @@
 
 """Public conversion and serialized boundaries, separate from MX runtime support."""
 
+import tempfile
 import unittest
+from pathlib import Path
 
 import numpy as np
 
 import tico
 import torch
+import torch.ao.quantization.fx._decomposed  # Register standalone Quantize.
 from circle_schema import circle
 from tico.circle import CircleDocument
 from tico.circle.runtime import CircleReferenceRuntime, UnsupportedCircleOperatorError
+from tico.passes.decompose_fake_quantize import DecomposeFakeQuantize
+from tico.quantization.passes.legalize_quantized_clamp import LegalizeQuantizedClamp
+from tico.quantization.passes.resolve_transport_domains import ResolveTransportDomains
 from tico.utils.errors import NotYetSupportedError
 from tico.utils.mx.mx_ops import quantize_mx
 
@@ -225,6 +231,28 @@ class _NarrowOutput(torch.nn.Module):
             torch.fake_quantize_per_tensor_affine(result, 0.125, 0, -32767, 32767),
             source,
         )
+
+
+class _MxClamp(torch.nn.Module):
+    def __init__(self, mode="direct", *, limit=0.625, scale=0.125):
+        super().__init__()
+        self.mode = mode
+        self.limit = limit
+        self.scale = scale
+
+    def forward(self, value):
+        source = quantize_mx(value, "int8", -1)
+        clamped = source.clamp(-self.limit, self.limit)
+        if self.mode == "standalone":
+            return torch.ops.quantized_decomposed.quantize_per_tensor.default(
+                clamped, 0.125, 0, -32768, 32767, torch.int16
+            )
+        result = _affine(clamped, self.scale, 0)
+        if self.mode == "raw":
+            return result, clamped
+        if self.mode == "distinct":
+            return result, _affine(clamped, 0.25, 0)
+        return result
 
 
 class _WithIndependentClamp(torch.nn.Module):
@@ -824,6 +852,86 @@ class LegalizeMxAffineDomainsExportTest(unittest.TestCase):
                     self.assertEqual(quantizers[0][1].inputs[0], split.outputs[0])
                     self.assertEqual(quantizers[0][1].outputs[0], graph.outputs[0])
                     self._assert_affine(graph.tensors[graph.outputs[0]], 0.125, 5)
+
+    def test_mx_clamp_keeps_explicit_affine_output(self):
+        value = torch.arange(-16, 16, dtype=torch.float32).reshape(1, 32) * 0.125
+        model = _MxClamp().eval()
+        for optimize in (False, True):
+            for enabled in (False, True):
+                with self.subTest(optimize=optimize, enabled=enabled):
+                    config = tico.CompileConfigV1(
+                        legalize_mx_affine_domains=enabled, circle_optimize=optimize
+                    )
+                    with tempfile.TemporaryDirectory() as directory:
+                        path = Path(directory) / "mx_clamp.circle"
+                        tico.convert(model, (value,), config=config).save(path)
+                        document = CircleDocument.load(path)
+                        document.verify(raise_on_error=True)
+
+                    # MXINT8 has no reference runtime value codec.
+                    graph = document.model.subgraphs[0]
+                    source = graph.tensors[graph.inputs[0]]
+                    self._assert_mx(source, axis=1)
+                    self.assertEqual(list(source.shape), [1, 32])
+                    self._assert_affine(graph.tensors[graph.outputs[0]], 0.125, 0)
+                    adapters = _operators(document, _OPS.QUANTIZE)
+                    self.assertEqual(len(adapters), 1)
+                    self.assertEqual(adapters[0][1].inputs[0], graph.inputs[0])
+                    self._assert_affine(
+                        graph.tensors[adapters[0][1].outputs[0]], 0.125, 0
+                    )
+                    for op, code in ((_OPS.MINIMUM, 5), (_OPS.MAXIMUM, -5)):
+                        operations = _operators(document, op)
+                        self.assertEqual(len(operations), 1)
+                        clamp = operations[0][1]
+                        for index in (*clamp.inputs, *clamp.outputs):
+                            self._assert_affine(graph.tensors[index], 0.125, 0)
+                        bound = graph.tensors[clamp.inputs[1]]
+                        buffer = document.model.buffers[bound.buffer]
+                        np.testing.assert_array_equal(
+                            np.frombuffer(buffer.data, dtype=np.int16), [code]
+                        )
+
+        exported = torch.export.export(model, (value,))
+        DecomposeFakeQuantize().call(exported)
+        ResolveTransportDomains().call(exported)
+        LegalizeQuantizedClamp().call(exported)
+        self.assertFalse(ResolveTransportDomains().call(exported).modified)
+        self.assertFalse(LegalizeQuantizedClamp().call(exported).modified)
+
+    def test_mx_clamp_uses_the_explicit_quantizer_for_bound_codes(self):
+        limit, scale = 0.525, 0.03
+        bounds = torch.tensor([limit, -limit])
+        expected = torch.round(_affine(bounds, scale, 0) / scale).short()
+        for optimize in (False, True):
+            with self.subTest(optimize=optimize):
+                document = _export(
+                    _MxClamp(limit=limit, scale=scale),
+                    (torch.zeros(1, 32),),
+                    optimize=optimize,
+                    move_layout=False,
+                )
+                graph = document.model.subgraphs[0]
+                for op, code in zip(
+                    (_OPS.MINIMUM, _OPS.MAXIMUM), expected, strict=True
+                ):
+                    bound = graph.tensors[_operators(document, op)[0][1].inputs[1]]
+                    self._assert_affine(bound, np.float32(scale), 0)
+                    data = document.model.buffers[bound.buffer].data
+                    np.testing.assert_array_equal(
+                        np.frombuffer(data, dtype=np.int16), [code.item()]
+                    )
+
+    def test_mx_clamp_requires_a_private_affine_marker(self):
+        value = torch.zeros(1, 32)
+        for mode, reason in (
+            ("raw", "raw"),
+            ("distinct", "multiple"),
+            ("standalone", "direct affine"),
+        ):
+            with self.subTest(mode=mode):
+                with self.assertRaisesRegex(NotYetSupportedError, f"Clamp.*{reason}"):
+                    tico.convert(_MxClamp(mode).eval(), (value,))
 
     def test_independent_clamp_restart_preserves_mx_path_and_affine_output(self):
         x = torch.linspace(-4, 4, 64).reshape(1, 64)

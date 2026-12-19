@@ -26,7 +26,7 @@ import torch.ao.quantization.fx._decomposed
 from tico.circle import CircleDocument
 from tico.circle.runtime import CircleReferenceRuntime, ExecutionMode
 from tico.quantization.passes.preserve_embedding_quantization import EXPLICIT_EMBEDDING
-from tico.quantization.passes.propagate_qparam_backward import PropagateQParamBackward
+from tico.quantization.passes.resolve_transport_domains import ResolveTransportDomains
 from tico.serialize.quant_param import QPARAM_KEY, QuantParam
 from tico.utils.convert import _prepare_exported_program
 from tico.utils.validate_args_kwargs import parse_node_args, QuantizePerTensorArgs
@@ -132,7 +132,7 @@ class ExplicitEmbeddingRetargetTest(unittest.TestCase):
                     for node in prepared.graph.nodes
                     if node.target
                     == torch.ops.quantized_decomposed.quantize_per_tensor.default
-                    and not node.meta.get(EXPLICIT_EMBEDDING)
+                    and parse_node_args(QuantizePerTensorArgs, node).scale == 0.3
                 ]
                 self.assertEqual(len(requantizes), 1)
                 self.assertEqual(
@@ -228,7 +228,7 @@ class ExplicitEmbeddingRetargetTest(unittest.TestCase):
         )
         self.assertNotIn(QPARAM_KEY, source.meta)
 
-        PropagateQParamBackward().call(exported)
+        ResolveTransportDomains().call(exported)
 
         self.assertEqual(quantize.args, (source,))
         self.assertEqual(quantize.kwargs, original_kwargs)
@@ -242,7 +242,7 @@ class ExplicitEmbeddingRetargetTest(unittest.TestCase):
         self.assertTrue(quantize.meta[EXPLICIT_EMBEDDING])
         self.assertNotIn(QPARAM_KEY, source.meta)
 
-    def test_unprotected_private_nonembedding_quantize_still_retargets(self):
+    def test_private_quantize_retains_grid_before_a_separate_conversion(self):
         exported = torch.export.export(
             _PrivateQuantizeConcat().eval(), (torch.tensor([[0.14, 0.42]]),)
         )
@@ -261,9 +261,23 @@ class ExplicitEmbeddingRetargetTest(unittest.TestCase):
         )
         concat.meta[QPARAM_KEY] = QuantParam(scale=[0.3], zero_point=[0], dtype="int16")
         self.assertNotIn(EXPLICIT_EMBEDDING, quantize.meta)
-        PropagateQParamBackward().call(exported)
-        self.assertEqual(parse_node_args(QuantizePerTensorArgs, quantize).scale, 0.3)
+        ResolveTransportDomains().call(exported)
+        self.assertEqual(parse_node_args(QuantizePerTensorArgs, quantize).scale, 0.25)
+        self.assertEqual(
+            quantize.meta[QPARAM_KEY],
+            QuantParam(scale=[0.25], zero_point=[0], dtype="int16"),
+        )
         self.assertEqual(quantize.meta[QPARAM_KEY], concat.meta[QPARAM_KEY])
+        output = exported.graph.output_node().args[0][0]
+        self.assertEqual(parse_node_args(QuantizePerTensorArgs, output).scale, 0.3)
+        self.assertIs(output.args[0], concat)
+        self.assertEqual(
+            output.meta[QPARAM_KEY],
+            QuantParam(scale=[0.3], zero_point=[0], dtype="int16"),
+        )
+        text = str(exported.graph)
+        self.assertFalse(ResolveTransportDomains().call(exported).modified)
+        self.assertEqual(str(exported.graph), text)
 
 
 if __name__ == "__main__":

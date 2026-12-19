@@ -28,12 +28,12 @@ import torch
 from tico.circle import CircleDocument
 from tico.circle.runtime import CircleReferenceRuntime, ExecutionMode
 from tico.passes.decompose_fake_quantize import DecomposeFakeQuantize
-from tico.quantization.passes.fold_quant_ops import FoldQuantOps
 from tico.quantization.passes.preserve_embedding_quantization import (
     EXPLICIT_EMBEDDING,
     FLOAT_EMBEDDING,
     PreserveEmbeddingQuantization,
 )
+from tico.quantization.passes.resolve_transport_domains import ResolveTransportDomains
 from tico.serialize.quant_param import QPARAM_KEY, QuantParam
 
 from test.quantization.passes.test_embedding_float_continuation import (
@@ -285,7 +285,7 @@ class EmbeddingSharedFloatLayoutTest(unittest.TestCase):
                     DecomposeFakeQuantize().call(program)
                     policy = PreserveEmbeddingQuantization()
                     policy.call(program)
-                    FoldQuantOps().call(program)
+                    ResolveTransportDomains().call(program)
                     after_fold = str(program.graph)
                     quantizer_count = sum(
                         node.target

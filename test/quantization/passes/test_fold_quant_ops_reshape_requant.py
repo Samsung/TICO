@@ -21,8 +21,8 @@ import unittest
 import torch
 
 from tico.passes.decompose_fake_quantize import DecomposeFakeQuantize
-from tico.quantization.passes.fold_quant_ops import FoldQuantOps
 from tico.quantization.passes.propagate_qparam_forward import PropagateQParamForward
+from tico.quantization.passes.resolve_transport_domains import ResolveTransportDomains
 from tico.serialize.quant_param import QPARAM_KEY
 
 from test.support.helper import num_of_ops
@@ -113,7 +113,7 @@ class FoldQuantOpsReshapeRequantizeTest(unittest.TestCase):
             2,
         )
 
-        FoldQuantOps().call(exported)
+        ResolveTransportDomains().call(exported)
         PropagateQParamForward().call(exported)
 
         self.assertEqual(

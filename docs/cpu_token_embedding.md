@@ -174,12 +174,13 @@ optimization does not align grids or automatically perform this handoff.
 
 [PreserveEmbeddingQuantization](../tico/quantization/passes/preserve_embedding_quantization.py)
 runs only when `preserve_embedding_quantization=True` and identifies the supported
-embedding path immediately before Q/DQ folding. When disabled, it is absent from
-the pass list and adds no graph nodes or metadata. Its export-only
+embedding path before transport-domain resolution and Q/DQ lowering. When disabled,
+it is absent from the pass list and adds no graph nodes or metadata. Its export-only
 markers distinguish a preserved boundary (`EXPLICIT_EMBEDDING` on Quantize) from a
-real float intermediate (`FLOAT_EMBEDDING`). Backward propagation must leave the
+real float intermediate (`FLOAT_EMBEDDING`). `ResolveTransportDomains` leaves the
 preserved Quantize's arguments and qparam metadata intact, including through layout
-paths. Unprotected private quantizers retain their existing retarget policy.
+paths. It preserves existing Quantize domains on unprotected paths too; a downstream
+grid change requires an explicit conversion rather than retargeting that boundary.
 
 The float continuation includes reshape/permute/slice layouts, static scale MUL,
 and concat that joins float embedding branches or inserts a genuinely float side
@@ -187,8 +188,8 @@ input. Without a float side input, a concat with an independent quantized branch
 keeps the ordinary integer concat policy; a float edge entering it receives an
 explicit Quantize. Mixed concats that also contain an independent Q/DQ side branch
 are diagnosed as unsupported. Membership in the region alone does not turn an
-integer Quantize output or integer layout into float. Forward and backward
-propagation respect marked float values instead of inventing qparams. Independent
+integer Quantize output or integer layout into float. The transport resolver
+respects marked float values instead of inventing qparams. Independent
 quantized consumers of a shared float side input retain their own explicit Q.
 This includes separate branches that reach Q through a chain of float layouts.
 The side-input layout closure is classified before those terminal quantizers are
@@ -199,12 +200,13 @@ When an embedding float layout feeds an ordinary quantized FC outside the CPU
 region, its input must retain the earlier activation domain A. The rewrite requires
 the FC's existing weight DQ and output quantization contract; genuine float FC
 consumers retain their float inputs. The output contract can be a per-tensor Q
-after a reshape/permute chain: these layouts already propagate B back to the FC
-in the existing pipeline. The search follows only their data-input edges and
-stops at arithmetic, concat, DQ and other operations. Output slice/slice_copy are
-excluded because backward domain propagation does not support them yet, even
-though they remain supported CPU input/side layouts. This detection establishes
-that an output contract exists; it never supplies the input domain A. For a
+after a reshape/permute chain: transport resolution can infer B for the unassigned
+FC output. The search follows only their data-input edges and stops at arithmetic,
+concat, DQ and other operations. Output slice/slice_copy are
+excluded from this embedding-boundary search, even though slice remains supported
+by transport resolution and both remain supported CPU input/side layouts. This
+detection establishes that an output contract exists; it never supplies the input
+domain A. For a
 layout-only path from `DQ_A(Q_A)`, the FC edge uses the same layouts applied to
 Q_A's integer codes. A shared float consumer keeps the original DQ/layout path. This commuting
 rewrite adds no rounding or clipping and leaves the FC weight and output domain B
@@ -327,7 +329,7 @@ Relevant coverage includes:
 - [Explicit embedding export](../test/quantization/passes/test_explicit_embedding_export.py):
   integer output contracts, intermediate quantization, scale operands and tied weights.
 - [Quantize boundary preservation](../test/quantization/passes/test_explicit_embedding_retarget.py):
-  Concat/layout consumers and the unprotected retarget control.
+  Concat/layout consumers and preservation of unprotected quantizer domains.
 - [Reduced-range preservation](../test/quantization/passes/test_explicit_embedding_reduced_range.py):
   float DQ/clamp edges, saturation, pass idempotence and traversal-order independence.
 - [Float continuation legality](../test/quantization/passes/test_embedding_float_continuation.py):

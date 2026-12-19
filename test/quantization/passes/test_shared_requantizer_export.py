@@ -25,7 +25,7 @@ import torch
 import torch.ao.quantization.fx._decomposed  # register Q/DQ
 from tico.circle import CircleDocument
 from tico.circle.runtime import CircleReferenceRuntime, ExecutionMode
-from tico.quantization.passes.fold_quant_ops import FoldQuantOps
+from tico.quantization.passes.resolve_transport_domains import ResolveTransportDomains
 from tico.serialize.quant_param import QPARAM_KEY, QuantParam
 
 
@@ -77,7 +77,7 @@ class SharedRequantizerExportTest(unittest.TestCase):
                 exported = torch.export.export(
                     _SharedRequantizer(return_codes=return_codes).eval(), (self.sample,)
                 )
-                FoldQuantOps().call(exported)
+                ResolveTransportDomains().call(exported)
                 quantizes = [
                     node
                     for node in exported.graph.nodes
@@ -109,7 +109,7 @@ class SharedRequantizerExportTest(unittest.TestCase):
                 if return_codes:
                     self.assertIs(output.args[0][3], quantize)
                 before = str(exported.graph)
-                FoldQuantOps().call(exported)
+                ResolveTransportDomains().call(exported)
                 self.assertEqual(str(exported.graph), before)
 
     def test_mismatching_dq_consumer_is_not_folded(self):
@@ -121,7 +121,7 @@ class SharedRequantizerExportTest(unittest.TestCase):
                     ).eval(),
                     (self.sample,),
                 )
-                FoldQuantOps().call(exported)
+                ResolveTransportDomains().call(exported)
                 dequantizes = [
                     node
                     for node in exported.graph.nodes

@@ -19,11 +19,11 @@ import torch
 import torch.ao.quantization.fx._decomposed
 
 from tico.passes.decompose_fake_quantize import DecomposeFakeQuantize
-from tico.quantization.passes.fold_quant_ops import FoldQuantOps
 from tico.quantization.passes.preserve_embedding_quantization import (
     PreserveEmbeddingQuantization,
 )
 from tico.quantization.passes.remove_weight_dequant_op import RemoveWeightDequantOp
+from tico.quantization.passes.resolve_transport_domains import ResolveTransportDomains
 from tico.quantization.wrapq.utils.check_missing_qparam import check_missing_qparam
 from tico.serialize.quant_param import QPARAM_KEY
 from tico.utils.convert import _prepare_exported_program
@@ -96,7 +96,7 @@ class PreserveEmbeddingQuantizationTest(unittest.TestCase):
         DecomposeFakeQuantize().call(ep)
         for _ in range(2):
             PreserveEmbeddingQuantization().call(ep)
-            FoldQuantOps().call(ep)
+            ResolveTransportDomains().call(ep)
             RemoveWeightDequantOp().call(ep)
         output = next(n for n in ep.graph.nodes if n.op == "output")
         self.assertEqual(
@@ -116,7 +116,7 @@ class PreserveEmbeddingQuantizationTest(unittest.TestCase):
         ep = torch.export.export(_Embedding(axis=1).eval(), (torch.tensor([[0, 1]]),))
         DecomposeFakeQuantize().call(ep)
         PreserveEmbeddingQuantization().call(ep)
-        FoldQuantOps().call(ep)
+        ResolveTransportDomains().call(ep)
         RemoveWeightDequantOp().call(ep)
         emb = next(
             n for n in ep.graph.nodes if n.target == torch.ops.aten.embedding.default

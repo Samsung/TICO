@@ -22,13 +22,11 @@ import torch
 from tico.passes.convert_layout_op_to_reshape import ConvertLayoutOpToReshape
 from tico.passes.decompose_fake_quantize import DecomposeFakeQuantize
 from tico.passes.fill_meta_val import FillMetaVal
-from tico.quantization.passes.fold_quant_ops import FoldQuantOps
 from tico.quantization.passes.move_affine_quantize_before_layout import (
     MoveAffineQuantizeBeforeLayout,
 )
 from tico.quantization.passes.preserve_embedding_quantization import EXPLICIT_EMBEDDING
-from tico.quantization.passes.propagate_qparam_backward import PropagateQParamBackward
-from tico.quantization.passes.propagate_qparam_forward import PropagateQParamForward
+from tico.quantization.passes.resolve_transport_domains import ResolveTransportDomains
 from tico.serialize.quant_param import QPARAM_KEY
 from tico.utils.mx.mx_ops import quantize_mx
 from tico.utils.passes import PassManager
@@ -236,9 +234,7 @@ class MoveAffineQuantizeBeforeLayoutTest(unittest.TestCase):
         self.assertEqual(other.args, (mxdq, mxdq))
         self.assertIs(list(ep.graph.nodes)[-1].args[0][2], mxdq)
         self.assert_outputs_equal(before, _execute(ep)[0])
-        PassManager(
-            [FoldQuantOps(), PropagateQParamForward(), PropagateQParamBackward()]
-        ).run(ep)
+        PassManager([ResolveTransportDomains()]).run(ep)
         source = other.args[0]
         self.assertEqual(source.meta[QPARAM_KEY].dtype, "mxint8")
         self.assertEqual(source.meta[QPARAM_KEY].quantized_dimension, 1)
