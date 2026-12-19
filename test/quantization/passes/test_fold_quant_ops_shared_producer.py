@@ -25,7 +25,8 @@ from tico.circle.runtime import CircleReferenceRuntime, ExecutionMode
 from tico.passes.decompose_fake_quantize import DecomposeFakeQuantize
 from tico.quantization.passes.remove_weight_dequant_op import RemoveWeightDequantOp
 from tico.quantization.passes.resolve_transport_domains import ResolveTransportDomains
-from tico.serialize.quant_param import QPARAM_KEY
+from tico.quantization.passes.transport_domains import validate_transport_domains
+from tico.serialize.quant_param import QPARAM_KEY, QuantParam
 
 
 class _SharedResidual(torch.nn.Module):
@@ -227,10 +228,24 @@ class FoldQuantOpsSharedProducerTest(unittest.TestCase):
             for node in program.graph.nodes
             if node.target == torch.ops.aten.cat.default
         )
-        left, right = concat.args[0]
-        self.assertEqual(left.meta[QPARAM_KEY].scale, [0.125])
-        self.assertEqual(right.meta[QPARAM_KEY].scale, [0.25])
-        self.assertNotIn(QPARAM_KEY, concat.meta)
+        # Neither input grid can be inherited. The request after reshape
+        # supplies the destination and both anchored producers keep their grids.
+        destination = QuantParam(dtype="uint8", scale=[0.3], zero_point=[128])
+        self.assertEqual(concat.meta[QPARAM_KEY], destination)
+        sources = [node for node in program.graph.nodes if node.op == "placeholder"]
+        for source, edge, scale in zip(
+            sources, concat.args[0], (0.125, 0.25), strict=True
+        ):
+            self.assertEqual(
+                source.meta[QPARAM_KEY],
+                QuantParam(dtype="uint8", scale=[scale], zero_point=[128]),
+            )
+            self.assertEqual(
+                edge.target, torch.ops.quantized_decomposed.quantize_per_tensor.default
+            )
+            self.assertEqual(edge.args, (source, 0.3, 128, 0, 255, torch.uint8))
+            self.assertEqual(edge.meta[QPARAM_KEY], destination)
+        validate_transport_domains(program)
 
 
 if __name__ == "__main__":

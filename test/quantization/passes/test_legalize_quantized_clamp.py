@@ -14,20 +14,48 @@
 
 """Tests for quantized Clamp operand legalization."""
 
+import tempfile
 import unittest
+from pathlib import Path
 
+import numpy as np
+import tico
 import torch
 
+from tico.circle import CircleDocument
+from tico.circle.runtime import CircleReferenceRuntime, ExecutionMode
 from tico.passes import ops
 from tico.passes.decompose_fake_quantize import DecomposeFakeQuantize
 from tico.passes.remove_unused_placeholder import RemoveUnusedPlaceholder
 from tico.quantization.passes.legalize_quantized_clamp import LegalizeQuantizedClamp
 from tico.quantization.passes.resolve_transport_domains import ResolveTransportDomains
 from tico.quantization.wrapq.utils.check_missing_qparam import check_missing_qparam
-from tico.serialize.quant_param import QPARAM_KEY
+from tico.serialize.quant_param import QPARAM_KEY, QuantParam
 from tico.utils.errors import NotYetSupportedError
 from tico.utils.validate_args_kwargs import ClampArgs
 from torch._export.utils import get_lifted_tensor_constant
+
+
+class _SharedClamp(torch.nn.Module):
+    def __init__(self, *, inferred: bool = False, explicit: bool = False) -> None:
+        super().__init__()
+        self.inferred = inferred
+        self.explicit = explicit
+
+    def forward(self, value: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        source = value.reshape(1, 4) if self.inferred else value
+        anchor = torch.fake_quantize_per_tensor_affine(source, 0.125, 0, -32768, 32767)
+        # In the inferred case the sibling anchor establishes the input domain
+        # only when backward proposals are applied to the reshape's source.
+        clamped = torch.clamp(source if self.inferred else anchor, -2.0, 2.0)
+        part = torch.fake_quantize_per_tensor_affine(clamped[:, :2], 0.5, 128, 0, 255)
+        if self.explicit:
+            clamped = torch.fake_quantize_per_tensor_affine(
+                clamped, 0.5, 0, -32768, 32767
+            )
+        if self.inferred:
+            return clamped, part, anchor
+        return clamped, part
 
 
 class _TensorBoundClamp(torch.nn.Module):
@@ -128,6 +156,52 @@ def _clamp_nodes(
 
 class TestLegalizeQuantizedClamp(unittest.TestCase):
     """Validate qparam alignment and offline bound quantization."""
+
+    def test_sliced_request_preserves_shared_clamp_domain(self) -> None:
+        sample = torch.tensor([[0.625, 1.625, -0.625, -1.625]])
+        for model in (
+            _SharedClamp(),
+            _SharedClamp(inferred=True),
+            _SharedClamp(explicit=True),
+        ):
+            value = sample.flatten() if model.inferred else sample
+            scale = 0.5 if model.explicit else 0.125
+            expected = [[0.5, 1.5, -0.5, -1.5]] if model.explicit else sample.numpy()
+            # Check the producer itself, before a later conversion can mask it.
+            exported = _fold_fake_quant(model, (value,))
+            self.assertEqual(
+                _clamp_nodes(exported)[0].meta[QPARAM_KEY],
+                QuantParam(scale=[scale], zero_point=[0], dtype="int16"),
+            )
+            self.assertFalse(ResolveTransportDomains().call(exported).modified)
+            for optimize in (False, True):
+                with self.subTest(
+                    inferred=model.inferred, explicit=model.explicit, optimize=optimize
+                ):
+                    with tempfile.TemporaryDirectory() as directory:
+                        path = Path(directory) / "clamp.circle"
+                        config = tico.CompileConfigV1(circle_optimize=optimize)
+                        tico.convert(model.eval(), (value,), config=config).save(path)
+                        document = CircleDocument.load(path)
+                        document.verify(raise_on_error=True)
+                        runtime = CircleReferenceRuntime(document)
+                    outputs = runtime.run(
+                        [value.numpy()], mode=ExecutionMode.FAKE_QUANTIZE
+                    ).outputs
+                    np.testing.assert_array_equal(outputs[0], expected)
+                    np.testing.assert_array_equal(outputs[1], [[0.5, 1.5]])
+                    if model.inferred:
+                        np.testing.assert_array_equal(outputs[2], sample.numpy())
+                    program = runtime.program
+                    for index, dtype, output_scale, zp in (
+                        (0, np.int16, scale, 0),
+                        (1, np.uint8, 0.5, 128),
+                    ):
+                        tensor = program.tensor(program.outputs[index])
+                        self.assertEqual(tensor.dtype, dtype)
+                        assert tensor.quantization is not None
+                        self.assertEqual(tensor.quantization.scale, (output_scale,))
+                        self.assertEqual(tensor.quantization.zero_point, (zp,))
 
     def test_int16_bounds_share_output_domain_and_input_is_requantized(self) -> None:
         """Finite tensor bounds should become INT16 constants in the Clamp domain."""

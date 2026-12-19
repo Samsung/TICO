@@ -41,6 +41,7 @@ from tico.ops import Concat
 from tico.quantization.config.ptq import PTQConfig
 from tico.quantization.config.specs import affine
 from tico.quantization.passes.resolve_transport_domains import ResolveTransportDomains
+from tico.quantization.passes.transport_domains import validate_transport_domains
 from tico.quantization.wrapq.dtypes import DType
 from tico.quantization.wrapq.observers.affine_base import AffineObserverBase
 from tico.quantization.wrapq.qscheme import QScheme
@@ -148,16 +149,12 @@ class ConcatDomainLegalizationPassTest(unittest.TestCase):
     def _assert_stable(self, exported) -> None:
         nodes = list(exported.graph.nodes)
         text = str(exported.graph)
-        qparams = {
-            node: copy.deepcopy(node.meta[QPARAM_KEY])
-            for node in nodes
-            if QPARAM_KEY in node.meta
-        }
-        ResolveTransportDomains().call(exported)
+        qparams = {node: copy.deepcopy(node.meta.get(QPARAM_KEY)) for node in nodes}
+        self.assertFalse(ResolveTransportDomains().call(exported).modified)
         self.assertEqual(list(exported.graph.nodes), nodes)
         self.assertEqual(str(exported.graph), text)
         for node, qparam in qparams.items():
-            self.assertEqual(node.meta[QPARAM_KEY], qparam)
+            self.assertEqual(node.meta.get(QPARAM_KEY), qparam)
 
     def test_width_same_dtype_mismatch_converts_only_differing_input(self) -> None:
         cases = {
@@ -299,6 +296,65 @@ class ConcatDomainLegalizationPassTest(unittest.TestCase):
         self.assertIs(permute.args[0], lhs_node)
         self.assertIn(lhs_node, graph_output.all_input_nodes)
         self._assert_stable(exported)
+
+    def test_parallel_concat_destinations_are_reused_on_replay(self) -> None:
+        def request(value, scale):
+            args = (scale, 128, 0, 255, torch.uint8)
+            return torch.ops.quantized_decomposed.dequantize_per_tensor.default(
+                _QUANTIZE(value, *args), *args
+            )
+
+        class Parallel(torch.nn.Module):
+            def forward(self, x, y):
+                cat = torch.cat((x, y, x), dim=1)
+                layout = cat.reshape(3, 2)
+                part = torch.split(layout, [2, 1])[0]
+                return (
+                    request(cat, 0.5),
+                    request(layout, 0.125),
+                    request(part, 0.125),
+                    request(part, 0.5),
+                    x,
+                    y,
+                )
+
+        exported = torch.export.export(
+            Parallel().eval(),
+            (torch.tensor([[0.125, 0.0]]), torch.tensor([[0.5, 20.0]])),
+        )
+        graph = exported.graph
+        x, y = (node for node in graph.nodes if node.op == "placeholder")
+        fine, coarse = _qp("uint8", 0.125, 128), _qp("uint8", 0.5, 128)
+        x.meta[QPARAM_KEY], y.meta[QPARAM_KEY] = copy.deepcopy((fine, coarse))
+        with exported.graph_module._set_replace_hook(
+            exported.graph_signature.get_replace_hook()
+        ):
+            self.assertTrue(ResolveTransportDomains().call(exported).modified)
+            validate_transport_domains(exported)
+            cats = [n for n in graph.nodes if n.target == torch.ops.aten.cat.default]
+            self.assertCountEqual([n.meta[QPARAM_KEY] for n in cats], [fine, coarse])
+            for cat in cats:
+                first, second, repeated = cat.args[0]
+                self.assertIs(first, repeated)
+                if cat.meta[QPARAM_KEY] == fine:
+                    self.assertIs(first, x)
+                    self._assert_quantize(second, y, fine)
+                else:
+                    self._assert_quantize(first, x, coarse)
+                    self.assertIs(second, y)
+            for _ in range(2):
+                self._assert_stable(exported)
+                validate_transport_domains(exported)
+
+        outputs = graph.output_node().args[0]
+        self.assertEqual(outputs[-2:], (x, y))
+        self.assertEqual(
+            tuple(n.meta[QPARAM_KEY] for n in outputs),
+            (coarse, fine, fine, coarse, fine, coarse),
+        )
+        self.assertEqual(
+            tuple(n.name for n in outputs), exported.graph_signature.user_outputs
+        )
 
     def test_unsupported_granularity_is_rejected_explicitly(self) -> None:
         for dtype in ("uint8", "uint4"):

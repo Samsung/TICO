@@ -393,9 +393,9 @@ layout branch cannot claim a shared source merely because it appears earlier in
 the graph. The resolver then walks known inputs in dependency order, mapping
 transport domains and invoking the existing arithmetic fallback rule at each
 arithmetic node before backward inference. This covers transport before INT16
-NEG and alternating transport/fallback chains. Bare transport requests are
-reconciled during that walk so arithmetic consumers see any required conversion;
-each request is consumed once. Backward proposals are then applied in graph order,
+NEG or Clamp and alternating transport/fallback chains. The resolver reconciles
+each bare transport request once during that walk so arithmetic consumers see any
+required conversion. Backward proposals are then applied in graph order,
 again giving forward facts and newly enabled arithmetic fallbacks priority before
 claiming an unassigned producer. Explicit arithmetic output requests and established
 output domains still take precedence over fallback inference. Compatible backward
@@ -416,10 +416,11 @@ own their destination domains independently of matching DQ siblings and direct
 integer users. Mismatched DQ parameters are not used to retarget a shared Quantize.
 Protected CPU embedding float values retain their separate boundary policy.
 
-`PropagateQParamForward` now supplies only the INT16 negation and custom MaxPool
-fallbacks, filling missing output qparams without replacing established ones.
-Its single-node arithmetic rule is also used by the resolver's forward walk;
-transport inference remains exclusively owned by the resolver.
+`PropagateQParamForward` and the resolver's forward walk share the arithmetic
+fallbacks for INT16 negation, Clamp and custom MaxPool. These rules fill missing
+output qparams and preserve established ones. Clamp uses the same input-derived
+domain rule as `LegalizeQuantizedClamp`, which still owns bound encoding, input
+alignment and identity removal. Only the resolver infers transport domains.
 `InsertQuantizeOnDtypeMismatch` owns arithmetic compatibility for Linear, Add, Mul,
 BMM and ReLU. It does not infer transport domains or legalize concat. MXINT8-input
 Linear can natively produce INT16, so that case keeps both domains without an
@@ -770,6 +771,12 @@ explicit with a `QUANTIZE`:
   output domain gets a `QUANTIZE` into that domain. Producers keep their own qparams
   and their other uses (graph inputs, graph outputs, other consumers), and a repeated
   operand reuses one conversion.
+- Before rewriting a mixed concat with no established domain, the resolver groups
+  direct requests and requests mapped back through transports by destination grid.
+  Each distinct affine grid gets a concat from the original operands, sharing
+  work for equivalent grids. This keeps one branch's rounding or saturation from
+  affecting another. The largest-scale INT16 fallback applies only when there
+  is no requested destination.
 - An input that is itself a requantization keeps that earlier rounding and saturation
   step; the concat conversion is chained after it, never merged into it.
 

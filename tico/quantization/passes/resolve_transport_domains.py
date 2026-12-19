@@ -34,6 +34,7 @@ from tico.quantization.passes.transport_domains import (
     is_transport,
     map_transport_domain,
     same_domain,
+    TensorDomain,
     transport_inputs,
     validate_quantize,
 )
@@ -78,6 +79,14 @@ def _unresolved_quantization_boundary(node: torch.fx.Node) -> bool:
 
 def _assign(node: torch.fx.Node, domain: QuantParam) -> None:
     node.meta[QPARAM_KEY] = copy.deepcopy(domain)
+
+
+def _uniform_inputs(inputs: list[torch.fx.Node]) -> bool:
+    """A concat can copy the source grid only when every operand proves it."""
+    return all(QPARAM_KEY in source.meta for source in inputs) and all(
+        same_domain(inputs[0].meta[QPARAM_KEY], source.meta[QPARAM_KEY])
+        for source in inputs[1:]
+    )
 
 
 def _arg(node: torch.fx.Node, index: int):
@@ -328,7 +337,10 @@ class ResolveTransportDomains(PassBase):
                 continue
             _assign(dq, domain)
             if is_transport(source):
-                desired.setdefault(source, domain)
+                # Affine marker requests are grouped during backward inference.
+                # Keep bare assignments separate from independent consumers.
+                if is_mx_dtype(domain.dtype):
+                    desired.setdefault(source, domain)
             elif (
                 not source.meta.get(FLOAT_EMBEDDING)
                 and QPARAM_KEY not in source.meta
@@ -423,7 +435,18 @@ class ResolveTransportDomains(PassBase):
         return PassResult(before != after)
 
     def _forward_known_domains(self, nodes, desired, proposals=None):
+        alternatives: dict[torch.fx.Node, dict[TensorDomain, torch.fx.Node]] = {}
         for node in nodes:
+            if alternatives and node.target == torch.ops.aten.split_with_sizes.default:
+                # getitem transports refer to the split's tensor input. Keep
+                # the tuple itself unannotated on each alternative path.
+                source = _arg(node, 0)
+                for grid, split_input in alternatives.get(source, {}).items():
+                    with node.graph.inserting_before(node):
+                        split = node.graph.node_copy(node)
+                        split.replace_input_with(source, split_input)
+                    alternatives.setdefault(node, {})[grid] = split
+                continue
             if not is_transport(node):
                 propagate_arithmetic_domain(node)
                 if (
@@ -431,12 +454,11 @@ class ResolveTransportDomains(PassBase):
                     and node in proposals
                     and QPARAM_KEY not in node.meta
                 ):
-                    first = proposals[node][0]
-                    for other in proposals[node][1:]:
-                        if not same_domain(first, other):
-                            raise NotYetSupportedError(
-                                f"Ambiguous transport source {node.name}: incompatible unanchored requests {first} and {other}."
-                            )
+                    first, *others = proposals[node].values()
+                    if others:
+                        raise NotYetSupportedError(
+                            f"Ambiguous transport source {node.name}: incompatible unanchored requests {first} and {others[0]}."
+                        )
                     _assign(node, first)
                 continue
             if node.meta.get(FLOAT_EMBEDDING) or node in self._floating_constants:
@@ -454,6 +476,32 @@ class ResolveTransportDomains(PassBase):
                     for source in inputs
                 ):
                     continue
+                # A mixed concat has no proven output grid. Even the INT16
+                # fallback can lose codes needed by a later layout request.
+                if (
+                    proposals is None
+                    and destination is None
+                    and not _uniform_inputs(inputs)
+                ):
+                    continue
+            if destination is not None and alternatives:
+                # A bare transport assignment consumes its own upstream path.
+                grid = TensorDomain.from_qparam(destination)
+                for source in node.all_input_nodes:
+                    if grid in alternatives.get(source, {}):
+                        node.replace_input_with(source, alternatives[source][grid])
+                inputs = transport_inputs(node)
+            elif proposals is not None and node in proposals:
+                # Only per-tensor affine grids are invariant along the path.
+                # Axis-dependent domains still use the ordinary mapping rules.
+                grids = {
+                    grid: domain
+                    for grid, domain in proposals[node].items()
+                    if grid.axis is None
+                }
+                if grids:
+                    destination = self._route_grids(node, inputs, grids, alternatives)
+            if node.target == torch.ops.aten.cat.default:
                 self._concat(node, inputs, destination)
             elif QPARAM_KEY not in inputs[0].meta:
                 continue
@@ -466,22 +514,54 @@ class ResolveTransportDomains(PassBase):
             if QPARAM_KEY in node.meta:
                 desired.pop(node, None)
 
-    def _infer_missing(self, graph, desired):
-        proposals: dict[torch.fx.Node, list[QuantParam]] = {}
+        for request in self.requests:
+            variants = alternatives.get(request.source)
+            if variants:
+                variant = variants.get(TensorDomain.from_qparam(request.domain))
+                if variant is not None:
+                    request.quantize.replace_input_with(request.source, variant)
 
-        visited = set()
+    def _route_grids(
+        self,
+        node: torch.fx.Node,
+        inputs: list[torch.fx.Node],
+        grids: dict[TensorDomain, QuantParam],
+        alternatives: dict[torch.fx.Node, dict[TensorDomain, torch.fx.Node]],
+    ) -> QuantParam | None:
+        """Share an affine path per grid, copying only where paths diverge."""
+        mixed = node.target == torch.ops.aten.cat.default and not _uniform_inputs(
+            inputs
+        )
+        for index, (grid, domain) in enumerate(grids.items()):
+            replacements = {
+                source: alternatives[source][grid]
+                for source in node.all_input_nodes
+                if grid in alternatives.get(source, {})
+            }
+            if not replacements and not (mixed and index):
+                continue
+            # Copy before legalizing the original so neither destination
+            # depends on the other's rounded or saturated operands.
+            with node.graph.inserting_before(node):
+                variant = node.graph.node_copy(
+                    node, lambda arg: replacements.get(arg, arg)
+                )
+            sources = transport_inputs(variant)
+            if node.target == torch.ops.aten.cat.default:
+                self._concat(variant, sources, domain)
+            else:
+                _assign(
+                    variant, map_transport_domain(sources[0].meta[QPARAM_KEY], variant)
+                )
+            alternatives.setdefault(node, {})[grid] = variant
+        # Uniform concats retain the proven input grid. Any grid change
+        # remains on the requesting branch at its original Q/DQ marker.
+        return next(iter(grids.values())) if mixed else None
+
+    def _infer_missing(self, graph, desired):
+        proposals: dict[torch.fx.Node, dict[TensorDomain, QuantParam]] = {}
 
         def propose(node, domain):
-            key = (
-                node,
-                domain.dtype,
-                tuple(domain.scale or ()),
-                tuple(domain.zero_point or ()),
-                domain.quantized_dimension,
-            )
-            if key in visited:
-                return
-            visited.add(key)
             if (
                 QPARAM_KEY in node.meta
                 or node.meta.get(FLOAT_EMBEDDING)
@@ -492,8 +572,12 @@ class ResolveTransportDomains(PassBase):
                 return
             if is_mx_dtype(domain.dtype) and len(node.users) != 1:
                 return
+            grid = TensorDomain.from_qparam(domain)
+            domains = proposals.setdefault(node, {})
+            if grid in domains:
+                return
+            domains[grid] = domain
             if not is_transport(node):
-                proposals.setdefault(node, []).append(domain)
                 return
             if is_mx_dtype(domain.dtype) and node.target not in (
                 torch.ops.aten.reshape.default,
@@ -505,13 +589,8 @@ class ResolveTransportDomains(PassBase):
             for source in transport_inputs(node):
                 propose(source, mapped)
 
-        demands = list(desired.items()) + [
-            (request.source, request.domain)
-            for request in self.requests
-            if is_transport(request.source)
-        ]
-        for node, domain in demands:
-            if is_mx_dtype(domain.dtype) and node not in self._assigned_transport:
+        for node, domain in desired.items():
+            if node not in self._assigned_transport:
                 continue
             if is_mx_dtype(domain.dtype) and node.target not in (
                 torch.ops.aten.reshape.default,
@@ -522,6 +601,12 @@ class ResolveTransportDomains(PassBase):
             for source in transport_inputs(node):
                 if QPARAM_KEY not in source.meta:
                     propose(source, map_transport_domain(domain, node, backward=True))
+        # An established assignment stops marker demands. Otherwise collect
+        # every destination, including those mapped through a shared layout,
+        # before committing any mixed concat to a grid.
+        for request in self.requests:
+            if is_transport(request.source) and not is_mx_dtype(request.domain.dtype):
+                propose(request.source, request.domain)
         # Apply upstream proposals before downstream ones, giving newly enabled
         # transport facts and arithmetic fallbacks priority at each dependency.
         self._forward_known_domains(list(graph.nodes), desired, proposals)
@@ -604,7 +689,7 @@ class ResolveTransportDomains(PassBase):
             return
         sources = [source.meta[QPARAM_KEY] for source in inputs]
         first = sources[0]
-        uniform = all(same_domain(first, qparam) for qparam in sources[1:])
+        uniform = _uniform_inputs(inputs)
         if destination is None:
             if uniform:
                 destination = first

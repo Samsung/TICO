@@ -77,6 +77,30 @@ class _TransportSiblings(torch.nn.Module):
         return transported, direct
 
 
+class _MixedGridConcat(torch.nn.Module):
+    def __init__(self, *, reshape, int16=False, first=None):
+        super().__init__()
+        self.reshape = reshape
+        self.int16 = int16
+        self.first = first
+
+    def _quantize(self, value, scale):
+        if self.int16:
+            return torch.fake_quantize_per_tensor_affine(value, scale, 0, -32768, 32767)
+        return torch.fake_quantize_per_tensor_affine(value, scale, 128, 0, 255)
+
+    def forward(self, x, y):
+        joined = torch.cat((self._quantize(x, 0.125), self._quantize(y, 0.5)), dim=1)
+        fine_input = joined.reshape(2, 2) if self.reshape else joined
+        if self.first == "coarse":
+            coarse = self._quantize(joined, 0.5)
+            return self._quantize(fine_input, 0.125), coarse
+        fine = self._quantize(fine_input, 0.125)
+        if self.first is None:
+            return (fine,)
+        return fine, self._quantize(joined, 0.5)
+
+
 class _UnanchoredSiblings(torch.nn.Module):
     def forward(self, value):
         left = torch.fake_quantize_per_tensor_affine(
@@ -175,25 +199,125 @@ class TransportDomainExportTest(unittest.TestCase):
         "CONCATENATION",
     }
 
-    def _saved_runtime(self, model, sample, *, optimize, file_api=False):
+    def _saved_runtime(self, model, *samples, optimize, file_api=False):
         config = tico.CompileConfigV1(circle_optimize=optimize)
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "transport.circle"
             if file_api:
-                tico.convert_to_file(model, (sample,), path, config=config)
+                tico.convert_to_file(model, samples, path, config=config)
             else:
-                converted = tico.convert(model, (sample,), config=config)
+                converted = tico.convert(model, samples, config=config)
                 converted.save(path)
             self.assertGreater(path.stat().st_size, 0)
             document = CircleDocument.load(path)
             document.verify(raise_on_error=True)
             return CircleReferenceRuntime(document)
 
-    def _assert_grid(self, tensor, grid):
-        self.assertEqual(tensor.dtype, np.uint8)
+    def _assert_grid(self, tensor, grid, dtype=np.uint8):
+        self.assertEqual(tensor.dtype, dtype)
         self.assertIsNotNone(tensor.quantization)
         self.assertEqual(tensor.quantization.scale, (grid[0],))
         self.assertEqual(tensor.quantization.zero_point, (grid[1],))
+
+    def _check_mixed_concat(self, model, optimize):
+        x, y = torch.tensor([[0.125, 0.0]]), torch.tensor([[0.5, 0.0]])
+        runtime = self._saved_runtime(model.eval(), x, y, optimize=optimize)
+        program = runtime.program
+        dtype, zp = (np.int16, 0) if model.int16 else (np.uint8, 128)
+        grids = (0.125, 0.5)
+        for index, scale in zip(program.inputs, grids, strict=True):
+            self._assert_grid(program.tensor(index), (scale, zp), dtype)
+        self.assertEqual(len(program.outputs), 1 if model.first is None else 2)
+        for slot, index in enumerate(program.outputs):
+            self._assert_grid(program.tensor(index), (grids[slot], zp), dtype)
+        for op in program.operators:
+            if op.name == "CONCATENATION":
+                output = program.tensor(op.outputs[0])
+                for index in op.inputs:
+                    self.assertEqual(program.tensor(index).dtype, output.dtype)
+                    self.assertEqual(
+                        program.tensor(index).quantization, output.quantization
+                    )
+
+        # Reuse the saved graph. Coarse rounding loses .125, while fine
+        # saturation loses 20.0. Neither branch can feed the other.
+        for tail in ((0.0,) if model.first is None else (0.0, 20.0)):
+            with self.subTest(tail=tail):
+                inputs = [x.numpy(), np.array([[0.5, tail]], np.float32)]
+                codes = [
+                    (value / scale + zp).astype(dtype)
+                    for value, scale in zip(inputs, grids, strict=True)
+                ]
+                native = runtime.run(codes, mode=ExecutionMode.NATIVE).outputs
+                fake = runtime.run(inputs, mode=ExecutionMode.FAKE_QUANTIZE).outputs
+                fine = (
+                    [1, 0, 4, 0]
+                    if model.int16
+                    else [129, 128, 132, 255 if tail else 128]
+                )
+                expected = [
+                    np.array(fine, dtype=dtype).reshape(
+                        (2, 2) if model.reshape else (1, 4)
+                    )
+                ]
+                if model.first is not None:
+                    expected.append(
+                        np.array([[128, 128, 129, 168 if tail else 128]], dtype=dtype)
+                    )
+                for slot, reference in enumerate(expected):
+                    np.testing.assert_array_equal(native[slot], reference)
+                    real = (reference.astype(np.float32) - zp) * grids[slot]
+                    np.testing.assert_array_equal(fake[slot], real)
+
+    def test_mixed_concat_respects_direct_and_reshaped_requests(self):
+        for optimize in (False, True):
+            for int16 in (False, True):
+                for reshape in (False, True):
+                    with self.subTest(optimize=optimize, int16=int16, reshape=reshape):
+                        self._check_mixed_concat(
+                            _MixedGridConcat(reshape=reshape, int16=int16), optimize
+                        )
+
+    def test_shared_mixed_concat_preserves_independent_requests_in_both_orders(self):
+        for optimize in (False, True):
+            for first in ("fine", "coarse"):
+                for reshape in (False, True):
+                    with self.subTest(optimize=optimize, first=first, reshape=reshape):
+                        self._check_mixed_concat(
+                            _MixedGridConcat(reshape=reshape, first=first), optimize
+                        )
+
+    def test_shared_concat_keeps_narrow_clipping_local_to_one_request(self):
+        class Parallel(torch.nn.Module):
+            def forward(self, x, y):
+                def quantize(value, scale, minimum=-32768):
+                    return torch.fake_quantize_per_tensor_affine(
+                        value, scale, 0, minimum, 32767
+                    )
+
+                cat = torch.cat((quantize(x, 0.125), quantize(y, 0.5)), dim=1)
+                return (
+                    quantize(cat, 0.5),
+                    quantize(cat, 0.125, -32767),
+                    quantize(cat, 0.125),
+                )
+
+        x, y = torch.tensor([[-4096.0, 0.125]]), torch.tensor([[0.5, 10000.0]])
+        for optimize in (False, True):
+            with self.subTest(optimize=optimize):
+                runtime = self._saved_runtime(
+                    Parallel().eval(), x, y, optimize=optimize
+                )
+                # The narrow bound uses MAXIMUM, whose integer arithmetic is
+                # backend-defined. Only the narrow request clips -32768.
+                coarse, narrow, full = runtime.run(
+                    [x.numpy(), y.numpy()], mode=ExecutionMode.FAKE_QUANTIZE
+                ).outputs
+                np.testing.assert_array_equal(coarse, [[-4096.0, 0.0, 0.5, 10000.0]])
+                np.testing.assert_array_equal(
+                    narrow, [[-4095.875, 0.125, 0.5, 4095.875]]
+                )
+                np.testing.assert_array_equal(full, [[-4096.0, 0.125, 0.5, 4095.875]])
 
     def _check_siblings(self, kind, *, direct_first, optimize, grid, file_api=False):
         model = _TransportSiblings(kind, direct_first=direct_first, grid=grid).eval()

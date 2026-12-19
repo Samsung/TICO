@@ -21,6 +21,8 @@ import copy
 import torch
 from torch.export import ExportedProgram
 
+from tico.passes import ops
+from tico.quantization.passes.legalize_quantized_clamp import resolve_clamp_qparam
 from tico.quantization.passes.preserve_embedding_quantization import FLOAT_EMBEDDING
 from tico.serialize.quant_param import QPARAM_KEY
 from tico.utils import logging
@@ -28,7 +30,7 @@ from tico.utils.errors import NotYetSupportedError
 from tico.utils.mx.dtypes import is_mx_dtype
 from tico.utils.passes import PassBase, PassResult
 from tico.utils.trace_decorators import trace_graph_diff_on_pass
-from tico.utils.validate_args_kwargs import NegArgs
+from tico.utils.validate_args_kwargs import ClampArgs, NegArgs
 
 _QPARAM_FALLBACK_UNARY_SCHEMA_NAMES = frozenset({"circle_custom::maxpool2d"})
 
@@ -52,6 +54,9 @@ def propagate_arithmetic_domain(node: torch.fx.Node) -> bool:
     """
     if node.op != "call_function" or QPARAM_KEY in node.meta:
         return False
+    if node.target in ops.aten.clamp:
+        args = ClampArgs(*node.args, **node.kwargs)  # type: ignore[arg-type]
+        return resolve_clamp_qparam(node, args.input) is not None
     if _is_qparam_fallback_unary_target(node.target):
         source = node.args[0]
         if not isinstance(source, torch.fx.Node):
@@ -84,7 +89,7 @@ def propagate_arithmetic_domain(node: torch.fx.Node) -> bool:
 
 @trace_graph_diff_on_pass
 class PropagateQParamForward(PassBase):
-    """Fill missing domains for INT16 negation and custom max-pool outputs.
+    """Fill missing domains for Clamp, INT16 negation and custom max-pool outputs.
 
     Transport inference and conversions belong to ``ResolveTransportDomains``.
     These arithmetic fallbacks never overwrite an established output domain.

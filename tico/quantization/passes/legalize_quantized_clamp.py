@@ -28,6 +28,7 @@ from torch._export.utils import get_buffer, get_lifted_tensor_constant, get_para
 from torch.export import ExportedProgram
 
 from tico.passes import ops
+from tico.quantization.passes.preserve_embedding_quantization import FLOAT_EMBEDDING
 from tico.serialize.quant_param import QPARAM_KEY, QuantParam
 from tico.utils import logging
 from tico.utils.errors import NotYetSupportedError
@@ -98,7 +99,7 @@ def _validate_qparam(
     return scale, zero_point, qmin, qmax, _SUPPORTED_DTYPES[qparam.dtype]
 
 
-def _get_canonical_qparam(
+def resolve_clamp_qparam(
     node: "torch.fx.Node",
     input_node: "torch.fx.Node",
 ) -> QuantParam | None:
@@ -111,6 +112,8 @@ def _get_canonical_qparam(
             )
         return qparam
 
+    if node.meta.get(FLOAT_EMBEDDING) or input_node.meta.get(FLOAT_EMBEDDING):
+        return None
     input_qparam = input_node.meta.get(QPARAM_KEY)
     if input_qparam is None:
         return None
@@ -394,7 +397,7 @@ class LegalizeQuantizedClamp(PassBase):
             if not isinstance(input_node, torch.fx.Node):
                 raise TypeError(f"Clamp input {node.name} must be an FX tensor node.")
 
-            qparam = _get_canonical_qparam(node, input_node)
+            qparam = resolve_clamp_qparam(node, input_node)
             if qparam is None:
                 # A floating-point Clamp is outside this quantization pass.
                 continue
