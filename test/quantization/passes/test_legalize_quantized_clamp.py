@@ -24,6 +24,7 @@ import torch
 
 from tico.circle import CircleDocument
 from tico.circle.runtime import CircleReferenceRuntime, ExecutionMode
+from tico.circle.runtime.program import tensor_type_name
 from tico.passes import ops
 from tico.passes.decompose_fake_quantize import DecomposeFakeQuantize
 from tico.passes.remove_unused_placeholder import RemoveUnusedPlaceholder
@@ -56,6 +57,29 @@ class _SharedClamp(torch.nn.Module):
         if self.inferred:
             return clamped, part, anchor
         return clamped, part
+
+
+class _RequestedClamp(torch.nn.Module):
+    def __init__(self, *, uint4: bool, reshape: bool, inferred: bool = False) -> None:
+        super().__init__()
+        self.uint4 = uint4
+        self.reshape = reshape
+        self.inferred = inferred
+
+    def forward(self, value: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        source = value.reshape(1, 4) if self.inferred else value
+        if self.uint4:
+            anchor = torch.fake_quantize_per_tensor_affine(source, 0.125, 8, 0, 15)
+            limit = 0.5
+        else:
+            anchor = torch.fake_quantize_per_tensor_affine(source, 0.5, 128, 0, 255)
+            limit = 0.625
+        clamped = torch.clamp(source if self.inferred else anchor, -limit, limit)
+        if self.reshape:
+            clamped = clamped.reshape(2, 2)
+        params = (128, 0, 255) if self.uint4 else (0, -32768, 32767)
+        result = torch.fake_quantize_per_tensor_affine(clamped, 0.125, *params)
+        return (result, anchor) if self.inferred else (result,)
 
 
 class _TensorBoundClamp(torch.nn.Module):
@@ -132,6 +156,18 @@ class _DynamicBoundClamp(torch.nn.Module):
         )
 
 
+def _saved_runtime(
+    model: torch.nn.Module, value: torch.Tensor, optimize: bool
+) -> CircleReferenceRuntime:
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "clamp.circle"
+        config = tico.CompileConfigV1(circle_optimize=optimize)
+        tico.convert(model.eval(), (value,), config=config).save(path)
+        document = CircleDocument.load(path)
+        document.verify(raise_on_error=True)
+        return CircleReferenceRuntime(document)
+
+
 def _fold_fake_quant(
     module: torch.nn.Module,
     args: tuple[torch.Tensor, ...],
@@ -157,6 +193,61 @@ def _clamp_nodes(
 class TestLegalizeQuantizedClamp(unittest.TestCase):
     """Validate qparam alignment and offline bound quantization."""
 
+    def test_single_request_preserves_bounds_and_input_storage(self) -> None:
+        for uint4 in (False, True):
+            sample = torch.tensor(
+                [[-0.875, -0.125, 0.125, 0.875]] if uint4 else [[-1.0, -0.5, 0.5, 1.0]]
+            )
+            source = ("UINT4", 0.125, 8) if uint4 else ("UINT8", 0.5, 128)
+            target = ("UINT8", 0.125, 128) if uint4 else ("INT16", 0.125, 0)
+            for reshape, inferred in ((False, False), (True, False), (True, True)):
+                model = _RequestedClamp(uint4=uint4, reshape=reshape, inferred=inferred)
+                value = sample.flatten() if inferred else sample
+                for optimize in (False, True):
+                    with self.subTest(
+                        uint4=uint4,
+                        reshape=reshape,
+                        inferred=inferred,
+                        optimize=optimize,
+                    ):
+                        runtime = _saved_runtime(model, value, optimize)
+                        outputs = runtime.run(
+                            [value.numpy()], mode=ExecutionMode.FAKE_QUANTIZE
+                        ).outputs
+                        for result, reference in zip(
+                            outputs, model(value), strict=True
+                        ):
+                            np.testing.assert_array_equal(result, reference.numpy())
+                        program = runtime.program
+                        for slot, (dtype, scale, zp) in (
+                            (program.inputs[0], source),
+                            (program.outputs[0], target),
+                        ):
+                            tensor = program.tensor(slot)
+                            self.assertEqual(
+                                tensor_type_name(tensor.tensor_type), dtype
+                            )
+                            assert tensor.quantization is not None
+                            self.assertEqual(tensor.quantization.scale, (scale,))
+                            self.assertEqual(tensor.quantization.zero_point, (zp,))
+
+    def test_coarse_request_keeps_exact_clamp_input_domain(self) -> None:
+        class CoarseRequest(torch.nn.Module):
+            def forward(self, value):
+                x = torch.fake_quantize_per_tensor_affine(
+                    value, 0.125, 0, -32768, 32767
+                )
+                result = torch.clamp(x, -0.625, 0.625).reshape(2, 2)
+                return torch.fake_quantize_per_tensor_affine(result, 0.5, 128, 0, 255)
+
+        value = torch.tensor([[-1.0, -0.125, 0.125, 1.0]])
+        exported = _fold_fake_quant(CoarseRequest(), (value,))
+        self.assertEqual(
+            _clamp_nodes(exported)[0].meta[QPARAM_KEY],
+            QuantParam(scale=[0.125], zero_point=[0], dtype="int16"),
+        )
+        self.assertFalse(ResolveTransportDomains().call(exported).modified)
+
     def test_sliced_request_preserves_shared_clamp_domain(self) -> None:
         sample = torch.tensor([[0.625, 1.625, -0.625, -1.625]])
         for model in (
@@ -178,13 +269,7 @@ class TestLegalizeQuantizedClamp(unittest.TestCase):
                 with self.subTest(
                     inferred=model.inferred, explicit=model.explicit, optimize=optimize
                 ):
-                    with tempfile.TemporaryDirectory() as directory:
-                        path = Path(directory) / "clamp.circle"
-                        config = tico.CompileConfigV1(circle_optimize=optimize)
-                        tico.convert(model.eval(), (value,), config=config).save(path)
-                        document = CircleDocument.load(path)
-                        document.verify(raise_on_error=True)
-                        runtime = CircleReferenceRuntime(document)
+                    runtime = _saved_runtime(model, value, optimize)
                     outputs = runtime.run(
                         [value.numpy()], mode=ExecutionMode.FAKE_QUANTIZE
                     ).outputs

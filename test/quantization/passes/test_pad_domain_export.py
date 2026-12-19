@@ -25,6 +25,7 @@ import torch
 from tico.circle import CircleDocument
 from tico.circle.runtime import CircleReferenceRuntime, ExecutionMode
 from tico.quantization.passes.resolve_transport_domains import ResolveTransportDomains
+from tico.quantization.passes.transport_domains import validate_transport_domains
 from tico.serialize.quant_param import QPARAM_KEY, QuantParam
 from tico.utils.errors import NotYetSupportedError
 
@@ -178,6 +179,26 @@ class PadDomainExportTest(unittest.TestCase):
             tico.convert(
                 _Pad((0.125, 128), (0.5, 3), fill=1.0).eval(), (torch.ones(1, 3),)
             )
+
+    def test_standalone_quantize_keeps_nonzero_padding_in_float(self):
+        class FloatPad(torch.nn.Module):
+            def forward(self, value):
+                padded = torch.ops.aten.constant_pad_nd.default(value, [0, 1], 1.0)
+                return torch.ops.quantized_decomposed.quantize_per_tensor.default(
+                    padded, 0.125, 128, 0, 255, torch.uint8
+                )
+
+        exported = torch.export.export(FloatPad().eval(), (torch.zeros(1, 3),))
+        ResolveTransportDomains().call(exported)
+        validate_transport_domains(exported)
+        quantize = exported.graph.output_node().args[0][0]
+        self.assertEqual(
+            quantize.target, torch.ops.quantized_decomposed.quantize_per_tensor.default
+        )
+        pad = quantize.args[0]
+        self.assertEqual(pad.target, torch.ops.aten.constant_pad_nd.default)
+        self.assertNotIn(QPARAM_KEY, pad.meta)
+        self.assertNotIn(QPARAM_KEY, pad.args[0].meta)
 
     def test_zero_padding_preserves_an_unchanged_affine_channel_axis(self):
         class PadOnly(torch.nn.Module):

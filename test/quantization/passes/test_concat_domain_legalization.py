@@ -156,6 +156,21 @@ class ConcatDomainLegalizationPassTest(unittest.TestCase):
         for node, qparam in qparams.items():
             self.assertEqual(node.meta.get(QPARAM_KEY), qparam)
 
+    def _resolve_and_replay(self, exported):
+        with exported.graph_module._set_replace_hook(
+            exported.graph_signature.get_replace_hook()
+        ):
+            self.assertTrue(ResolveTransportDomains().call(exported).modified)
+            validate_transport_domains(exported)
+            for _ in range(2):
+                self._assert_stable(exported)
+                validate_transport_domains(exported)
+        outputs = exported.graph.output_node().args[0]
+        self.assertEqual(
+            tuple(n.name for n in outputs), exported.graph_signature.user_outputs
+        )
+        return outputs
+
     def test_width_same_dtype_mismatch_converts_only_differing_input(self) -> None:
         cases = {
             "uint8 scale": (
@@ -326,35 +341,65 @@ class ConcatDomainLegalizationPassTest(unittest.TestCase):
         x, y = (node for node in graph.nodes if node.op == "placeholder")
         fine, coarse = _qp("uint8", 0.125, 128), _qp("uint8", 0.5, 128)
         x.meta[QPARAM_KEY], y.meta[QPARAM_KEY] = copy.deepcopy((fine, coarse))
-        with exported.graph_module._set_replace_hook(
-            exported.graph_signature.get_replace_hook()
-        ):
-            self.assertTrue(ResolveTransportDomains().call(exported).modified)
-            validate_transport_domains(exported)
-            cats = [n for n in graph.nodes if n.target == torch.ops.aten.cat.default]
-            self.assertCountEqual([n.meta[QPARAM_KEY] for n in cats], [fine, coarse])
-            for cat in cats:
-                first, second, repeated = cat.args[0]
-                self.assertIs(first, repeated)
-                if cat.meta[QPARAM_KEY] == fine:
-                    self.assertIs(first, x)
-                    self._assert_quantize(second, y, fine)
-                else:
-                    self._assert_quantize(first, x, coarse)
-                    self.assertIs(second, y)
-            for _ in range(2):
-                self._assert_stable(exported)
-                validate_transport_domains(exported)
-
-        outputs = graph.output_node().args[0]
+        outputs = self._resolve_and_replay(exported)
+        cats = [n for n in graph.nodes if n.target == torch.ops.aten.cat.default]
+        self.assertCountEqual([n.meta[QPARAM_KEY] for n in cats], [fine, coarse])
+        for cat in cats:
+            first, second, repeated = cat.args[0]
+            self.assertIs(first, repeated)
+            if cat.meta[QPARAM_KEY] == fine:
+                self.assertIs(first, x)
+                self._assert_quantize(second, y, fine)
+            else:
+                self._assert_quantize(first, x, coarse)
+                self.assertIs(second, y)
         self.assertEqual(outputs[-2:], (x, y))
         self.assertEqual(
             tuple(n.meta[QPARAM_KEY] for n in outputs),
             (coarse, fine, fine, coarse, fine, coarse),
         )
-        self.assertEqual(
-            tuple(n.name for n in outputs), exported.graph_signature.user_outputs
+
+    def test_split_concat_preserves_raw_codes_and_marker_paths_on_replay(self) -> None:
+        class SharedSplit(torch.nn.Module):
+            def forward(self, x, y):
+                layout = torch.cat((x, y), dim=1).reshape(2, 2)
+                part, raw = torch.split(layout, [1, 1], dim=1)
+                codes = _QUANTIZE(part, 0.125, 0, -32768, 32767, torch.int16)
+                args = (0.5, 128, 0, 255, torch.uint8)
+                marker = torch.ops.quantized_decomposed.dequantize_per_tensor.default(
+                    _QUANTIZE(part, *args), *args
+                )
+                return raw, codes, marker
+
+        exported = torch.export.export(
+            SharedSplit().eval(),
+            (torch.tensor([[0.125, 1.5]]), torch.tensor([[100.0, 80.0]])),
         )
+        graph = exported.graph
+        x, y = (node for node in graph.nodes if node.op == "placeholder")
+        fine, coarse = _qp("int16", 0.125, 0), _qp("int16", 0.5, 0)
+        clipped = _qp("uint8", 0.5, 128)
+        x.meta[QPARAM_KEY], y.meta[QPARAM_KEY] = copy.deepcopy((fine, coarse))
+
+        # The raw split result needs the INT16 fallback. On the other result
+        # the UINT8 grid rounds 0.125 to zero and saturates 100 at 63.5.
+        raw, codes, marker = self._resolve_and_replay(exported)
+        self.assertEqual((x.meta[QPARAM_KEY], y.meta[QPARAM_KEY]), (fine, coarse))
+        self.assertEqual(raw.meta[QPARAM_KEY], coarse)
+        self._assert_quantize(codes, codes.args[0], fine)
+        self.assertEqual(codes.args[0].meta[QPARAM_KEY], fine)
+        self.assertEqual(marker.meta[QPARAM_KEY], clipped)
+        cats = [n for n in graph.nodes if n.target == torch.ops.aten.cat.default]
+        self.assertCountEqual(
+            [n.meta[QPARAM_KEY] for n in cats], [fine, coarse, clipped]
+        )
+        for cat in cats:
+            domain = cat.meta[QPARAM_KEY]
+            for operand, source in zip(cat.args[0], (x, y), strict=True):
+                if source.meta[QPARAM_KEY] == domain:
+                    self.assertIs(operand, source)
+                else:
+                    self._assert_quantize(operand, source, domain)
 
     def test_unsupported_granularity_is_rejected_explicitly(self) -> None:
         for dtype in ("uint8", "uint4"):

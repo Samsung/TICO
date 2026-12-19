@@ -29,6 +29,7 @@ from torch.export import ExportedProgram
 
 from tico.passes import ops
 from tico.quantization.passes.preserve_embedding_quantization import FLOAT_EMBEDDING
+from tico.quantization.passes.transport_domains import can_represent_domain
 from tico.serialize.quant_param import QPARAM_KEY, QuantParam
 from tico.utils import logging
 from tico.utils.errors import NotYetSupportedError
@@ -244,6 +245,44 @@ def _quantize_real_bound(
     quantized = torch.round(real / scale) + zero_point
     quantized = torch.clamp(quantized, min=qmin, max=qmax)
     return quantized.to(dtype=dtype)
+
+
+def prefer_clamp_request(
+    exported_program: ExportedProgram, node: torch.fx.Node, requested: QuantParam
+) -> bool:
+    """Use a sole downstream grid only if it improves the Clamp losslessly."""
+    args = ClampArgs(*node.args, **node.kwargs)  # type: ignore[arg-type]
+    source = args.input.meta.get(QPARAM_KEY)
+    if (
+        not isinstance(source, QuantParam)
+        or args.input.meta.get(FLOAT_EMBEDDING)
+        or node.meta.get(FLOAT_EMBEDDING)
+        or requested.dtype not in _SUPPORTED_DTYPES
+        or _same_quantization_domain(source, requested)
+        or not can_represent_domain(source, requested)
+    ):
+        return False
+
+    def exact(bound: torch.Tensor, domain: QuantParam) -> bool:
+        codes = _quantize_real_bound(bound, domain, context=node.name)
+        return torch.equal(
+            _dequantize_constant(codes, domain, context=node.name), bound
+        )
+
+    needs_change = source.dtype not in _SUPPORTED_DTYPES
+    for value in (args.min, args.max):
+        if value is None:
+            continue
+        bound = _get_constant_tensor(exported_program, value)
+        if bound is None or (
+            isinstance(value, torch.fx.Node) and QPARAM_KEY in value.meta
+        ):
+            return False
+        bound = bound.to(device="cpu", dtype=torch.float64)
+        if not exact(bound, requested):
+            return False
+        needs_change = needs_change or not exact(bound, source)
+    return needs_change
 
 
 def _is_identity_bound(

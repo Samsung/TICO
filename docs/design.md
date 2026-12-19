@@ -385,17 +385,17 @@ floating data has been encoded. MX physical encoding retains its existing owner.
 
 `ResolveTransportDomains` owns the scoped transport operations: reshape, permute,
 slice, expand, nonnegative zero padding, concat, and individual
-`split_with_sizes` results represented by `getitem`. It inventories matching Q/DQ
-requests before lowering them. Each request records its destination grid separately
-from its executable range and clipping effect. Direct non-transport producer
-requests establish source anchors before transport requests are reconciled, so a
-layout branch cannot claim a shared source merely because it appears earlier in
-the graph. The resolver then walks known inputs in dependency order, mapping
-transport domains and invoking the existing arithmetic fallback rule at each
-arithmetic node before backward inference. This covers transport before INT16
-NEG or Clamp and alternating transport/fallback chains. The resolver reconciles
-each bare transport request once during that walk so arithmetic consumers see any
-required conversion. Backward proposals are then applied in graph order,
+`split_with_sizes` results represented by `getitem`. It tracks both matching Q/DQ
+requests and standalone affine Quantize consumers. A standalone Quantize can
+request its own concat path without assigning storage to a floating producer.
+Each request's destination grid is separate from its executable range and
+clipping effect. Direct requests on non-transport producers establish source
+anchors first, so an earlier layout branch cannot claim a shared source.
+The resolver then walks known inputs in dependency order, mapping
+transport domains and applying arithmetic fallbacks. An unassigned Clamp waits
+until its downstream uses are known. The resolver reconciles each bare transport
+request once during that walk so arithmetic consumers see any required
+conversion. Backward proposals are then applied in graph order,
 again giving forward facts and newly enabled arithmetic fallbacks priority before
 claiming an unassigned producer. Explicit arithmetic output requests and established
 output domains still take precedence over fallback inference. Compatible backward
@@ -418,9 +418,13 @@ Protected CPU embedding float values retain their separate boundary policy.
 
 `PropagateQParamForward` and the resolver's forward walk share the arithmetic
 fallbacks for INT16 negation, Clamp and custom MaxPool. These rules fill missing
-output qparams and preserve established ones. Clamp uses the same input-derived
-domain rule as `LegalizeQuantizedClamp`, which still owns bound encoding, input
-alignment and identity removal. Only the resolver infers transport domains.
+output qparams and preserve established ones. Clamp normally inherits its input
+grid, including when the input becomes known during proposal application.
+With one requested grid and no raw or arithmetic sibling, Clamp can use that
+grid if the input dtype is unsupported or its grid would round a bound. The
+requested grid must support Clamp and represent every input code and constant
+bound exactly. `LegalizeQuantizedClamp` owns bound encoding, input alignment
+and identity removal. Only the resolver infers transport domains.
 `InsertQuantizeOnDtypeMismatch` owns arithmetic compatibility for Linear, Add, Mul,
 BMM and ReLU. It does not infer transport domains or legalize concat. MXINT8-input
 Linear can natively produce INT16, so that case keeps both domains without an
@@ -775,8 +779,10 @@ explicit with a `QUANTIZE`:
   direct requests and requests mapped back through transports by destination grid.
   Each distinct affine grid gets a concat from the original operands, sharing
   work for equivalent grids. This keeps one branch's rounding or saturation from
-  affecting another. The largest-scale INT16 fallback applies only when there
-  is no requested destination.
+  affecting another. Raw outputs and arithmetic users keep their ordinary
+  domain through shared layouts and split results, including the largest-scale
+  INT16 fallback. If no fallback exists, sharing requires a requested grid
+  that represents every input code exactly. Otherwise conversion fails.
 - An input that is itself a requantization keeps that earlier rounding and saturation
   step; the concat conversion is chained after it, never merged into it.
 

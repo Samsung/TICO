@@ -42,7 +42,7 @@ from tico.utils.mx.dtypes import (
     mx_dtype_from_elem_format,
     normalize_mx_axis,
 )
-from tico.utils.utils import get_quant_dtype
+from tico.utils.utils import get_quant_dtype, quant_min_max
 
 _UNARY_TRANSPORTS = frozenset(
     {
@@ -81,6 +81,32 @@ class TensorDomain:
 def same_domain(lhs: QuantParam, rhs: QuantParam) -> bool:
     """Compare exact grids, excluding diagnostic min/max and quantizer effects."""
     return TensorDomain.from_qparam(lhs) == TensorDomain.from_qparam(rhs)
+
+
+def can_represent_domain(source: QuantParam, target: QuantParam) -> bool:
+    """Prove that every source code maps exactly into a supported affine grid."""
+    for domain in (source, target):
+        if (
+            domain.dtype not in ("uint4", "uint8", "int16")
+            or domain.quantized_dimension is not None
+            or len(domain.scale or ()) != 1
+            or len(domain.zero_point or ()) != 1
+        ):
+            return False
+    assert source.scale and source.zero_point and target.scale and target.zero_point
+    # The step must be integral to avoid rounding. Both endpoints must
+    # fit to avoid saturation. Narrow-range clipping remains a separate op.
+    first, last = quant_min_max(source.dtype)
+    low, high = quant_min_max(target.dtype)
+    if target.scale[0] <= 0:
+        return False
+    ratio = source.scale[0] / target.scale[0]
+    return (
+        ratio >= 1
+        and ratio.is_integer()
+        and (first - source.zero_point[0]) * ratio + target.zero_point[0] >= low
+        and (last - source.zero_point[0]) * ratio + target.zero_point[0] <= high
+    )
 
 
 def constant_tensors(

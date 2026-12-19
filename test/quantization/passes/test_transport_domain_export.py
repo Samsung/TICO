@@ -24,6 +24,7 @@ import numpy as np
 
 import tico
 import torch
+import torch.ao.quantization.fx._decomposed  # Register explicit Quantize.
 from tico.circle import CircleDocument
 from tico.circle.runtime import CircleReferenceRuntime, ExecutionMode
 from tico.utils.errors import NotYetSupportedError
@@ -78,27 +79,59 @@ class _TransportSiblings(torch.nn.Module):
 
 
 class _MixedGridConcat(torch.nn.Module):
-    def __init__(self, *, reshape, int16=False, first=None):
+    def __init__(self, *, reshape, int16=False, first=None, code_scale=None):
         super().__init__()
         self.reshape = reshape
         self.int16 = int16
         self.first = first
+        self.code_scale = code_scale
 
     def _quantize(self, value, scale):
         if self.int16:
             return torch.fake_quantize_per_tensor_affine(value, scale, 0, -32768, 32767)
         return torch.fake_quantize_per_tensor_affine(value, scale, 128, 0, 255)
 
+    def _request(self, value, scale):
+        if self.code_scale == scale:
+            return torch.ops.quantized_decomposed.quantize_per_tensor.default(
+                value, scale, 128, 0, 255, torch.uint8
+            )
+        return self._quantize(value, scale)
+
     def forward(self, x, y):
         joined = torch.cat((self._quantize(x, 0.125), self._quantize(y, 0.5)), dim=1)
         fine_input = joined.reshape(2, 2) if self.reshape else joined
         if self.first == "coarse":
-            coarse = self._quantize(joined, 0.5)
-            return self._quantize(fine_input, 0.125), coarse
-        fine = self._quantize(fine_input, 0.125)
+            coarse = self._request(joined, 0.5)
+            return self._request(fine_input, 0.125), coarse
+        fine = self._request(fine_input, 0.125)
         if self.first is None:
             return (fine,)
-        return fine, self._quantize(joined, 0.5)
+        return fine, self._request(joined, 0.5)
+
+
+class _SlicedConcat(torch.nn.Module):
+    def __init__(self, sibling):
+        super().__init__()
+        self.sibling = sibling
+
+    def forward(self, x, y):
+        a = torch.fake_quantize_per_tensor_affine(x, 0.125, 0, -32768, 32767)
+        b = torch.fake_quantize_per_tensor_affine(y, 0.5, 0, -32768, 32767)
+        joined = torch.cat((a, b), dim=1)
+        if self.sibling == "raw_only":
+            return (joined,)
+        if self.sibling == "neg":
+            first, last = joined.reshape(2, 2).split(1, dim=0)
+            sibling = -last
+        else:
+            sibling = joined
+            if self.sibling == "codes":
+                sibling = torch.ops.quantized_decomposed.quantize_per_tensor.default(
+                    joined, 0.5, 0, -32768, 32767, torch.int16
+                )
+            first = joined[:, :2]
+        return sibling, torch.fake_quantize_per_tensor_affine(first, 0.5, 128, 0, 255)
 
 
 class _UnanchoredSiblings(torch.nn.Module):
@@ -287,6 +320,52 @@ class TransportDomainExportTest(unittest.TestCase):
                             _MixedGridConcat(reshape=reshape, first=first), optimize
                         )
 
+    def test_standalone_quantize_and_fake_quantize_keep_independent_concat_grids(self):
+        for optimize in (False, True):
+            for first in ("fine", "coarse"):
+                for code_scale in (0.125, 0.5):
+                    with self.subTest(optimize=optimize, first=first, codes=code_scale):
+                        model = _MixedGridConcat(
+                            reshape=False, first=first, code_scale=code_scale
+                        )
+                        self._check_mixed_concat(model, optimize)
+
+    def test_concat_slice_request_preserves_other_consumers(self):
+        # The requested UINT8 slice excludes 100, which would saturate to
+        # 63.5 if the request were applied to the sibling's concat as well.
+        x, y = torch.tensor([[0.5, 1.5]]), torch.tensor([[100.0, 20.0]])
+        codes = [np.array([[4, 12]], np.int16), np.array([[200, 40]], np.int16)]
+        for optimize in (False, True):
+            for sibling in ("raw_only", "raw", "codes", "neg"):
+                with self.subTest(optimize=optimize, sibling=sibling):
+                    runtime = self._saved_runtime(
+                        _SlicedConcat(sibling).eval(), x, y, optimize=optimize
+                    )
+                    program = runtime.program
+                    fake = runtime.run(
+                        [x.numpy(), y.numpy()], mode=ExecutionMode.FAKE_QUANTIZE
+                    ).outputs
+                    self.assertEqual(len(fake), 1 if sibling == "raw_only" else 2)
+                    if sibling != "raw_only":
+                        self._assert_grid(
+                            program.tensor(program.outputs[1]), (0.5, 128)
+                        )
+                        np.testing.assert_array_equal(fake[1], [[0.5, 1.5]])
+                    if sibling == "neg":
+                        # Integer NEG has backend-defined arithmetic.
+                        np.testing.assert_array_equal(fake[0], [[-100.0, -20.0]])
+                    else:
+                        native = runtime.run(codes, mode=ExecutionMode.NATIVE).outputs
+                        if sibling != "raw_only":
+                            np.testing.assert_array_equal(native[1], [[129, 131]])
+                        np.testing.assert_array_equal(native[0], [[1, 3, 200, 40]])
+                        np.testing.assert_array_equal(
+                            fake[0], [[0.5, 1.5, 100.0, 20.0]]
+                        )
+                    self._assert_grid(
+                        program.tensor(program.outputs[0]), (0.5, 0), np.int16
+                    )
+
     def test_shared_concat_keeps_narrow_clipping_local_to_one_request(self):
         class Parallel(torch.nn.Module):
             def forward(self, x, y):
@@ -318,6 +397,35 @@ class TransportDomainExportTest(unittest.TestCase):
                     narrow, [[-4095.875, 0.125, 0.5, 4095.875]]
                 )
                 np.testing.assert_array_equal(full, [[-4096.0, 0.125, 0.5, 4095.875]])
+
+    def test_raw_mixed_uint8_concat_requires_a_lossless_shared_grid(self):
+        class Raw(torch.nn.Module):
+            def __init__(self, wide):
+                super().__init__()
+                self.wide = wide
+
+            def forward(self, x, y):
+                a = torch.fake_quantize_per_tensor_affine(x, 0.125, 128, 0, 255)
+                b = torch.fake_quantize_per_tensor_affine(y, 0.5, 128, 0, 255)
+                cat = torch.cat((a, b), dim=1)
+                params = (0, -32768, 32767) if self.wide else (128, 0, 255)
+                return cat, torch.fake_quantize_per_tensor_affine(cat, 0.125, *params)
+
+        x, y = torch.tensor([[0.125, 0.0]]), torch.tensor([[0.5, 20.0]])
+        # A fine UINT8 grid would silently clip 20 to 15.875. An INT16
+        # request at the same scale can carry every code from both inputs.
+        with self.assertRaisesRegex(NotYetSupportedError, "no safe domain"):
+            tico.convert(Raw(False).eval(), (x, y))
+        for optimize in (False, True):
+            with self.subTest(optimize=optimize):
+                runtime = self._saved_runtime(Raw(True).eval(), x, y, optimize=optimize)
+                inputs = [
+                    np.array([[129, 128]], np.uint8),
+                    np.array([[129, 168]], np.uint8),
+                ]
+                raw, requested = runtime.run(inputs, mode=ExecutionMode.NATIVE).outputs
+                np.testing.assert_array_equal(raw, [[1, 0, 4, 160]])
+                np.testing.assert_array_equal(requested, raw)
 
     def _check_siblings(self, kind, *, direct_first, optimize, grid, file_api=False):
         model = _TransportSiblings(kind, direct_first=direct_first, grid=grid).eval()
