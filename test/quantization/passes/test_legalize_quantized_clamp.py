@@ -33,32 +33,26 @@ from test.quantization.passes.test_quantized_clamp_export import QuantizedClampC
 
 
 class _TensorBoundClamp(torch.nn.Module):
-    """Clamp between different INT16 fake-quantization domains."""
+    """Clamp between different input and output quantization domains."""
 
     lower: torch.Tensor
     upper: torch.Tensor
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        output_grid: tuple[float, int, int, int],
+        input_grid: tuple[float, int, int, int] = (0.125, 0, -32768, 32767),
+    ) -> None:
         super().__init__()
+        self.input_grid = input_grid
+        self.output_grid = output_grid
         self.register_buffer("lower", torch.tensor(-1.25))
         self.register_buffer("upper", torch.tensor(1.75))
 
     def forward(self, inputs: torch.Tensor) -> torch.Tensor:
-        inputs = torch.fake_quantize_per_tensor_affine(
-            inputs,
-            0.125,
-            0,
-            -32768,
-            32767,
-        )
+        inputs = torch.fake_quantize_per_tensor_affine(inputs, *self.input_grid)
         outputs = torch.clamp(inputs, self.lower, self.upper)
-        return torch.fake_quantize_per_tensor_affine(
-            outputs,
-            0.25,
-            0,
-            -32768,
-            32767,
-        )
+        return torch.fake_quantize_per_tensor_affine(outputs, *self.output_grid)
 
 
 class _IdentityTensorBoundClamp(torch.nn.Module):
@@ -141,10 +135,87 @@ class TestLegalizeQuantizedClamp(unittest.TestCase):
         self.assertEqual(program.graph_signature.inputs_to_buffers, {})
         check_missing_qparam(program, strict=True)
 
+    def test_uint4_requantization_and_tensor_bounds_use_uint8_storage(self) -> None:
+        for lower, zp, codes in (
+            (-1.25, 6, (1, 13)),
+            # Round ties to even before adding the zero point.
+            (-1.125, 7, (3, 14)),  # -4.5 rounds to -4
+            (-1.375, 7, (1, 14)),  # -5.5 rounds to -6
+        ):
+            with self.subTest(lower=lower, zero_point=zp):
+                module = _TensorBoundClamp(output_grid=(0.25, zp, 0, 15))
+                module.lower.fill_(lower)
+                ep = _fold_fake_quant(module, (torch.tensor([[-2.0, 0.0, 2.0]]),))
+                self._assert_uint4_clamp(ep, zp, codes)
+
+    def _assert_uint4_clamp(
+        self, ep: torch.export.ExportedProgram, zp: int, codes: tuple[int, int]
+    ) -> None:
+        self._legalize_twice(ep)
+        [clamp] = _clamp_nodes(ep)
+        requantize, lower, upper = clamp.args
+        assert isinstance(requantize, torch.fx.Node)
+        assert isinstance(lower, torch.fx.Node)
+        assert isinstance(upper, torch.fx.Node)
+        self.assertEqual(
+            requantize.target,
+            torch.ops.quantized_decomposed.quantize_per_tensor.default,
+        )
+        self.assertEqual(requantize.args[1:], (0.25, zp, 0, 15, torch.uint8))
+        self.assertEqual(requantize.meta["val"].dtype, torch.uint8)
+        expected = QuantParam(dtype="uint4", scale=[0.25], zero_point=[zp])
+        for node in (requantize, lower, upper, clamp):
+            self.assertEqual(node.meta[QPARAM_KEY], expected)
+        for bound, code in zip((lower, upper), codes):
+            value = get_lifted_tensor_constant(ep, bound)
+            assert value is not None
+            self.assertEqual(value.dtype, torch.uint8)
+            self.assertEqual(value.item(), code)
+
+    def test_uint8_to_uint4_requantizes_with_same_scale_and_zero_point(self) -> None:
+        ep = _fold_fake_quant(
+            _TensorBoundClamp(
+                input_grid=(0.125, 7, 0, 255), output_grid=(0.125, 7, 0, 15)
+            ),
+            (torch.tensor([[-0.5, 0.0, 2.0]]),),
+        )
+        # Both bounds cover the UINT4 range, but the input still needs requantization.
+        self._legalize_twice(ep)
+        self.assertEqual(_clamp_nodes(ep), [])
+        [requantize] = ep.graph.output_node().all_input_nodes
+        self.assertEqual(
+            requantize.target,
+            torch.ops.quantized_decomposed.quantize_per_tensor.default,
+        )
+        self.assertEqual(requantize.args[1:], (0.125, 7, 0, 15, torch.uint8))
+        [source] = requantize.all_input_nodes
+        self.assertEqual(source.meta[QPARAM_KEY].dtype, "uint8")
+        self.assertEqual(requantize.meta[QPARAM_KEY].dtype, "uint4")
+
+    def test_invalid_uint4_domain_is_rejected(self) -> None:
+        # Subtests can reuse this graph because validation fails before any rewrite.
+        ep = _fold_fake_quant(_ScalarBoundClamp(), (torch.zeros(1, 2),))
+        [clamp] = _clamp_nodes(ep)
+        for scale, zp, axis, error, message in (
+            (0.25, -1, None, ValueError, r"outside \[0, 15\]"),
+            (0.25, 16, None, ValueError, r"outside \[0, 15\]"),
+            (0.0, 6, None, ValueError, "invalid scale"),
+            (0.25, 6, 0, NotYetSupportedError, "per-tensor"),
+        ):
+            with self.subTest(scale=scale, zero_point=zp, axis=axis):
+                clamp.meta[QPARAM_KEY] = QuantParam(
+                    dtype="uint4",
+                    scale=[scale],
+                    zero_point=[zp],
+                    quantized_dimension=axis,
+                )
+                with self.assertRaisesRegex(error, message):
+                    LegalizeQuantizedClamp().call(ep)
+
     def test_int16_bounds_share_output_domain_and_input_is_requantized(self) -> None:
         """Finite tensor bounds should become INT16 constants in the Clamp domain."""
         exported_program = _fold_fake_quant(
-            _TensorBoundClamp(),
+            _TensorBoundClamp(output_grid=(0.25, 0, -32768, 32767)),
             (torch.randn(2, 3),),
         )
 

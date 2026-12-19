@@ -374,10 +374,10 @@ also applies when the MX/affine option is disabled; the existing enabled pre-fol
 policies keep their order and downstream passes retain their restart behavior.
 
 `LegalizeQuantizedClamp` aligns the input and constant bounds to the Clamp
-output's per-tensor integer domain. It removes a full-range bound only when
-broadcasting it leaves the input shape unchanged. If both bounds disappear,
-the input requantization remains so that its rounding and saturation still
-apply before subsequent operations.
+output's per-tensor integer domain (`UINT4`, `UINT8`, or `INT16`). It removes a
+full-range bound only when broadcasting it leaves the input shape unchanged.
+If both bounds disappear, the input requantization remains so that its rounding
+and saturation still apply before subsequent operations.
 
 For both floating-point and quantized two-sided Clamps, the serializer emits
 `MAXIMUM(input, lower)` followed by `MINIMUM(result, upper)`. The intermediate
