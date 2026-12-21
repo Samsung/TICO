@@ -147,10 +147,20 @@ quantized = tq.convert(prepared)
 tico.convert_to_file(quantized, (samples[0],), "linear.circle")
 ```
 
-The [calibration runner](./tico/quantization/README.md#calibration-runner)
-can replay the same samples for observers that need multiple passes.
-`tq.convert` freezes the quantization parameters and returns a PyTorch module
-that simulates quantization. `tico.convert_to_file` serializes it.
+With the default single-step observers, `tq.prepare` enables collection.
+You can replace the `tq.calibrate(...)` call above with a forward loop.
+
+```python
+with torch.no_grad():
+    for sample in samples:
+        prepared(sample)
+```
+
+Use the [calibration runner](./tico/quantization/README.md#calibration-runner)
+for observers that need multiple passes over the same samples. A new runner
+call starts fresh collection for unlocked, unfrozen observers. In either
+workflow, `tq.convert` freezes the quantization parameters and returns a
+PyTorch module that simulates quantization. `tico.convert_to_file` serializes it.
 
 [GPTQ](./tico/quantization/algorithm/gptq/README.md) collects its own statistics.
 See the [quantization API](./tico/quantization/README.md) for PTQ configuration
