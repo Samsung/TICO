@@ -69,11 +69,15 @@ Hessian-preservation objective:
   token activations ``[1, -1]`` and ``[100, -100]`` both pool to ``0`` but
   contribute ``2`` and ``20000``.
 - Even with ideal clusters, replacing members by one representative yields
-  ``sum_c n_c * H_rep_c`` instead of the exact
-  ``sum_c (n_c * mu_c mu_c^T + S_c)``; the approximation error is dominated by
-  the within-cluster second-moment scatter ``S_c``, which mean-pooled features
-  do not control. The representative rules (medoid / nearest-to-centroid) also
-  pick by mean-space distance, not by Hessian mass.
+  ``sum_c n_c * H_rep_c`` instead of ``H = sum_c H_c``. The exact per-cluster
+  error is ``H_c - n_c * H_rep_c = sum_{i in c} (H_i - H_rep_c)``, and it has
+  two sources that mean-pooled features do not control: the representative's
+  deviation from the cluster members (including the rep-vs-centroid gap —
+  e.g. scalar cluster ``[100, 102]`` with ``100`` as representative has error
+  ``404`` but within-cluster scatter only ``2``) and the within-cluster
+  second-moment scatter. The representative rules (medoid /
+  nearest-to-centroid) also pick by mean-space distance, not by Hessian mass;
+  no dominance claim is made without experimental support.
 - The silhouette score in ``best_layer.py`` measures cluster separation in the
   clustering space; it is a heuristic for choosing the feature layer, **not** a
   proxy for Hessian approximation error or downstream quantization accuracy.
@@ -83,5 +87,13 @@ random subsampling, k-means selection without cluster weights, k-means with
 cluster-size weights (the default here), and second-moment-aware features
 (``pooling="rms"``), comparing the layer-wise relative Hessian error
 ``||H - H_hat||_F / ||H||_F``, downstream quantization accuracy, and
-end-to-end calibration time including feature collection. Until then this
-module is opt-in and nothing in the production pipeline consumes it.
+end-to-end calibration time including feature collection. The Hessian error
+comparison will be made at a common scale so that it isolates representative
+selection from sample-count reduction: unweighted and random subsets are
+rescaled by ``N / k`` (equivalently, every estimate is normalized by its
+total sample weight); without this, an unweighted ``k = 32`` of ``N = 128``
+subset shows a spurious 75% relative error even when all samples contribute
+identical Hessians. Mean- and RMS-pooled variants will use the identical
+cluster-size weighting scheme so the comparison isolates the pooling
+strategy. Until then this module is opt-in and nothing in the production
+pipeline consumes it.
