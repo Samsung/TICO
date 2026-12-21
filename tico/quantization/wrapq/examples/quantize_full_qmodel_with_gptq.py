@@ -36,10 +36,12 @@
 # =============================================================================
 
 import argparse
+import csv
 import math
 import os
 import sys
 import types
+from contextlib import contextmanager
 
 os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
 
@@ -83,6 +85,7 @@ from tico.quantization.config.spinquant import SpinQuantConfig
 from tico.quantization.evaluation.script.llm_tasks_eval import evaluate_llm_on_tasks
 from tico.quantization.wrapq.dtypes import DType
 from tico.quantization.wrapq.observers.affine_base import AffineObserverBase
+from tico.quantization.wrapq.observers.mx import MXObserver
 from tico.quantization.wrapq.qscheme import QScheme
 from tico.quantization.wrapq.utils.metrics import perplexity
 from tico.quantization.wrapq.wrappers.llama.export_adapters import (
@@ -127,6 +130,8 @@ HELLASWAG_CALIB_SPLIT = "train"
 # PIQA calibration dataset settings
 PIQA_DATASET_NAME = "chargoddard/piqa-train-10k"
 PIQA_CALIB_SPLIT = "train"
+
+ROUNDING_RULES = ("half_to_even", "half_away_from_zero")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -494,6 +499,22 @@ def build_parser() -> argparse.ArgumentParser:
         help="tasks to be evaluated using lm_eval, e.g. `winogrande,arc_easy,arc_challenge,openbookqa,mmlu_pro,ifeval,bbh`",
     )
     parser.add_argument(
+        "--calibration_rounding",
+        choices=ROUNDING_RULES,
+        help="Set affine and MX activation rounding for joint LlamaGPTQ layer re-forwards.",
+    )
+    parser.add_argument(
+        "--compare_rounding_ppl",
+        action="store_true",
+        help="Compare Wikitext-2 PPL for two activation rounding rules after PTQ.",
+    )
+    parser.add_argument(
+        "--rounding_stats",
+        type=pathlib.Path,
+        metavar="CSV",
+        help="Count affine and MX activation rounding differences during quantization and evaluation.",
+    )
+    parser.add_argument(
         "--eval_calib_ppl",
         action="store_true",
         help=(
@@ -760,7 +781,21 @@ def build_parser() -> argparse.ArgumentParser:
 
 def parse_args():
     parser = build_parser()
-    return parser.parse_args()
+    args = parser.parse_args()
+    if args.no_PTQ and (args.rounding_stats or args.compare_rounding_ppl):
+        parser.error("Activation rounding experiments require PTQ")
+    if args.calibration_rounding and (
+        not (args.llama_gptq or args.llama_gptq_sequential)
+        or args.no_PTQ
+        or args.no_GPTQ
+        or args.llama_gptq_no_ptq
+        or args.gptq_use_orig_model_inference
+    ):
+        parser.error(
+            "--calibration_rounding requires joint LlamaGPTQ + PTQ "
+            "with quantized layer re-forwards"
+        )
+    return args
 
 
 def print_cmd(args) -> None:
@@ -952,6 +987,55 @@ def clear_gptq_quantizers(model: torch.nn.Module) -> None:
         delattr(model, "quantizers")
     if hasattr(model, "wrapped") and hasattr(model.wrapped, "quantizers"):
         delattr(model.wrapped, "quantizers")
+
+
+def named_activation_observers(model: torch.nn.Module):
+    for name, obs in model.named_modules():
+        if not isinstance(obs, (AffineObserverBase, MXObserver)):
+            continue
+        if obs.name not in ("weight", "bias"):
+            yield name, obs
+
+
+@contextmanager
+def activation_rounding(model: torch.nn.Module, rule: Optional[str]):
+    if rule is None:
+        yield
+        return
+    previous = [
+        (obs, obs.rounding_override) for _, obs in named_activation_observers(model)
+    ]
+    if not previous:
+        raise ValueError("Rounding experiments require affine or MX activation observers.")
+    try:
+        for obs, _ in previous:
+            obs.rounding_override = rule
+        yield
+    finally:
+        for obs, original in previous:
+            obs.rounding_override = original
+
+
+def enable_rounding_stats(model: torch.nn.Module) -> None:
+    for _, obs in named_activation_observers(model):
+        obs.rounding_counts = torch.zeros(3, dtype=torch.long)
+
+
+def save_rounding_stats(model: torch.nn.Module, base: pathlib.Path, phase: str) -> None:
+    path = base.with_name(f"{base.stem}_{phase}.csv")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", newline="", encoding="utf-8") as stream:
+        writer = csv.writer(stream)
+        writer.writerow(["observer", "elements", "tie_pct", "mismatch_pct"])
+        for name, obs in named_activation_observers(model):
+            if obs.rounding_counts is None:
+                continue
+            total, ties, mismatches = obs.rounding_counts.tolist()
+            obs.rounding_counts = None
+            if total:
+                writer.writerow(
+                    [name, total, 100 * ties / total, 100 * mismatches / total]
+                )
 
 
 def print_minmax_values(model: torch.nn.Module) -> None:
@@ -3626,6 +3710,8 @@ def quantize_using_PTQ(q_m, calib_inputs, args):
         profile=args.profile,
     )
     q_m = prepare(q_m, qcfg)
+    if args.rounding_stats:
+        enable_rounding_stats(q_m)
 
     print("Calibrating PTQ observers…")
 
@@ -3723,6 +3809,8 @@ def quantize_using_PTQ_and_LlamaGPTQ(model, calib_inputs, args, sample_weights=N
         profile=args.profile,
     )
     q_m = prepare(model, qcfg)
+    if args.rounding_stats:
+        enable_rounding_stats(q_m)
 
     # Step 2: LlamaGPTQ prepare + calibration
     # Temporarily remove the PTQ quantizer attribute so that the second
@@ -3748,7 +3836,8 @@ def quantize_using_PTQ_and_LlamaGPTQ(model, calib_inputs, args, sample_weights=N
             q_m(inp.to(args.device))
 
     # Step 3: LlamaGPTQ convert (includes freeze_qparams per layer)
-    q_m = convert(q_m, inplace=True)
+    with activation_rounding(q_m, args.calibration_rounding):
+        q_m = convert(q_m, inplace=True)
     print_minmax_values(q_m)
     
     # Clean up GPTQ quantizers that are no longer needed
@@ -3835,13 +3924,33 @@ def evaluate(q_m, tokenizer, dataset_test, args, calib_inputs=None):
     """
     print("\nCalculating perplexities …")
     enc = tokenizer("\n\n".join(dataset_test["text"]), return_tensors="pt")
-    ppl_uint8 = perplexity(
-        q_m, enc, args.device, max_length=args.max_seq_len, stride=args.max_seq_len
-    )
 
-    print("\n┌── Wikitext-2 test perplexity ─────────────")
-    print(f"│ int16 : {ppl_uint8:8.2f}")
-    print("└───────────────────────────────────────────")
+    def test_ppl(phase: str = "inference") -> float:
+        if args.rounding_stats:
+            enable_rounding_stats(q_m)
+        ppl = perplexity(
+            q_m, enc, args.device, max_length=args.max_seq_len, stride=args.max_seq_len
+        )
+        if args.rounding_stats:
+            save_rounding_stats(q_m, args.rounding_stats, phase)
+        return ppl
+
+    if args.compare_rounding_ppl:
+        q_m.eval()
+        results = {}
+        for rule in ROUNDING_RULES:
+            with activation_rounding(q_m, rule):
+                print(f"Wikitext-2 activation rounding: {rule}")
+                results[rule] = test_ppl(f"inference_{rule}")
+                print(f"PPL {rule}: {results[rule]:.8f}")
+        baseline = results["half_to_even"]
+        delta = results["half_away_from_zero"] - baseline
+        print(f"PPL delta (away - even): {delta:+.8f} ({delta / baseline:+.6%})")
+    else:
+        ppl_uint8 = test_ppl()
+        print("\n┌── Wikitext-2 test perplexity ─────────────")
+        print(f"│ int16 : {ppl_uint8:8.2f}")
+        print("└───────────────────────────────────────────")
 
     if args.eval_calib_ppl and calib_inputs is not None:
         print("\nCalculating perplexity on calibration dataset …")
@@ -5493,6 +5602,8 @@ def main():
         model = apply_gptq(model, calib_inputs, args, sample_weights)
         q_m = quantize_using_PTQ(model, calib_inputs, args)
 
+    if args.rounding_stats:
+        save_rounding_stats(q_m, args.rounding_stats, "calibration")
     evaluate(q_m, tokenizer, dataset_test, args, calib_inputs)
     save_requested_artifacts(q_m, tokenizer, calib_inputs, args, sample_weights)
 

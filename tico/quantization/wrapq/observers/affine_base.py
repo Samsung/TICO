@@ -29,6 +29,8 @@ class AffineObserverBase(ObserverBase):
     max_val: torch.Tensor
     _cached_scale: torch.Tensor
     _cached_zp: torch.Tensor
+    rounding_counts: Optional[torch.Tensor] = None
+    rounding_override: Optional[str] = None
 
     def __init__(
         self,
@@ -143,6 +145,37 @@ class AffineObserverBase(ObserverBase):
         self._cached_scale, self._cached_zp = scale, zp
         return scale, zp
 
+    def _broadcast_qparams(
+        self, x: torch.Tensor, scale: torch.Tensor, zp: torch.Tensor
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        if self.channel_axis is not None:
+            shape = [1] * x.ndim
+            shape[self.channel_axis] = -1
+            scale, zp = scale.reshape(shape), zp.reshape(shape)
+        return scale, zp
+
+    @torch.no_grad()
+    def _count_rounding(
+        self, x: torch.Tensor, scale: torch.Tensor, zp: torch.Tensor
+    ) -> None:
+        scale, zp = self._broadcast_qparams(x, scale, zp)
+        # Compare both tie rules on the same quotient, before adding zero point.
+        scaled = (x if x.dtype == torch.float64 else x.float()) / scale
+        ties = scaled.frac().abs() == 0.5
+        # 2.5 -trunc> 2 -remainder> 0 (even)
+        # 3.5 -trunc> 3 -remainder> 1 (uneven)
+        mismatch = ties & (scaled.trunc().remainder(2) == 0)
+        # Outside the code range both neighbors clip to the same endpoint.
+        zp = zp.long()
+        mismatch &= scaled > self.dtype.qmin - zp
+        mismatch &= scaled < self.dtype.qmax - zp
+
+        assert self.rounding_counts is not None
+        self.rounding_counts = self.rounding_counts.to(x.device)
+        self.rounding_counts[0] += x.numel()
+        self.rounding_counts[1] += ties.sum()
+        self.rounding_counts[2] += mismatch.sum()
+
     def fake_quant(self, x: torch.Tensor) -> torch.Tensor:
         if not self.has_qparams:
             raise RuntimeError(
@@ -151,6 +184,32 @@ class AffineObserverBase(ObserverBase):
 
         scale = self._cached_scale.to(x.device)
         zp = self._cached_zp.to(x.device, dtype=torch.int)
+        if self.rounding_counts is not None:
+            self._count_rounding(x, scale, zp)
+
+        if self.rounding_override is not None:
+            scale, zp = self._broadcast_qparams(x, scale, zp)
+            dtype = torch.float64 if x.dtype == torch.float64 else torch.float32
+            scale = scale.to(dtype)
+            zp = zp.to(dtype)
+            scaled = x.to(dtype) / scale
+
+            if self.rounding_override == "half_to_even":
+                rounded = scaled.round()
+
+            elif self.rounding_override == "half_away_from_zero":
+                ties = scaled.frac().abs() == 0.5
+                away = scaled.trunc() + scaled.sign()
+                rounded = torch.where(ties, away, scaled.round())
+
+            else:
+                raise ValueError(
+                    f"Unknown rounding rule: {self.rounding_override!r}; "
+                    f"expected 'half_to_even' or 'half_away_from_zero'"
+                )
+
+            codes = (rounded + zp).clamp(self.dtype.qmin, self.dtype.qmax)
+            return (codes - zp) * scale
 
         orig_dtype = x.dtype
 
