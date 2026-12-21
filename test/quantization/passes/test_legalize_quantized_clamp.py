@@ -16,8 +16,13 @@
 
 import unittest
 
+import numpy as np
+import tico
 import torch
+from circle_schema import circle
 
+from tico.circle import CircleDocument
+from tico.circle.runtime import CircleReferenceRuntime, ExecutionMode
 from tico.passes import ops
 from tico.passes.decompose_fake_quantize import DecomposeFakeQuantize
 from tico.passes.remove_unused_placeholder import RemoveUnusedPlaceholder
@@ -171,6 +176,37 @@ class TestLegalizeQuantizedClamp(unittest.TestCase):
             assert value is not None
             self.assertEqual(value.dtype, torch.uint8)
             self.assertEqual(value.item(), code)
+
+    def test_uint4_clamp_circle_export(self) -> None:
+        module = _TensorBoundClamp(output_grid=(0.25, 6, 0, 15)).eval()
+        x = torch.tensor([[-2.0, -0.5, 0.0, 0.75, 2.0]])
+        expected = module(x).numpy()
+        converted = tico.convert(module, (x,))
+        document = CircleDocument.from_bytes(converted.circle_binary)
+        document.verify(raise_on_error=True)
+        runtime = CircleReferenceRuntime(document)
+        program = runtime.program
+
+        quantize, *comparisons = program.operators
+        self.assertEqual(quantize.name, "QUANTIZE")
+        self.assertCountEqual([op.name for op in comparisons], ["MINIMUM", "MAXIMUM"])
+        for tensor in program.tensors:
+            if tensor.index in program.inputs:
+                self.assertEqual(tensor.tensor_type, circle.TensorType.TensorType.INT16)
+                continue
+            self.assertEqual(tensor.tensor_type, circle.TensorType.TensorType.UINT4)
+            self.assertEqual(tensor.dtype, np.dtype(np.uint8))
+            assert tensor.quantization is not None
+            self.assertEqual(tensor.quantization.scale, (0.25,))
+            self.assertEqual(tensor.quantization.zero_point, (6,))
+        for op in comparisons:
+            bound = program.tensor(op.inputs[1])
+            np.testing.assert_array_equal(
+                bound.constant, 1 if op.name == "MAXIMUM" else 13
+            )
+
+        result = runtime.run((x.numpy(),), mode=ExecutionMode.FAKE_QUANTIZE)
+        np.testing.assert_array_equal(result.outputs[0], expected)
 
     def test_uint8_to_uint4_requantizes_with_same_scale_and_zero_point(self) -> None:
         ep = _fold_fake_quant(
