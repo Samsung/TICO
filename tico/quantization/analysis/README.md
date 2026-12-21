@@ -1,9 +1,10 @@
 # Quantization analysis
 
-`TICO.quantization.analysis` contains model-independent tools for measuring
-post-training quantization error. It operates on prepared and calibrated WrapQ
-models and does not own model loading, calibration datasets, task metrics, or
-backend export.
+`tico.quantization.analysis` measures post-training quantization error.
+For ablation and sensitivity, keep a separate floating-point reference and
+pass the WrapQ model returned by `tico.quantization.convert()` after calibration.
+In calibration mode the wrappers still compute in floating point, so every
+profile can report zero error even when fake-quantization switches change.
 
 ## Standard ablation profiles
 
@@ -26,6 +27,11 @@ logical quantization roles.
 Comparing E with D isolates the effect of the selected output domains after
 parameters and internal activations are already quantized.
 
+This example assumes a single tensor output and a converted model whose
+output observer belongs to `model.output_head.wrapped`. Inspect
+`iter_quantization_sites(quantized_model)` from `tico.quantization.wrapq.control`
+to find the actual owner paths on your model.
+
 ```python
 from tico.quantization.analysis import (
     QuantizationAblation,
@@ -36,14 +42,14 @@ from tico.quantization.analysis import (
 
 boundaries = QuantizationBoundaries(
     outputs=(
-        SiteSelector.module_paths("model.output_head")
+        SiteSelector.module_paths("model.output_head.wrapped")
         & SiteSelector.observer_names("act_out")
     )
 )
 
 report = QuantizationAblation(
     float_model,
-    calibrated_quantized_model,
+    quantized_model,
     boundaries=boundaries,
     output_adapter=make_output_adapter(("logits",)),
 ).run(evaluation_samples)
@@ -85,12 +91,21 @@ keeps final-output domains floating point while leave-one-float analysis ranks
 internal groups:
 
 ```python
+from tico.quantization.analysis import (
+    QuantizationGroup,
+    QuantizationProfile,
+    QuantizationSensitivity,
+    SensitivityMode,
+)
+
+groups = [QuantizationGroup("weights", SiteSelector.observer_names("weight"))]
 baseline_selector = boundaries.selector_for(
     QuantizationProfile.INTERNAL_FULL
 )
 baseline, results = QuantizationSensitivity(
     float_model,
-    calibrated_quantized_model,
+    quantized_model,
+    output_adapter=make_output_adapter(("logits",)),
 ).run(
     evaluation_samples,
     groups,

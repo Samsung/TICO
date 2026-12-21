@@ -37,7 +37,9 @@ print("Evaluation results:", results)
 
 `circle_model` must be a `CircleModel`, not a file path. You can also pass the object
 returned by `tico.convert()`. Supply `input_data` when the model requires specific
-input values or dtypes, such as integer token IDs.
+input values or dtypes. Pass integer token IDs as a `torch.Tensor` with the
+required dtype. The current NumPy input conversion casts integer arrays to
+floating point.
 
 `evaluate()` computes the built-in `diff`, `max_abs_diff`, `peir`, and `mse` metrics
 plus any `custom_metrics`; it does not accept a `metrics` argument. Each custom metric
@@ -46,12 +48,15 @@ not duplicate built-in names. In `mode="return"`, each metric maps to a list con
 one value per output tensor. See the function docstring for the remaining parameters.
 
 `BACKEND.CIRCLE` executes the quantized Circle model with TICO's reference runtime in
-`ExecutionMode.FAKE_QUANTIZE` (see `tico/circle/README.md`, "Reference runtime"). This
-reproduces the semantics of the former `onecc quantize --fake_quantize` evaluation
-without any ONE installation: weights are dequantized, operators compute in FLOAT32,
-and each quantized activation is rounded to its serialized grid. It measures the
-quantization error of the exported parameters and is not a bit-exact emulation of an
-integer backend; use `BACKEND.TRIV24` for backend-exact results.
+[`ExecutionMode.FAKE_QUANTIZE`](../../circle/README.md#quantized-models).
+The runtime dequantizes weights and rounds quantized arithmetic outputs to
+their serialized grids. Value-preserving operations such as `GATHER` pass
+values through without an extra rounding step. This estimates numerical error.
+Bit-exact validation requires the target backend.
+
+`BACKEND.TRIV24` requires the separately installed `triv24-compile` and
+`triv24-ssinfer` tools. Its executor currently reads output files as `uint8`.
+Check that the output format matches before interpreting the results.
 
 ### Adding a New Backend
 

@@ -13,6 +13,7 @@ for installation highlights and a minimal example.
 | [Getting Started](./getting_started.md) | TICO users | Install TICO, convert PyTorch modules or `.pt2` files, configure conversion, run Circle models, and inspect artifacts. |
 | [Large Circle export](./large_circle_export.md) | Users and contributors | Choose file or bytes APIs, understand appended buffers and memory ownership, and validate large artifacts. |
 | [CPU token embedding](./cpu_token_embedding.md) | Quantization and runtime developers | Select explicit embedding quantization boundaries and understand CPU lookup execution. |
+| [SDPA custom operator](./sdpa.md) | Export and runtime developers | Check attention operands, mask semantics, and supported quantization boundaries. |
 | [System Design](./design.md) | Contributors | Understand the actual `main`-branch conversion pipeline, package boundaries, pass execution, serialization, runtime behavior, and extension points. |
 | [Development Guide](./development.md) | Contributors | Set up a source checkout, select a Torch build, run tests and model tests, format code, collect coverage, and understand PR CI. |
 | [PyTorch Version Policy](./torch_version_policy.md) | Users and contributors | Understand package installation, legacy installable families, the qualified stable window, candidates, CI tiers, and promotion rules. |
@@ -31,6 +32,9 @@ The following subsystem documents are maintained next to their implementation:
   implementations.
 - [WrapQ](../tico/quantization/wrapq/README.md): wrapper, observer, fake-quant, and PTQ
   infrastructure.
+- [Quantization analysis](../tico/quantization/analysis/README.md) and
+  [numerical evaluation](../tico/quantization/evaluation/README.md): isolate
+  quantization error and compare model outputs.
 - [Quantization recipes](../tico/quantization/recipes/README.md): model adapters,
   algorithm stages, calibration, evaluation, export, and debug workflows.
 - [Quantization examples](../tico/quantization/examples/README.md): config-driven CLI

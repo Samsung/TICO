@@ -130,7 +130,7 @@ Gemma4 specific fields:
 | `quantize_text_layers` | `True` | Quantize the text decoder layers. |
 | `quantize_lm_head` | `False` | Quantize the output head. |
 | `move_cache_to_cpu` | `False` | Store cached calibration inputs on CPU to reduce GPU memory pressure. |
-| `cache_dtype` | `None` | Optional dtype for cached floating-point tensors (e.g. `torch.float16`). |
+| `cache_dtype` | `None` | Optional cast for floating-point inputs when `move_cache_to_cpu=True` (e.g. `torch.float16`). |
 | `vision_tower_attr` … `lm_head_attr` | HF defaults | Dotted attribute paths used to locate the model components. Override these if the model structure differs. |
 
 `validate()` enforces stage-switch consistency: sub-stage switches require
@@ -138,6 +138,9 @@ their master switch (e.g. `quantize_vision_blocks=True` requires
 `quantize_vision=True`), and at least one stage must be enabled.
 
 ### How to use Gemma4GPTQQuantizer
+
+Supply `calibration_conversations` as an iterable of chat message lists accepted
+by the processor. Include image or video inputs to exercise vision stages.
 
 ```python
 import torch
@@ -177,7 +180,11 @@ convert(model, inplace=True)
 print(model.quantizers.keys())
 ```
 
-Text-only quantization (for `Gemma4ForCausalLM`):
+To quantize only the text decoder of the **multimodal model above**, disable
+the vision stages and keep the default component paths. Conversion
+[resolves the vision tower](./utils.py) before applying the stage switches.
+A standalone `Gemma4ForCausalLM` lacks those components and is unsupported by
+this quantizer.
 
 ```python
 config = Gemma4GPTQConfig(
@@ -186,9 +193,6 @@ config = Gemma4GPTQConfig(
     quantize_vision_blocks=False,
     quantize_vision_pooler=False,
     quantize_multimodal_embedder=False,
-    language_model_attr="model",
-    text_layers_attr="model.layers",
-    lm_head_attr="lm_head",
 )
 ```
 
@@ -199,16 +203,16 @@ config = Gemma4GPTQConfig(
     weight_bits=4,
     weight_bits_overrides={
         "input_proj": 8,  # suffix match
-        "lm_head": 8,
     },
 )
 ```
 
 ### Memory notes
 
-- `prepare()` caches **raw model inputs** for every calibration batch; vision
-  batches are cached twice (global + vision cache). Use `move_cache_to_cpu=True`
-  and optionally `cache_dtype=torch.float16` to bound GPU/host memory.
+- Each call to the prepared model caches **raw model inputs**. Vision batches
+  enter both the global and vision caches. Use `move_cache_to_cpu=True` to save
+  GPU memory and optionally `cache_dtype=torch.float16` to reduce CPU storage.
+  Cache size still grows with the number and size of batches.
 - The text-layer entry capture (hidden states, packed per-layer inputs, and
   attention masks for every batch) follows the same `move_cache_to_cpu` and
   `cache_dtype` settings; it is the largest cache for E4B-sized models.

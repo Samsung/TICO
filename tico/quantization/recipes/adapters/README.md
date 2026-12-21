@@ -27,6 +27,8 @@ class ModelAdapter(ABC):
     evaluation_target_requirements: Mapping[str, str]
 
     def validate_evaluation_config(self, cfg: Mapping[str, Any]) -> None: ...
+    def requires_calibration_inputs(self, cfg: Mapping[str, Any]) -> bool: ...
+    def get_calibration_contract(self, ctx: RecipeContext) -> Mapping[str, Any] | None: ...
     def get_gptq_config_class(self) -> type[BaseConfig] | None: ...  # optional hook
     def build_quant_target_context(self, model) -> QuantTargetResolverContext | None: ...  # optional hook
     def load_model(self, ctx: RecipeContext) -> RecipeContext: ...
@@ -207,11 +209,7 @@ Edit `recipes/adapters/__init__.py`:
 ```python
 from tico.quantization.recipes.adapters.gemma import GemmaAdapter
 
-_ADAPTERS = {
-    "llama": LlamaAdapter(),
-    "qwen3_vl": Qwen3VLAdapter(),
-    "gemma": GemmaAdapter(),
-}
+_ADAPTERS["gemma"] = GemmaAdapter()
 ```
 
 ### 3. Add config presets
@@ -348,12 +346,14 @@ Keep these rules:
 - Keep generic algorithm state in stages.
 - Fail early if required model metadata is missing.
 
-Example:
+This simplified LLaMA example uses the only model type currently supported
+by `build_llm_ptq_config`. For a new family, implement a matching PTQ config
+builder or extend the existing builder first.
 
 ```python
 def build_ptq_config(self, ctx, stage_cfg):
     return build_llm_ptq_config(
-        model_type="gemma",
+        model_type="llama",
         num_hidden_layers=len(ctx.model.model.layers),
         activation=quant_spec_from_config(stage_cfg.get("activation", "int16")),
         linear_weight=quant_spec_from_config(stage_cfg.get("linear_weight")),

@@ -64,12 +64,14 @@ for the separate evaluation policy.
 ```text
 recipes/export/
 ├── README.md
-├── checkpoint.py     # torch checkpoint saving
-├── circle.py         # full-model and shared single-stage Circle export helpers
-├── gemma4.py         # static Gemma4 vision/text staged Circle export
-├── llama.py          # staged LLaMA Circle export
-├── llama_bundle.py   # versioned LLaMA bundle manifest and frozen host context
-└── qwen3_vl.py       # fixed-grid Qwen3-VL staged Circle export
+├── checkpoint.py            # torch checkpoint saving
+├── circle.py                # full-model and shared single-stage Circle export helpers
+├── gemma4.py                # static Gemma4 vision/text staged Circle export
+├── gemma4_assistant.py      # Gemma4 assistant core and sparse head artifacts
+├── gemma4_text_pipeline.py  # saved Gemma4 decoder stages
+├── llama.py                 # staged LLaMA Circle export
+├── llama_bundle.py          # versioned LLaMA bundle manifest and frozen host context
+└── qwen3_vl.py              # fixed-grid Qwen3-VL staged Circle export
 ```
 
 Additional files can be added for per-layer export, ONNX-like formats, debug

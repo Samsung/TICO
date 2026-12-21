@@ -29,8 +29,9 @@ Qwen3-VL breaks those assumptions:
 
 1. **`prepare(model, config)`** — replaces `model.forward` with a wrapper that
    caches the *raw* model inputs (args/kwargs) and returns `None` without running
-   the model. Batches containing `pixel_values` / `pixel_values_videos` are
-   additionally stored in a separate vision cache.
+   the model. Pass `pixel_values` or `pixel_values_videos` by keyword.
+   The recorder uses these keyword arguments to identify batches for the
+   separate vision cache. Positional inputs alone skip vision collection.
 2. **Calibration** — you call `model(...)` on your calibration batches (both
    vision-language and text-only). Nothing is executed; inputs are only recorded.
 3. **`convert(model)`** — restores the original forward, resolves the Qwen3-VL
@@ -83,7 +84,7 @@ Qwen3-VL specific fields:
 | `quantize_text_layers` | `True` | Quantize the text decoder layers. |
 | `quantize_lm_head` | `False` | Quantize the output head (see the tied-embedding caveat in the base README). |
 | `move_cache_to_cpu` | `False` | Store cached calibration inputs on CPU to reduce GPU memory pressure. |
-| `cache_dtype` | `None` | Optional dtype for cached floating-point tensors (e.g. `torch.float16`). |
+| `cache_dtype` | `None` | Optional cast for floating-point inputs when `move_cache_to_cpu=True` (e.g. `torch.float16`). |
 | `percdamp_mode` | `"static"` | `"static"` preserves the configured `percdamp`; `"auto"` derives a per-layer starting damping from stage type, calibration volume, effective observations, and Hessian diagonal spread. |
 | `auto_percdamp_min` | `0.002` | Lower bound for auto-selected per-layer damping. |
 | `auto_percdamp_max` | `0.08` | Upper bound for the auto-selected starting damping. |
@@ -182,6 +183,9 @@ for YAML stage configuration.
 
 ### How to use Qwen3VLGPTQQuantizer
 
+Supply `calibration_conversations` as an iterable of chat message lists accepted
+by the processor. Include image or video inputs to exercise vision stages.
+
 ```python
 import torch
 from transformers import AutoProcessor, Qwen3VLForConditionalGeneration
@@ -220,7 +224,8 @@ convert(model, inplace=True)
 print(model.quantizers.keys())
 ```
 
-Vision-only or text-only quantization:
+To quantize only the text decoder of the multimodal model above, disable the
+vision stages. Conversion still requires the vision modules to be present.
 
 ```python
 # Text decoder only
@@ -240,16 +245,16 @@ config = Qwen3VLGPTQConfig(
     weight_bits=4,
     weight_bits_overrides={
         "patch_embed.proj": 8,  # suffix match
-        "lm_head": 8,
     },
 )
 ```
 
 ### Memory notes
 
-- `prepare()` caches **raw model inputs** for every calibration batch; vision
-  batches are cached twice (global + vision cache). Use `move_cache_to_cpu=True`
-  and optionally `cache_dtype=torch.float16` to bound GPU/host memory.
+- Each call to the prepared model caches **raw model inputs**. Vision batches
+  enter both the global and vision caches. Use `move_cache_to_cpu=True` to save
+  GPU memory and optionally `cache_dtype=torch.float16` to reduce CPU storage.
+  Cache size still grows with the number and size of batches.
 - Raw-replay stages (`patch_embed`, `merger`, `deepstack_mergers`, `lm_head`) run
   a full model forward per cached batch, so their cost scales with calibration set
   size. Blocks/layers use cached stage-entry inputs and only re-run the stage

@@ -2,201 +2,167 @@
 
 ## Scope
 
-These instructions apply to the entire repository.
+These instructions apply to the entire repository. Read the nearest applicable
+`AGENTS.md` for every path you change, including tests. More specific instructions
+may add to or override these rules within their subtree.
 
-A more specific `AGENTS.md` in a subdirectory may add to or override these rules for
-that subsystem.
-
-## Project purpose
-
-TICO converts PyTorch modules and `torch.export.ExportedProgram` graphs into Circle
-models. It also provides Circle artifact tooling and post-training quantization
-workflows for neural networks, LLMs, and VLMs.
+TICO converts PyTorch modules and exported programs into Circle models. It also
+provides a reference runtime, tools for serialized graphs, and quantization recipes
+for neural networks, LLMs, and VLMs.
 
 ## Read before editing
 
-Read only the documents relevant to the requested change:
+Choose the relevant guides for the affected paths.
 
-- Development, testing, and formatting: `docs/development.md`
-- Torch support tiers, installation, and CI matrices: `docs/torch_version_policy.md`
-- Conversion architecture, pass ordering, and graph invariants: `docs/design.md`
-- Functional and non-functional requirements: `docs/requirements.md`
-- Circle inspection, verification, extraction, optimization, and reference execution:
-  `tico/circle/README.md` and `tico/circle/AGENTS.md`
-- Large Circle serialization, buffer ownership, and memory limits:
-  `docs/large_circle_export.md`
-- Quantization architecture: `tico/quantization/README.md`
-- Quantization recipe responsibilities and import rules:
-  `tico/quantization/recipes/README.md`
+| Area | Local instructions | Start with |
+|---|---|---|
+| PyTorch graph passes | [tico/passes/AGENTS.md](tico/passes/AGENTS.md) | [Pipeline](docs/design.md#5-conversion-pipeline) and [graph invariants](docs/design.md#6-pass-manager-and-graph-invariants) |
+| Circle documents, passes and execution | [tico/circle/AGENTS.md](tico/circle/AGENTS.md) | [Circle tools and runtime](tico/circle/README.md) |
+| Quantization and recipes | [tico/quantization/AGENTS.md](tico/quantization/AGENTS.md) | [Public API](tico/quantization/README.md), [WrapQ](tico/quantization/wrapq/README.md), [recipe boundaries](tico/quantization/recipes/README.md) |
+| Tests and fixtures | [test/AGENTS.md](test/AGENTS.md) | [Test harness](test/README.md), [correctness criteria](docs/system_test.md) |
 
-Do not duplicate those documents in this file, implementation comments, or new README
-files. Link to the source of truth instead.
+For public behavior, check [Getting Started](docs/getting_started.md) and
+[requirements](docs/requirements.md) against the implementation. Use the
+[documentation map](docs/README.md#documentation-ownership) to update the owning
+guide. Keep entry points short and link to detailed contracts. Avoid copying
+version tables, model dimensions, test counts, or CI logs into other guides.
 
 ## Change routing
 
-Use the narrowest subsystem that owns the requested behavior.
+Find the narrowest owner and inspect a nearby implementation and test before
+adding a module, script, or abstraction. For graph changes, first identify whether
+the code operates on PyTorch IR, quantization metadata, or a Circle document.
 
-| Change type | Primary location |
+| Change | Primary location |
 |---|---|
-| ExportedProgram graph legalization or optimization | `tico/passes/` |
-| ATen or Circle operator conversion | `tico/ops/`, `tico/serialize/` |
-| Circle inspection, verification, extraction, or optimization | `tico/circle/` |
-| Circle reference execution and kernels | `tico/circle/runtime/` |
-| Runtime selection and optional backend adapters | `tico/interpreter/` |
-| Shared Circle binary packing and appended payloads | `tico/serialize/circle_binary.py` |
-| Circle document loading and saving | `tico/circle/io.py` |
-| Quantization algorithm | `tico/quantization/algorithm/` |
-| Quantization configuration | `tico/quantization/config/` |
-| Generic quantization infrastructure | `tico/quantization/wrapq/` |
-| Model-family-specific quantization behavior | `tico/quantization/recipes/adapters/` |
-| Algorithm pipeline behavior | `tico/quantization/recipes/stages/` |
-| Calibration, evaluation, export, or debug helper | Matching package under `tico/quantization/recipes/` |
-| Out-of-tree recipe activation and adapter registration | `tico/quantization/recipes/extensions.py`, `tico/quantization/recipes/adapters/` |
-| CLI workflow combination | `tico/quantization/examples/configs/` |
-| Torch version selection and CI matrix policy | `tico/utils/compat/torch_version_policy.py` |
-| Tests | Corresponding directory under `test/` |
+| Public conversion, pass ordering, compile options | `tico/__init__.py`, `tico/utils/convert.py`, `tico/config/` |
+| PyTorch graph legalization and optimization | `tico/passes/` |
+| Conversion-time quantization rewrites, folding and qparam propagation | `tico/quantization/passes/` |
+| Operator definitions and Circle serializer visitors | `tico/ops/`, `tico/utils/register_custom_op.py`, `tico/serialize/operators/` |
+| Binary packing and document I/O | `tico/serialize/circle_binary.py`, `tico/circle/io.py` |
+| Serialized graph inspection, extraction and optimization | `tico/circle/`, including `operations/` and `passes/` |
+| Circle kernels and execution | `tico/circle/runtime/` |
+| Callable model, runtime selection and external backends | `tico/utils/model.py`, `tico/interpreter/` |
+| Quantization API and registration | `tico/quantization/public_interface.py`, `tico/quantization/quantizer_registry.py` |
+| Quantization algorithms and policies | `tico/quantization/algorithm/`, `tico/quantization/config/` |
+| Wrappers, observers, calibration and frozen state | `tico/quantization/wrapq/` |
+| Recipe CLI and YAML presets | `tico/quantization/examples/`, `tico/quantization/examples/configs/` |
+| Torch support and CI matrices | `tico/utils/compat/torch_version_policy.py` and the [version policy](docs/torch_version_policy.md) |
 
-Before creating a new module, script, or abstraction, inspect nearby implementations
-and confirm that an existing owner cannot be extended cleanly.
+Within `tico/quantization/recipes/`, use `adapters/` for model-family behavior,
+`stages/` for algorithm orchestration, and `extensions.py` for explicit extension
+loading. Share helpers through `data/`, `evaluation/`, `export/`, and `debug/`.
+Saved LLaMA bundle generation and cache updates belong in `runtime/`. Keep
+workflow combinations in YAML and follow the [import rules](tico/quantization/recipes/README.md#import-rules).
 
 ## Global implementation rules
 
-- Make the smallest coherent change that solves the requested problem.
-- Do not refactor unrelated code unless the requested change requires it.
-- Preserve public APIs and default behavior unless the task explicitly changes them.
-- Preserve the graph invariants and pipeline boundaries documented in
-  `docs/design.md`.
-- Keep generic passes and generic quantization stages model-agnostic.
-- Put model-family-specific behavior in adapters, wrappers, registrations, or
-  configuration instead of generic infrastructure.
-- Follow existing naming, typing, error-handling, and file-layout conventions in the
-  nearest comparable implementation.
-- Do not add a production dependency without an explicit requirement and a clear
-  justification.
-- Resolve supported Torch families and CI matrices through the central version
-  policy, and keep nightly pins in the existing `infra/dependency/` files. Do not
-  duplicate version pins or support tiers in workflows or agent guides.
-- Do not modify vendored or submodule content unless the task explicitly targets it.
-- Do not silently catch conversion, export, verification, or quantization failures.
-- Do not introduce a semantically different fallback merely to avoid an exception.
-- Do not weaken an assertion, broaden a skip, or increase a numerical tolerance merely
-  to make a failing test pass.
-- Update tests and user-facing documentation when observable behavior changes.
+- Make the smallest coherent change and avoid unrelated refactoring. Preserve
+  public APIs and defaults unless the task changes them. Follow nearby naming,
+  typing, error handling, and layout.
+- Keep generic passes and stages model-agnostic. Use adapters, wrappers, explicit
+  registrations, or configuration for model-family behavior. Keep CLIs thin.
+- Add production dependencies only for an explicit, justified requirement. Keep
+  nightly pins in `infra/dependency/` and derive CI matrices from the central policy.
+- Leave vendored and submodule content alone unless explicitly in scope.
+- Surface conversion, export, verification, and quantization failures. Never change
+  semantics through a silent fallback or hide failures by weakening assertions,
+  increasing tolerances, or broadening skips.
+- Update tests and the owning documentation when observable behavior changes.
 - Never commit checkpoints, generated `.circle` or `.pt2` artifacts, graph dumps,
   credentials, tokens, or user-specific absolute paths.
 
-## Runtime and serialization contracts
+## Conversion and runtime contracts
 
-- The built-in `reference` runtime is the default. Do not reintroduce ONE/ONERT
-  dependencies into default conversion, execution, testing, or quantization evaluation.
-  External runtimes require explicit selection, never installation-based discovery or
-  silent fallback after a reference-runtime failure.
-- Keep structural verification, reference numerical parity, and target-backend
-  validation distinct. `CircleDocument.verify()` is not a numerical or backend check;
-  fake-quantize reference execution is not bit-exact integer-backend validation.
-- Use the shared `tico/serialize/circle_binary.py` serializer for conversion and
-  document repacking. Preserve complete-`bytes` return contracts; do not introduce
-  model-specific packing paths or silently replace bytes with paths or lazy objects.
-- Preserve the configured Circle optimization behavior, including default O1, for
-  large exports. Only the documented size-limit condition selects appended storage;
-  schema errors, invalid values, and `MemoryError` must not trigger a format fallback.
-- Review constant ownership and peak memory when changing serialization or artifact
-  transformations. Avoid unnecessary whole-model or payload copies, and do not describe
-  the current in-memory implementation as streaming or out-of-core.
+- Preserve graph signatures, state bindings, metadata, and output order. Run
+  explicit quantize/dequantize rewrites before folding and make scheduling changes
+  visible in the owning pipeline. Circle O1 operates on the Circle graph and is
+  enabled by default for both in-memory and direct file conversion.
+- Use the shared serializer for conversion and repacking. Preserve complete
+  `bytes` in `CircleModel.circle_binary` and all bytes-returning APIs.
+  Direct file conversion APIs return `None` and replace the destination atomically
+  on success. Preserve the existing file on failure.
+  Follow [large Circle export](docs/large_circle_export.md) for layout budgets,
+  payload ownership, and memory limits. Only documented size conditions select
+  appended storage. Propagate schema errors, invalid values, and `MemoryError`.
+  Review peak memory and avoid whole-model copies when changing payload ownership.
+- Keep `reference` as the default runtime. ONE and ONERT require explicit selection.
+  Never probe installed backends for a fallback. Keep conversion, tests and default
+  evaluation independent of external runtimes.
+- Report structural verification, reference output parity, and actual backend
+  validation separately. Fake-quantized execution alone cannot establish bit-exact
+  integer behavior. Check both the serializer and the runtime against the operator
+  contract when changing a custom op such as [SDPA](docs/sdpa.md).
+
+## Quantization and staged export
+
+- The [WrapQ calibration runner](tico/quantization/README.md#calibration-runner)
+  collects statistics. For PTQ, `tico.quantization.convert` freezes qparams and
+  returns a PyTorch module. `tico.convert` exports a Circle model. Keep GPTQ
+  collection separate and preserve locked grids on transfer to PTQ.
+- For replayed calibration, reproduce inputs and order and reset sample-local
+  state such as KV caches. Preserve [dataset roles and provenance](tico/quantization/recipes/data/README.md).
+  Keep calibration length, eager evaluation context, and static export capacity
+  independent.
+- Review [stage boundaries](tico/quantization/recipes/export/README.md) across the
+  wrapper, adapter, exporter, manifest, and consuming runtime. Test connected stages
+  with the intended I/O order, shapes, dtypes, frozen qparams, and cache updates.
+  Use the family guide for profile-specific details. Keep host artifact selection
+  separate from Circle buffer layout.
 
 ## Validation workflow
 
-Start with the narrowest relevant validation and expand only as needed.
+Use an existing configured environment when available. In a fresh virtual
+environment, run `./ccex install` before `./ccex configure`. The latter sets up
+both test and style tools. `./ccex configure test` alone needs Torch installed
+already. See the [development guide](docs/development.md) for alternatives.
 
-For a fresh development environment, activate a virtual environment and install TICO
-and Torch before configuring test dependencies:
-
-```bash
-./ccex install
-./ccex configure test
-./ccex configure format
-```
-
-`configure test` validates an installed Torch and installs matching test dependencies;
-it does not install TICO or Torch. Do not reinstall an already configured environment
-for every change. See `docs/development.md` for installation options.
-
-For day-to-day validation:
+Start with a relevant keyword. Check that the selection includes the intended
+tests. For example, only the second command below executes tests.
 
 ```bash
-# Closest unit or integration tests
-./ccex test -k <relevant-keyword>
-
-# Apply repository formatting
-./ccex format
-
-# Verify formatting without applying patches
-./ccex format --no-apply-patches
+./ccex test -k SimpleAdd --list-tests
+./ccex test -k SimpleAdd
 ```
 
-Run the full non-model test suite for cross-cutting changes:
-
-```bash
-./ccex test
-```
-
-Run model tests only when the change affects that model family or cannot be covered by
-small synthetic tests:
-
-```bash
-./ccex test -m <model-name-or-pattern>
-```
-
-Do not claim that an unexecuted test passed. In the final report, list exactly which
-commands were run, their outcomes, and any validation that was not run.
+- Expand to the owning subsystem and run `./ccex test` for cross-cutting changes.
+  To [reproduce a CI shard](docs/development.md#inspect-assignments-and-reproduce-a-shard),
+  match its environment, selection, zero-based index and count. Adding a keyword
+  changes the partition.
+- Prefer deterministic CPU fixtures. Run model tests such as
+  `./ccex test -m "Llama*"` separately when model behavior changes or synthetic
+  tests cannot cover it. Check model-specific dependencies first.
+- For Python changes, `./ccex format --no-apply-patches` checks formatting and
+  static analysis. `./ccex format` can edit files across the checkout. Inspect
+  the diff for unrelated changes.
+- For documentation changes, run `git diff --check`, check relative links and
+  anchors, and exercise changed examples where feasible. The Python formatters
+  do not validate Markdown.
 
 ## Test expectations by area
 
-- `tico/passes/**`: add or update the matching tests under
-  `test/unit_test/passes/`.
-- `tico/ops/**` or `tico/serialize/**`: add unit coverage and an end-to-end module
-  conversion test when applicable.
-- `tico/circle/**`: add or update tests under `test/unit_test/circle/`; reference
-  kernels and execution contracts belong under its `runtime/` directory.
-- Default runtime selection or evaluation plumbing: also run
-  `test/unit_test/utils/test_runtime_independence.py`.
-- `tico/quantization/**`: normally add deterministic synthetic tests under the matching
-  `test/quantization/` directory for algorithms, WrapQ, recipes, configs, export, and
-  analysis. Extend `test/unit_test/quantization/` when that is the existing owner of
-  the behavior; do not relocate tests merely to match a generic category.
-- Public CLI or configuration behavior: update the corresponding README or
-  configuration reference.
-
-Prefer a small synthetic regression test over a remote model download whenever both
-cover the same behavior.
+| Area | Coverage |
+|---|---|
+| Graph passes | Use `test/unit_test/passes/` or `test/quantization/passes/`. Check a match and a close non-match, structure and numerical behavior. |
+| Operators and serialization | Pair focused unit tests with a conversion/parity case under `test/modules/` when applicable. Exercise default O1. The `.pt2` harness lives in `test/pt2_to_circle_test/`. |
+| Circle graphs and runtime | Use `test/unit_test/circle/` and its `runtime/` tests. For default execution or evaluation changes also run `./ccex test -k runtime_independence`. |
+| Quantization | Use the matching directory under `test/quantization/`. Extend `test/unit_test/quantization/` where it already owns the behavior. Check lifecycle, dtype, range, granularity, axis, and affected save/load paths. |
+| Recipes | Use `test/quantization/recipes/` and the [download-free CPU checks](tico/quantization/recipes/debug/README.md#download-free-cpu-recipe-validation) where applicable. Check public YAML and CLI changes against the [config reference](tico/quantization/examples/configs/README.md). |
 
 ## Review priorities
 
-When reviewing a change, prioritize behavioral correctness over formatting. Flag the
-following as defects:
-
-- A graph rewrite changes shape, dtype, layout, aliasing, state bindings, or output
-  semantics without targeted validation.
-- A pattern-based pass broadens its match conditions without a structurally similar
-  non-matching test.
-- A pass-order change is hidden inside an unrelated implementation change.
-- Quantization code changes qparam dtype, range, granularity, channel axis, or
-  lifecycle ordering without targeted tests.
-- Model-family-specific branches are added to a generic pass or generic recipe stage.
-- Unit tests require a remote model, internet access, credentials, or a GPU when a
-  synthetic CPU test can cover the behavior.
-- An exception is swallowed or an unsupported path silently changes semantics.
-- A test passes only because its tolerance or skip condition was made unnecessarily
-  permissive.
-
-Leave purely mechanical formatting decisions to the repository formatter and CI.
+Prioritize behavioral defects. Flag untested changes to shape, layout, aliasing,
+state bindings, output semantics, or quantization grids. Check for hidden changes
+in pass order, model-specific logic in generic code, and tests that rely on network
+access or accelerators when a small CPU case would suffice. Leave mechanical
+formatting to the repository formatter and CI.
 
 ## Commits and pull requests
 
 Only create commits, push branches, or open pull requests when explicitly requested.
 
-When creating a commit for a pull request, follow the repository DCO convention
-required by CI and include the required sign-off line in the commit body:
+When creating a commit for a pull request, include the following DCO sign-off
+line in the commit body as required by CI.
 
 ```text
 TICO-DCO-1.0-Signed-off-by: <NAME> <<EMAIL>>
@@ -207,10 +173,10 @@ or modify another contributor's changes unless explicitly requested.
 
 ## Definition of done
 
-A change is complete when:
-
 1. The implementation follows subsystem responsibility boundaries.
 2. Focused tests cover changed behavior and relevant failure or non-matching cases.
 3. Formatting checks pass for the modified files.
 4. Public behavior changes are documented.
-5. The final report states changed files, validation performed, and remaining risks.
+5. The final report lists changed files, exact validation commands and outcomes,
+   skipped or blocked checks, and remaining risks. Never report an unexecuted
+   test as passing.

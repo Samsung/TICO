@@ -1,8 +1,10 @@
 # AdaRound
 
-This package learns hard floor/ceil decisions for calibrated Conv2d weights while
-keeping weight scale, zero-point, bit width, granularity, channel axis, and all
-activation qparams fixed.
+`AdaRoundRunner` learns hard floor/ceil decisions for calibrated Conv2d weights
+while keeping the weight grid and all activation qparams fixed.
+[`JointAdaRoundRunner`](./joint_runner.py) also learns per-output-channel
+weight scales. It commits accepted scales back to the original observers and
+keeps the calibrated zero-points fixed.
 
 Reconstruction consumes committed observer snapshots. Learned-scale and discrete
 code proxies are temporary optimizer state and must be finalized into the original
@@ -25,8 +27,8 @@ quantized-prefix block cache
 ```
 
 Only `torch.nn.Conv2d` weights with affine per-output-channel qparams and
-`channel_axis=0` are supported. PReLU slopes, bias tensors, activation qparams, and
-weight scales/zero-points are not modified.
+`channel_axis=0` are supported. PReLU slopes, bias tensors and activation qparams
+remain unchanged.
 
 ## Full-integer Circle export
 

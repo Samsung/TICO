@@ -170,10 +170,24 @@ the FlatBuffer builder's inline packing cost in every mode; see
 
 ## Matmul observer scoring benchmark
 
-`benchmark_matmul_observer.py` compares the original PR6 scorer (loaded read-only
-from its Git commit) with the current scorer, using identical deterministic tensors,
+`benchmark_matmul_observer.py` compares the original matmul scorer with the
+current scorer, using identical deterministic tensors,
 affine candidates, chunk size, dtype and thread count. Every implementation/case
-runs in a fresh process. No model download or GPU is required:
+runs in a fresh process. No model download or GPU is required.
+
+The default comparison reads `mse_matmul.py` from commit `2c65940c` in
+[PR #1165](https://github.com/Samsung/TICO/pull/1165). This commit may
+be absent from a checkout of the merged branch. If needed,
+fetch the PR history before comparing both implementations.
+
+```bash
+git fetch https://github.com/Samsung/TICO.git refs/pull/1165/head
+git cat-file -e 2c65940c4a61a180133ed109ca288aeedb6bb86e:tico/quantization/wrapq/observers/mse_matmul.py
+```
+
+Use `--baseline-ref` to select another trusted, compatible revision. The
+benchmark executes the scorer from that revision. To time the current scorer
+alone, add `--implementations new` to the first command below.
 
 ```bash
 python3 -m test.performance.benchmark_matmul_observer \

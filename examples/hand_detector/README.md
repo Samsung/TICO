@@ -19,7 +19,7 @@ output-boundary selection.
 
 ## Model interface
 
-The exported model accepts one image tensor:
+The palm detector accepts one image tensor.
 
 ```text
 shape:  [1, 192, 192, 3]
@@ -41,10 +41,9 @@ internal layout transitions.
 
 ## Setup
 
-Build and install TICO first:
+Install TICO in an active virtual environment.
 
 ```bash
-./ccex build
 ./ccex install --cpu_only
 ```
 
@@ -91,10 +90,29 @@ python -m examples.hand_detector.convert \
 
 It exposes a `[1, 224, 224, 3]` NHWC input and four outputs: 63 image-space
 landmark values, a hand-presence score, a handedness score, and 63 world
-landmark values. Quantized export reuses the same command with
-`--weights`/`--spec` pointing at the landmark artifacts,
-`--calibration-pattern "landmark*.npy"`, and `--skip-verification` (the
-structural verifier encodes palm-detector operator counts).
+landmark values. For quantized export, supply representative 224×224 inputs
+and use separate output names to preserve the palm artifacts.
+
+```bash
+python -m examples.hand_detector.export quantized \
+  --spec examples/hand_detector/hand_landmark_spec.json \
+  --weights examples/hand_detector/hand_landmark_float.pt \
+  --calibration-dir /path/to/calibration_npy \
+  --calibration-pattern "landmark*.npy" \
+  --bits 16 --output-prefix hand_landmark \
+  --manifest-json examples/hand_detector/exported/hand_landmark_manifest.json \
+  --skip-verification
+```
+
+This landmark command skips the example verifier, which assumes palm-detector
+operator counts. The manifest currently records the palm input shape even for
+landmarks. Inspect the graph for the actual interface and verify its structure
+separately. Check numerical outputs against the landmark model before deployment.
+
+```bash
+tico-circle inspect examples/hand_detector/exported/hand_landmark_int16.circle --tensors
+tico-circle verify examples/hand_detector/exported/hand_landmark_int16.circle
+```
 
 `--hoist-head-means` swaps each head's `1x1 Conv -> spatial MEAN` chain into
 an algebraically equivalent shared `MEAN -> 1x1 Conv`: spatial mean commutes
@@ -118,13 +136,13 @@ The command verifies the NHWC input, layout optimization, and the two
 
 ### Quantized
 
-Use representative tensors produced by the same preprocessing path as runtime
-inputs:
+For the palm detector, use representative tensors produced by the same
+preprocessing path as runtime inputs. Start with INT16.
 
 ```bash
 python -m examples.hand_detector.export quantized \
   --calibration-dir /path/to/calibration_npy \
-  --bits 8 16
+  --bits 16
 ```
 
 The quantization policies are:
@@ -144,8 +162,9 @@ explicit `QUANTIZE` on each branch whose domain differs. For INT16 this
 compiles to the same NPU program as the earlier implicit rescale. The triv24
 compiler currently rejects a `UINT8 -> UINT8` `QUANTIZE`
 (`HLIncompatible: circle_ifm->dtype() == S16`), so the structural verifier
-reports that transition as unsupported and the UINT8 export cannot be
-compiled for that backend until the compiler accepts it.
+raises an error if the graph contains that transition. The default
+`--bits 8 16` verifies UINT8 first, so such a failure stops the command before
+INT16 export. Run `--bits 8` separately when checking UINT8 compatibility.
 
 ### NPU-friendly resize lowering
 
@@ -157,6 +176,8 @@ padding is expressed with slice/concat):
 python -m examples.hand_detector.export quantized \
   --calibration-dir /path/to/calibration_npy \
   --bits 16 \
+  --output-prefix hand_detector_tconv \
+  --manifest-json examples/hand_detector/exported/tconv_manifest.json \
   --resize-tconv
 ```
 
@@ -165,12 +186,15 @@ The interpolation weight is diagonal across channels, so
 independent channel groups joined by one `CONCATENATION`. The result is
 bit-identical while the dense constant weight shrinks by the group factor.
 
-Synthetic inputs are available only for smoke tests:
+Omitting `--calibration-dir` generates 192×192 inputs for palm-detector
+smoke tests only.
 
 ```bash
 python -m examples.hand_detector.export quantized \
   --synthetic-calibration-samples 32 \
-  --bits 8
+  --output-prefix hand_detector_smoke \
+  --manifest-json examples/hand_detector/exported/smoke_manifest.json \
+  --bits 16
 ```
 
 ## Quantization analysis
@@ -380,7 +404,8 @@ policy as the best candidate when all overrides are worse.
 
 ## Calibration and evaluation data
 
-Supported NumPy shapes are:
+The palm detector accepts the following NumPy layouts. For hand landmark
+export, use the same layouts with both spatial dimensions set to 224.
 
 ```text
 [192, 192, 3]
@@ -425,12 +450,12 @@ python -m examples.hand_detector.verify circle \
   examples/hand_detector/hand_detector_float.circle
 ```
 
-Verify a quantized Circle model:
+Verify the INT16 palm detector exported without `--resize-tconv`.
 
 ```bash
 python -m examples.hand_detector.verify quantized \
-  examples/hand_detector/exported/hand_detector_uint8.circle \
-  --bits 8
+  examples/hand_detector/exported/hand_detector_int16.circle \
+  --bits 16
 ```
 
 ## Internal support modules

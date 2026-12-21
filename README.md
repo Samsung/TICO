@@ -5,166 +5,197 @@
   </picture>
 </p>
 
-_TICO_ (**T**orch **I**R to **C**ircle [ONE](https://github.com/Samsung/ONE)) is a Python
-library that converts PyTorch modules into Circle models — a lightweight and efficient
-representation in ONE designed for optimized on-device neural network inference.
+**TICO** (Torch IR to Circle) converts PyTorch models to the Circle format used by
+[Samsung ONE](https://github.com/Samsung/ONE) for on-device inference.
+You can quantize a model before export, inspect the resulting `.circle` file,
+and use the built-in Python runtime to compare its outputs with PyTorch.
 
-## Highlights
-
-- **One-call conversion** — `tico.convert()` turns an `nn.Module` into a ready-to-deploy `.circle` binary.
-- **`.pt2` support** — convert saved `torch.export` programs via the Python API or the `pt2-to-circle` command-line tool.
-- **Run Circle models in Python** — execute converted models directly for quick parity checks against PyTorch.
-- **Generate from LLaMA Circle bundles** — reload exported stages and host context for greedy generation without the original checkpoint. See the [generation guide](./tico/quantization/examples/README.md#generate-from-a-llama-circle-bundle).
-- **Circle artifact tools** — inspect, verify, extract, optimize, and clean up exported `.circle` graphs with the `tico.circle` API or `tico-circle` CLI.
-- **Quantization toolkit** — a unified `prepare`/`convert` API with GPTQ, PTQ (WrapQ), SmoothQuant, SpinQuant, and CLE, plus config-driven CLI recipes for LLMs and VLMs.
+[Quick start](#quick-start) · [Conversion APIs](#conversion-apis) ·
+[Circle tools](#circle-artifact-tools) · [Quantization](#quantization) ·
+[LLM and VLM recipes](#llm-and-vlm-recipes) · [Documentation](./docs/README.md)
 
 ## Installation
 
-### Prerequisites
-
-- Python **3.10+**
-- No ONE or `onert` installation is needed: conversion and Circle execution
-  (`CircleModel.__call__()`) use TICO's built-in reference runtime. ONE's
-  `circle-interpreter` and `onert` can optionally be selected as external runtimes.
-
-We highly recommend using a virtual environment (e.g., conda, venv).
+Use Python 3.10 or newer in a virtual environment. Conversion and reference
+execution work without installing ONE or `onert`.
 
 ### From PyPI
 
 ```bash
-pip install tico
+python -m pip install tico
 ```
 
 ### From source
 
+The examples below target `main`. For an editable installation on Linux, run
+the following commands.
+
 ```bash
 git clone https://github.com/Samsung/TICO.git
 cd TICO
-
-./ccex build     # generates build/ and dist/
-./ccex install   # installs the package
+python3 -m venv .venv
+source .venv/bin/activate
+./ccex install
 ```
 
-**`./ccex install` options**
-
-| Option | Description |
-|---|---|
-| `--dist` | Install from the built wheel (default is editable mode) |
-| `--torch_ver <ver>` | Torch version to install: a configured family (`2.5` ~ `2.14`; `2.5` ~ `2.10` are legacy best-effort and `2.14` is a candidate), an exact version (e.g. `2.14.1+cu132`), `nightly` (repository-pinned), or `nightly-latest` (moving Torch/TorchVision pair). Default: `2.13` |
-| `--cuda_ver <maj.min>` | Override the detected CUDA version (e.g. `12.1`) |
-| `--cpu_only` | Force a CPU-only Torch installation |
-
-`./ccex install` pins the newest qualified stable family for a reproducible source
-setup. Older configured families remain explicitly installable, while `pyproject.toml`
-keeps an unbounded `torch` dependency so `pip install` does not reject a user-managed
-Torch version. See the [PyTorch version policy](./docs/torch_version_policy.md) for the
-installer, support, and CI tiers.
+The source installer can reuse a compatible Torch installation. For CPU-only
+Torch, use `./ccex install --cpu_only`. The [version policy](./docs/torch_version_policy.md)
+lists supported releases. The development guide explains how to
+[select Torch and CUDA versions](./docs/development.md#torch-selection) or
+[build and install a wheel](./docs/development.md#build-and-install-a-wheel).
 
 ## Quick start
 
+Start with a module that supports `torch.export` and call `eval()` before
+conversion. By default, the example inputs determine the input shapes and dtypes.
+
 ```python
-import tico
+import numpy as np
 import torch
 
-class AddModule(torch.nn.Module):
+import tico
+from tico.utils.model import CircleModel
+
+
+class Add(torch.nn.Module):
     def forward(self, x, y):
         return x + y
 
-torch_module = AddModule()
-example_inputs = (torch.ones(4), torch.ones(4))
 
-circle_model = tico.convert(torch_module.eval(), example_inputs)
-circle_model.save('add.circle')
+model = Add().eval()
+inputs = (torch.arange(4, dtype=torch.float32), torch.ones(4))
+
+circle_model = tico.convert(model, inputs)
+circle_model.save("add.circle")
+
+reloaded = CircleModel.load("add.circle")
+np.testing.assert_array_equal(reloaded(*inputs), model(*inputs).numpy())
 ```
 
-> [!NOTE]
-> Call `eval()` on the module before conversion. _TICO_ internally uses
-> [`torch.export`](https://pytorch.org/docs/stable/export.html#torch-export), so the module
-> must be export-able.
+The assertion checks that the saved graph returns the same values as PyTorch
+for these inputs. The built-in reference runtime returns a NumPy array for a
+single output. See [Getting Started](./docs/getting_started.md) for keyword
+arguments, dynamic shapes, compile options, and optional external runtimes.
 
-Converting a saved `.pt2` file from the command line:
+## Conversion APIs
+
+Choose the API by input type and whether you need a callable model or a file.
+
+| Input | Return a `CircleModel` | Write a file and return `None` |
+|---|---|---|
+| `torch.nn.Module` | `tico.convert` | `tico.convert_to_file` |
+| `torch.export.ExportedProgram` | `tico.convert_from_exported_program` | `tico.convert_from_exported_program_to_file` |
+| Saved `.pt2` | `tico.convert_from_pt2` | `tico.convert_from_pt2_to_file` |
+
+For example, `tico.convert_to_file(model, inputs, "add.circle")` writes the
+result directly. Both paths run Circle O1 optimization by default. The file
+APIs avoid building the complete binary in memory, while source tensors and
+conversion passes still use RAM. See [Large Circle export](./docs/large_circle_export.md).
+
+If you already have a `.pt2` file, pass it to `pt2-to-circle`. To try the
+command with the quick start model, create `add.pt2` in the same Python session.
+
+```python
+torch.export.save(torch.export.export(model, inputs), "add.pt2")
+```
 
 ```bash
-pt2-to-circle -i add.pt2 -o add.circle
+pt2-to-circle -i add.pt2 -o from_pt2.circle
 ```
-
-See the [Getting Started guide](./docs/getting_started.md) for compile configurations,
-`.pt2` conversion, and running Circle models directly in Python.
 
 ## Circle artifact tools
 
-`tico.circle` provides Python APIs and the `tico-circle` CLI for inspecting and
-transforming exported `.circle` files.
+Inspect the graph from the quick start, check its structure, then extract and
+optimize the first operator.
 
 ```bash
-tico-circle inspect model.circle --tensors --operators
-tico-circle verify model.circle
-tico-circle extract model.circle --ops 20-64 -o region.circle
-tico-circle optimize model.circle --preset o1 -o model.o1.circle
+tico-circle inspect add.circle --tensors --operators
+tico-circle verify add.circle
+tico-circle extract add.circle --ops 0 -o region.circle
+tico-circle optimize region.circle --preset o1 -o region.o1.circle
 ```
 
-`verify` performs a static internal-consistency check of the Circle artifact itself, including
-indices, graph connections, buffers, signatures, and subgraph references. It does not
-run inference or validate numerical accuracy or backend compatibility.
-
-See the [Circle artifact tools guide](./tico/circle/README.md) for the Python API,
-exact verification rules, extraction semantics, semantic optimization and cleanup
-passes, O1 scheduling, multi-subgraph and signature behavior, and stream pipelines.
+`verify` checks the file's internal consistency, including graph connections,
+buffers and signatures. Use a numerical comparison like the one above for
+output parity and run the target backend separately to check compatibility.
+The [Circle tools guide](./tico/circle/README.md) covers the `tico.circle`
+Python API, graph rewrites, cleanup, and reference execution.
 
 ## Quantization
 
-The [`tico.quantization`](./tico/quantization/README.md) module provides a unified,
-modular interface for quantizing neural networks — including large language models —
-through a simple two-step **prepare** → **convert** workflow:
+This CPU example calibrates a linear layer with WrapQ post-training quantization
+(PTQ) and exports it to Circle. Use representative inputs for your own model.
 
 ```python
-from tico.quantization import prepare, convert
-from tico.quantization.config.gptq import GPTQConfig
+import torch
 
-prepared_model = prepare(model.eval(), GPTQConfig())
+import tico
+import tico.quantization as tq
+from tico.quantization.config import PTQConfig
 
-for d in dataset:          # calibration
-    prepared_model(d)
+torch.manual_seed(0)
+layer = torch.nn.Linear(8, 4, bias=False).eval()
+samples = [torch.randn(2, 8) for _ in range(4)]
 
-quantized_model = convert(prepared_model)
+prepared = tq.prepare(layer, PTQConfig(), inplace=False).eval()
+tq.calibrate(
+    prepared,
+    data_factory=lambda: iter(samples),
+    forward_fn=lambda module, sample: module(sample),
+)
+quantized = tq.convert(prepared)
+tico.convert_to_file(quantized, (samples[0],), "linear.circle")
 ```
 
-- [Quantization overview](./tico/quantization/README.md) — API, architecture, and how to add a new algorithm
-- [Quantization algorithms](./tico/quantization/algorithm/README.md) — GPTQ, SmoothQuant, SpinQuant, CLE, …
-- [Config-driven CLI examples](./tico/quantization/examples/README.md) — quantize, evaluate, and inspect LLM/VLM recipes from the command line
+With the default single-step observers, `tq.prepare` enables collection.
+You can replace the `tq.calibrate(...)` call above with a forward loop.
+
+```python
+with torch.no_grad():
+    for sample in samples:
+        prepared(sample)
+```
+
+Use the [calibration runner](./tico/quantization/README.md#calibration-runner)
+for observers that need multiple passes over the same samples. A new runner
+call starts fresh collection for unlocked, unfrozen observers. In either
+workflow, `tq.convert` freezes the quantization parameters and returns a
+PyTorch module that simulates quantization. `tico.convert_to_file` serializes it.
+
+[GPTQ](./tico/quantization/algorithm/gptq/README.md) collects its own statistics.
+See the [quantization API](./tico/quantization/README.md) for PTQ configuration
+and the [algorithm guides](./tico/quantization/algorithm/README.md) for Universal
+GPTQ, SmoothQuant, SpinQuant, CLE, and other methods.
+
+## LLM and VLM recipes
+
+Choose a [YAML preset](./tico/quantization/examples/configs/README.md) and
+follow the [command-line examples](./tico/quantization/examples/README.md).
+`quantize.py` runs the configured stages. Use `evaluate.py` or `export.py` on a
+floating-point model or saved checkpoint to skip those stages.
+
+| Model | Staged export and execution |
+|---|---|
+| [LLaMA](./tico/quantization/recipes/export/llama_artifacts.md) | Combine prefill and decode graphs with saved host state for [greedy generation from a Circle bundle](./tico/quantization/examples/README.md#generate-from-a-llama-circle-bundle). |
+| [Qwen3-VL](./tico/quantization/recipes/export/qwen3_vl_artifacts.md) | Connect fixed-grid vision, multimodal fusion, and text stages with host-managed KV caches. |
+| [Gemma4 E2B and E4B](./tico/quantization/recipes/export/gemma4_artifacts.md) | Export vision and per-layer embedding stages, then connect decoder layers that share KV caches. |
 
 ## Documentation
 
-Use the [documentation index](./docs/README.md) to find project guides, subsystem
-references, worked examples, test documentation, and historical design documents.
-
-### For users
-
-| Document | Description |
-|---|---|
-| [Getting Started](./docs/getting_started.md) | Converting modules and `.pt2` files, compile configuration, running Circle models directly in Python |
-| [Circle artifact tools](./tico/circle/README.md) | Inspecting, verifying, extracting, optimizing, and cleaning up exported Circle models |
-| [Quantization](./tico/quantization/README.md) | The `prepare`/`convert` quantization API and toolkit |
-| [Quantization examples](./tico/quantization/examples/README.md) | Command-line quantization, evaluation, and debugging workflows |
-
-### For developers
-
-| Document | Description |
-|---|---|
-| [Development guide](./docs/development.md) | Environment setup, testing, and code formatting with `./ccex` |
-| [System design](./docs/design.md) | Architecture, pass pipeline, invariants, and behavior design |
-| [Circle artifact tools](./tico/circle/README.md#writing-a-new-circle-pass) | Circle pass contracts, index rewriting, verification, and test expectations |
-| [Requirements](./docs/requirements.md) | Functional and non-functional requirements |
-| [System tests](./docs/system_test.md) | System-level test coverage |
+The [documentation index](./docs/README.md) links the project guides, examples,
+and subsystem references. For implementation details, start with
+[system design](./docs/design.md), [requirements](./docs/requirements.md), and
+[system tests](./docs/system_test.md).
 
 ## Contributing
 
-Contributions are welcome! For quantization algorithms, start with the
-[quantization contribution guide](./tico/quantization/README.md#contributing-adding-a-new-algorithm)
-and the [recipes developer guide](./tico/quantization/recipes/README.md).
-Before submitting a PR, set up the development environment and run the tests and
-formatter as described in the [development guide](./docs/development.md).
+After installing from source, run `./ccex configure` to set up test and style
+dependencies. The [development guide](./docs/development.md) covers focused
+tests, formatting, and CI. For subsystem changes, see
+[writing a Circle pass](./tico/circle/README.md#writing-a-new-circle-pass),
+[adding a quantization algorithm](./tico/quantization/README.md#contributing-adding-a-new-algorithm),
+and the [recipe developer guide](./tico/quantization/recipes/README.md).
 
 ## License
 
-Licensed under the Apache License 2.0 — see [LICENSE](./LICENSE).
+Licensed under the [Apache License 2.0](./LICENSE).

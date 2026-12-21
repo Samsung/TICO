@@ -28,13 +28,12 @@ including direct conversion, reference-output selection, and inference tags, and
 [correctness criteria](../docs/system_test.md#5-correctness-criteria) for output
 comparison and numerical tolerances.
 
-## How to debug using vscode?
+## Debug a conversion test in VS Code
 
-1. Add below configuration to `.vscode/launch.json`.
-2. Make a breakpoint on the line you want.
-3. Run the configuration with `Run and Debug`.
-
-**TIP** Install this project in editable mode (pip install -e) for interactive test.
+Select the Python environment set up with `./ccex install` and
+`./ccex configure test`. Add this configuration to `.vscode/launch.json`,
+set a breakpoint, and start **Run and Debug**. The `test_op` module registers
+the generated operator tests. Replace `SimpleAdd` with the case you want to run.
 
 ```json
 {
@@ -45,11 +44,11 @@ comparison and numerical tolerances.
             "type": "debugpy",
             "request": "launch",
             "module": "unittest",
-            "args": ["test.pt2_to_circle_test.test_pt2_to_circle"],
+            "args": ["-k", "SimpleAdd", "test.pt2_to_circle_test.test_op"],
             "cwd": "${workspaceFolder}",
             "console": "integratedTerminal",
-            "justMyCode": false,
-        },
+            "justMyCode": false
+        }
     ]
 }
 ```

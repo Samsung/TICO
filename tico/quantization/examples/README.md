@@ -217,7 +217,7 @@ python -m tico.quantization.examples.quantize \
 `quantize.py` prints a high-level config summary before loading the model. This
 helps verify which stages and key quantization specs are active.
 
-Example:
+The default `llama_quantize.yaml` preset prints the following summary.
 
 ```text
 === Config ===
@@ -227,6 +227,10 @@ DType                 : float32
 Seed                  : 42
 GPTQ enabled          : True
 GPTQ lm_head enabled  : False
+GPTQv2 enabled        : False
+GPTQv2 alpha          : not set
+GPTQ percdamp         : 0.01
+GPTQ normalize_H      : False
 PTQ enabled           : True
 SpinQuant enabled     : True
 CLE enabled           : False
@@ -234,10 +238,11 @@ Activation            : int16
 Linear weight         : uint4
 Embedding weight      : uint8
 LM head weight        : uint8
+Norm weight           : int16
 Spin rotation weight  : int16
 Calibration samples   : 128
 Calibration seq length: 2048
-Evaluation context    : model context
+Evaluation context    : 2048
 Export capacity       : 2048
 Profile               : npu_export
 ```
@@ -604,9 +609,17 @@ and the interval of that run applies to the comparison itself.
 
 #### Reusing existing answer files
 
-If `candidate_answers` points to an existing JSONL file, generation is skipped
-and that file is judged. If `candidate_answers` is `null`, the currently loaded
-model generates candidate answers and writes them to `evaluation.llava_bench.output.answers`.
+The Qwen3-VL evaluation preset sets `regenerate: true`, so the loaded model
+generates fresh answers even when `candidate_answers` points to a file. To judge
+saved answers, pass both overrides to `evaluate.py`.
+
+```bash
+--set evaluation.llava_bench.candidate_answers=./out/llava_bench_quant/answers.jsonl \
+--set evaluation.llava_bench.regenerate=false
+```
+
+With `candidate_answers: null`, the model always generates answers and writes
+them to `evaluation.llava_bench.output.answers`.
 
 Per-sample answer and judge progress is controlled by `runtime.show_progress`;
 set it to `false` when you want quieter output:
@@ -644,8 +657,10 @@ python -m tico.quantization.examples.inspector \
 #### Trace mode
 
 Trace compares an FP model with a PTQ-prepared copy. By default it checks wrapper
-parity without conversion; add `--enable-quantization` to inspect fake-quantization
-error. Start with one calibration sample and selected module subtrees:
+parity without conversion. Add `--enable-quantization` to inspect fake-quantization
+error. Trace calibrates on all configured samples and compares outputs on the
+first. The Qwen3-VL preset specifies counts per dataset, so replace the dataset
+list to request one VQAv2 training sample.
 
 ```bash
 python -m tico.quantization.examples.inspector \
@@ -653,7 +668,7 @@ python -m tico.quantization.examples.inspector \
   --mode trace \
   --enable-quantization \
   --interesting-modules model.language_model model.visual \
-  --set calibration.n_samples=1
+  --set calibration.datasets=vqav2:train:1
 ```
 
 See [Existing trace mode](../recipes/debug/README.md#existing-trace-mode) for the
@@ -829,7 +844,7 @@ python -m tico.quantization.examples.quantize \
 python -m tico.quantization.examples.inspector \
   --config tico/quantization/examples/configs/qwen3_vl_quantize.yaml \
   --mode trace \
-  --set calibration.n_samples=1
+  --set calibration.datasets=vqav2:train:1
 ```
 
 ```bash

@@ -305,8 +305,10 @@ The initial runner supports the WrapQ/PTQ prepared path, not `GPTQQuantizer`.
 PTQ's compatible GPTQ-imported grids remain supported. Changing observer inventories
 is unsupported. Gradient steps require audited runtime source capabilities and a
 valid loss callback; static or mixed static/runtime gradient sources reject preflight.
-The decomposed Conv3D wrapper uses lazy sites and rejects runner use; its legacy
-manual path remains available. Built-in PTQ recipes use the adapter integration
+For decomposed Conv3d, [initialize each observation profile](#conv3d-observation-profiles)
+before calling `calibrate()`. Manual calibration with single-step observers
+initializes the profile on the first forward.
+Built-in PTQ recipes use the adapter integration
 described above. Dataset MSE and dataset-wide OCTAV use this protocol as
 described below, as do the supported typed matmul contexts and experimental
 gradient-weighted OCTAV. Adaptive alternating search and activation replay caches
@@ -1315,8 +1317,8 @@ quantized_model = convert(prepared)
 
 Here `make_calibration_data()` provides one replayable pass and
 `run_calibration_sample(prepared, sample)` performs the model invocation. The
-[public guide](../README.md#calibration-runner) also retains the legacy manual
-loop. Collection alone leaves qparams unfrozen.
+[public guide](../README.md#calibration-runner) also shows how to calibrate
+the default single-step observers with a manual forward loop. Collection alone leaves qparams unfrozen.
 
 The [public API guide](../README.md#overview) defines dispatch, `inplace` behavior,
 and conversion-handle ownership. Its

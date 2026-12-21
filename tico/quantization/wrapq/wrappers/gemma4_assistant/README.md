@@ -105,15 +105,14 @@ zeros and padded slots are masked with the bounded fill value
 
 ## Calibration
 
-Calibration runs real Hugging Face assisted generation
-(`Gemma4AssistantAdapter`): the FP target drafts with the *prepared*
-assistant plugged in through `Gemma4AssistantGenerationAdapter`, so observers
-stream over the exact `inputs_embeds` / shared-KV / mask / position
-distribution of the MTP runtime. No Gaussian-only calibration is used.
+`Gemma4AssistantAdapter` runs Hugging Face assisted generation with a
+floating-point target. The prepared assistant proposes tokens through
+`Gemma4AssistantGenerationAdapter`, and the target verifies them. Observers
+collect embeddings, shared KV states, masks, and positions from those requests.
 
 ## Commands
 
-Quantize (PTQ `safe_w8a16`: int16 activations, uint8 weights) and export:
+Quantize and export with the `safe_w8a16` profile described below.
 
 ```bash
 python -m tico.quantization.examples.quantize \
@@ -162,10 +161,17 @@ Artifacts written by the export step:
 
 ## Weight profiles
 
-- `safe_w8a16` (default): `activation: int16`, all weights `uint8`.
+- `safe_w8a16` (default) uses `int16` activations and norm weights. Linear,
+  projection, centroid, and LM-head weights use `uint8`.
 - `compact_w4a16` (experiment): set `linear_weight: uint4` in the PTQ stage
   and keep `projection_weight`, `centroid_weight`, and `lm_head_weight` at
   `uint8` to protect the sensitive boundaries.
+
+For the compact profile, export during quantization so the manifest records
+the configured PTQ stage. The standalone export preset sets `pipeline: []`.
+With no PTQ stage, the adapter writes the default W8 profile to the manifest
+even if the loaded checkpoint uses W4 linear weights. This affects the reported
+profile and does not change the checkpoint's frozen weights.
 
 ## Out of scope
 

@@ -60,7 +60,7 @@ python -m tico.quantization.examples.inspector \
   --config tico/quantization/examples/configs/qwen3_vl_quantize.yaml \
   --mode trace \
   --interesting-modules model.language_model model.visual \
-  --set calibration.n_samples=1
+  --set calibration.datasets=vqav2:train:1
 ```
 
 Use trace mode without `--enable-quantization` when debugging wrapper parity.
@@ -87,12 +87,16 @@ or an empty prefix is supplied, all named modules are traced.
 
 Trace mode intentionally reads model, calibration, and PTQ behavior from the
 recipe config instead of hard-coding model-specific setup in the debug utility.
-For Qwen3-VL, use fields such as:
+For a single Qwen3-VL calibration sample, use one dataset entry. Its explicit
+count takes precedence over the global `calibration.n_samples` setting.
 
 ```yaml
 calibration:
-  n_samples: 1
-  seq_len: 128
+  datasets:
+    - dataset: vqav2
+      split: train
+      n_samples: 1
+  seq_len: 2048
 
 pipeline:
   - name: ptq
@@ -194,12 +198,12 @@ def run_layer_parity(ctx: RecipeContext, *, module_name: str) -> None:
 
 ### 2. Add an inspect mode
 
-Edit `examples/inspector.py`:
+In `examples/inspector.py`, add `"layer_parity"` to the existing `--mode`
+choices, then add the argument and dispatch branch below.
 
 ```python
 from tico.quantization.recipes.debug.layer_parity import run_layer_parity
 
-parser.add_argument("--mode", choices=["trace", "layer_parity"], default="trace")
 parser.add_argument("--module-name", default=None)
 
 ...
@@ -342,7 +346,9 @@ A connected-chain result can be reproduced from the bounded Qwen fixture's saved
 host calls without recalibration or re-export. Select a source checkout that can
 load the same trusted frozen checkpoint and supports the recorded stage
 boundaries. Supply its matching saved Circle stages and the original connected
-run's evidence directory. Run the tool by absolute path from that checkout so
+run's evidence directory. The `baseline/before/artifacts` path below requires a
+run with `--baseline-repo`. For the default run, use `candidate/before/artifacts`
+with the matching checkout. Run the tool by absolute path from that checkout so
 normal imports select the intended TICO source:
 
 ```bash

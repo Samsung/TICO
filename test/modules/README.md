@@ -25,7 +25,7 @@ targets. If any class in the file has the `@target` decorator from
 [`@skip`](#test-target-instantiation-strategy-test-all-skip-some) to disable an
 individual selected case with a reason.
 
-### Example 1. net.Llama2
+### Example 1. Select the outer module
 
 `@target` decorator is used.
 
@@ -77,8 +77,9 @@ class SimpleSqueezeWithDims(torch.nn.Module):  # <--- Tested
 
 Use `@skip(reason=...)` from `test.support.tag` to mark a selected module as a
 skipped test. Keep the reason specific to the unsupported feature or environment
-constraint. The builder still calls `get_example_inputs()` while constructing a
-skipped test, so that method must remain inexpensive and return valid `(args, kwargs)`.
+constraint. A class-level `@skip` registers a skipped test without constructing
+the model or calling `get_example_inputs()`. For selected, unskipped tests, the
+runner constructs a fresh model and obtains its inputs at execution time.
 
 ```py
 import torch

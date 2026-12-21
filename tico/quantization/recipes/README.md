@@ -130,6 +130,7 @@ examples/quantize.py
        ├─ resolve_adapter(cfg)               # model.adapter or model.family
        ├─ validate_adapter_evaluation_config(adapter, cfg)
        ├─ validate pipeline stages and determine calibration requirements
+       ├─ validate_recipe_dataset_usage(cfg, include_calibration=needs_calibration)
        ├─ adapter.load_model(ctx)
        ├─ adapter.build_calibration_inputs(ctx)  # only when required
        ├─ for each enabled pipeline stage:
@@ -147,9 +148,9 @@ legacy stages without calibration metadata still require calibration inputs.
 
 `evaluate.py` and `inspector.py` reuse the same adapters and config format, but do
 not run the full quantization pipeline unless the debug mode explicitly needs a
-prepared/converted model. `export.py` also reuses adapters and config format, but
-loads a saved checkpoint and calls the adapter export path without building
-calibration inputs or running quantization stages.
+prepared/converted model. `export.py` loads the floating-point model with
+`--source model` or a saved model with `--checkpoint`. It calls the adapter
+export path without building calibration inputs or running quantization stages.
 
 `generate.py` consumes a saved bundle through `recipes/runtime/`; it does not
 load a recipe config, adapter, source model, or checkpoint. The LLaMA runtime
@@ -318,7 +319,8 @@ for preset names and examples.
 Before merging a new adapter, stage, or public config:
 
 - The new code imports without downloading a model.
-- A small config can run with `calibration.n_samples=1`.
+- Test with a small calibration set. For mixed datasets, check each entry's
+  `n_samples` because explicit counts take precedence over `calibration.n_samples`.
 - The full pipeline saves `effective_quantize_config.yaml` when an output
   directory is provided.
 - No example imports another example.
