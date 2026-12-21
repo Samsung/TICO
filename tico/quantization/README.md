@@ -174,9 +174,8 @@ restoration retains its existing reset/recalibration requirements.
 
 The runner requires a fixed, declared observer/source inventory. For Conv3d,
 initialize each prepared wrapper's profile from its input shape before calling
-the runner; see [Conv3d profiles](./wrapq/README.md#conv3d-observation-profiles).
-Steps
-requiring gradient delivery or context absent from their declared source path
+the runner. See [Conv3d profiles](./wrapq/README.md#conv3d-observation-profiles).
+Steps requiring gradient delivery or context absent from their declared source path
 reject before collection. See [gradient calibration](#gradient-calibration) for
 the supported loss and activation contract. Dataset-wide observers such as `dataset_mse` and `mse_octav` declare their
 additional passes through this same protocol; see the
@@ -186,7 +185,10 @@ Built-in PTQ recipes use this runner through their adapters; see
 [recipe calibration](./recipes/README.md#built-in-ptq-calibration) for replay
 ownership and model-specific behavior.
 
-The legacy workflow remains valid for the default single-step observers:
+With the default single-step observers, you can calibrate by running the
+prepared model directly. Use this loop in place of `calibrate()` on a fresh
+prepared model. For observers that require multiple passes or gradients, use
+the runner to schedule collection.
 
 ```python
 prepared = prepare(model.eval(), PTQConfig())
@@ -204,12 +206,15 @@ python -m tico.quantization.wrapq.examples.calibrate_synthetic
 
 ### Gradient calibration
 
-Pass `loss_fn` when pending collection needs gradients:
+For gradient collection, start with a fresh model prepared with a
+gradient-aware observer. In this example, `make_supervised_data()` must yield
+replayable batches with `"inputs"` and `"targets"` tensors. Pass `loss_fn`
+to compute the scalar loss.
 
 ```python
 report = calibrate(
     prepared,
-    data_factory=make_calibration_data,
+    data_factory=make_supervised_data,
     forward_fn=lambda prepared, sample: prepared(sample["inputs"]),
     loss_fn=lambda outputs, sample: (outputs - sample["targets"]).square().sum(),
 )
@@ -474,7 +479,7 @@ On top of these, two layers make the toolkit usable end-to-end from the command 
 
 | Task | Guide |
 |---|---|
-| Use the Python `prepare` / `convert` API | [Basic usage](#basic-usage) |
+| Use the Python `prepare` / `calibrate` / `convert` API | [Basic usage](#basic-usage) |
 | Configure Python PTQ roles, observers, overrides, and model builders | [Python PTQ configuration](#python-ptq-configuration) |
 | Choose a quantization algorithm or model-specific implementation | [Algorithm catalog](./algorithm/README.md#available-algorithms) |
 | Quantize weights with GPTQ | [GPTQ guide](./algorithm/gptq/README.md) |

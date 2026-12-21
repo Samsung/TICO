@@ -184,8 +184,8 @@ Rules:
 
 - `n_samples` should be small in smoke configs and representative in benchmark
   configs.
-- `seq_len` should match the intended export/evaluation path when static shapes
-  matter.
+- Choose `calibration.seq_len` for representative calibration inputs. Configure
+  `evaluation.max_seq_len` and `export.max_seq_len` independently.
 - Dataset-specific logic belongs in `recipes/data/`, not in config parsing.
 
 ### Gemma4 optional calibration image geometry
@@ -299,10 +299,11 @@ even when ID selection ignores them.
 
 Either active filter loads the dataset in non-streaming mode and uses lightweight
 metadata to select indices before decoding selected rows. The entry's `n_samples`
-does not cap the selection; the mixed loader still skips disabled entries with
-missing or nonpositive `n_samples`. Adapters can skip selected rows without a valid image,
-so the resulting calibration input count may be smaller than the selected row
-count. An absent or inactive filter uses the usual `n_samples` loading path.
+does not cap the selection. Recipe entries inherit `calibration.n_samples`
+(default 128) when the count is omitted. The recipe parser rejects zero and
+negative counts, so remove an entry to exclude a dataset. Adapters can skip
+selected rows without a valid image. An absent or inactive filter uses the
+usual `n_samples` loading path.
 
 ### Gemma4 cached PTQ calibration
 
@@ -798,6 +799,10 @@ dictionary of sensitivity tensors. In `llama_quantize.yaml` and
 `qwen3_vl_quantize.yaml`, GPTQ is `pipeline.2`; use that index for CLI overrides.
 See the [SMSE CLI example](../README.md#gptq-smse-sensitivity) for a cache run.
 
+Gemma4 also saves a `<path>.manifest.json` file describing calibration inputs.
+Both `load` and a `cache` hit require a matching manifest. If it is missing or
+incompatible, recompute with `save` or choose a new cache path.
+
 ### Qwen3-VL GPTQv2 and FP input caching
 
 For the built-in Qwen3-VL adapter, the default GPTQ stage variant selects
@@ -995,9 +1000,9 @@ Gemma4 only:
   cached_nll
 ```
 
-`cached_nll` scores fixed held-out chunks through a real prefill and one
-cached decode step per target token, so the past-KV read path of a cached
-deployment is measured. The existing `ppl` targets score each window with one
+`cached_nll` scores the first target from the last prefill logit and each
+remaining target with a cached decode step. Use at least two targets per chunk
+to exercise past-KV reads. The existing `ppl` targets score each window with one
 uncached forward. Chunks are contiguous, non-overlapping spans of the
 tokenized corpus; every variant under comparison therefore sees identical
 targets, and the per-chunk records allow paired differences.
@@ -1062,9 +1067,9 @@ python -m tico.quantization.examples.evaluate \
 
 ## `evaluation.llava_bench` for judge-based LLaVA-Bench scoring
 
-The Qwen3-VL evaluation preset uses this schema under `evaluation`. For the
-generation and judging commands, see the
-[LLaVA-Bench CLI workflow](../README.md#llava-bench-judge-evaluation).
+The [Qwen3-VL evaluation preset](qwen3_vl_eval_suite.yaml) uses the following
+judge settings. See the [LLaVA-Bench CLI workflow](../README.md#llava-bench-judge-evaluation)
+for generation and judging commands.
 
 ```yaml
 evaluation:
@@ -1076,28 +1081,26 @@ evaluation:
     split: train
     n_samples: 50
     start_index: 0
-    max_seq_len: 2048
     max_new_tokens: 512
     temperature: 0.0
-    image_max_pixels: 802816  # 1024 * 28 * 28
+    image_max_pixels: 602112  # 768 * 28 * 28
     image_min_pixels: null
     resized_height: null
     resized_width: null
     visual_token_margin: 256
-    skip_too_long: true
-    candidate_label: Qwen/Qwen3-VL-4B-Instruct
+    candidate_label: Qwen3-VL-4B-Instruct
     baseline_label: reference
     candidate_answers: null
     baseline_answers: null
-    regenerate: false
+    regenerate: true  # Recompute candidate answers for each FP/Quant run.
     output:
-      dir: ./out/llava_bench
-      answers: ./out/llava_bench/qwen3_vl_4b.answers.jsonl
-      reviews: ./out/llava_bench/qwen3_vl_4b.llama3_2_3b.reviews.jsonl
-      summary: ./out/llava_bench/qwen3_vl_4b.llama3_2_3b.summary.json
+      dir: ./out/qwen3_vl_eval_suite/llava_bench
+      answers: ./out/qwen3_vl_eval_suite/llava_bench/qwen3_vl_4b.answers.jsonl
+      reviews: ./out/qwen3_vl_eval_suite/llava_bench/qwen3_vl_4b.llama3_2_3b.reviews.jsonl
+      summary: ./out/qwen3_vl_eval_suite/llava_bench/qwen3_vl_4b.llama3_2_3b.summary.json
     judge:
       enabled: true
-      model_id: meta-llama/Llama-3.2-3B-Instruct
+      model_id: unsloth/Llama-3.2-3B-Instruct
       device: cuda
       dtype: float16
       max_new_tokens: 256
@@ -1111,15 +1114,15 @@ Rules:
   constraints.
 - Use greedy decoding for reproducible generation and judging unless an
   experiment explicitly requires sampling.
-- For `max_seq_len=2048`, keep `image_max_pixels` set to a bounded value such
-  as `802816` (`1024 * 28 * 28`). Otherwise high-resolution images can expand
-  beyond the static context before answer generation starts.
+- For a fixed context, set `max_seq_len` and bound `image_max_pixels`. If the
+  processed input still exceeds `max_seq_len - max_new_tokens`, evaluation
+  raises an error. Reduce the image or generation budget.
 - Report the judge model ID with every result. Llama 3.2 3B is useful for
   inexpensive regression checks, not for official-score claims.
 - Use `judge.swap_order: true` for FP-vs-quant or baseline-vs-candidate
   comparisons to reduce judge position bias.
-- Set `candidate_answers` to reuse an existing answer JSONL instead of
-  regenerating answers.
+- To reuse an existing answer JSONL, set `candidate_answers` to its path and
+  `regenerate: false`. The preset enables regeneration by default.
 - Set `baseline_answers` when comparing a candidate answer file against an FP or
   runtime baseline. If `baseline_answers` is unset, the dataset reference answer
   is used as the baseline.

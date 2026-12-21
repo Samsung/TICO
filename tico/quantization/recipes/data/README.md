@@ -32,6 +32,7 @@ recipes/data/
 ├── README.md
 ├── dataset_config.py # calibration dataset configuration normalization
 ├── dataset_usage.py  # dataset roles, provenance, and benchmark overlap policy
+├── gemma4.py         # fixed-image preprocessing for Gemma4
 ├── llm.py            # text-only calibration input builders
 └── vlm.py            # vision-language calibration input builders
 ```
@@ -137,8 +138,10 @@ an adapter or loader for an otherwise unsupported VLM dataset key.
 3. Return samples in the adapter’s expected input format.
 4. Keep random sampling deterministic through a `seed` argument.
 5. Avoid downloading or preprocessing more data than requested by `n_samples`.
-6. Add or update a config preset under `examples/configs/`.
-7. Add a smoke test with a tiny `n_samples` value.
+6. Register the dataset's aliases, allowed roles, and safe splits in
+   `dataset_usage.py`. The runner checks this policy before loading the model.
+7. Add or update a config preset under `examples/configs/`.
+8. Test the dataset policy and run a smoke test with a tiny `n_samples` value.
 
 Example:
 
@@ -193,7 +196,7 @@ Do not add heavy dependencies at module import time unless they are already
 required by the package. Prefer local imports inside the builder function:
 
 ```python
-def build_some_dataset(...):
+def build_some_dataset(*args, **kwargs):
     from datasets import load_dataset
     ...
 ```

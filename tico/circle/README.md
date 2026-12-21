@@ -507,7 +507,8 @@ tico-circle optimize model.circle \
   -o model.o1.extended.circle
 ```
 
-The constant-folding profile is an optimization option. Dynamic FullyConnected lowering
+The heavy constant-folding profile works with `--preset o1` or a custom
+`--passes` list containing `fold-constants`. Dynamic FullyConnected lowering
 belongs to legalization, while custom-op recovery and the legacy FC-GELU-FC matcher are
 compatibility options. These optional O1 flags require `--preset o1`; each underlying
 transformation can also be selected directly by its canonical `--passes` name.
@@ -713,7 +714,7 @@ Important test scenarios include:
 
 `tico.circle.runtime` executes a serialized `.circle` model in-process with NumPy and
 CPU PyTorch kernels. It is the default runtime behind `CircleModel.__call__()`,
-`tico.interpreter.infer()`, the end-to-end test harness, and the quantization
+`infer()` from `tico.interpreter.infer`, the end-to-end test harness, and the quantization
 evaluation backend `BACKEND.CIRCLE`. It needs no ONE (`one-compiler`) or `onert`
 installation.
 

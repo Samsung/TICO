@@ -384,7 +384,7 @@ Some benchmarks require optional packages. Keep those imports local and fail wit
 a clear message:
 
 ```python
-def evaluate_some_task(...):
+def evaluate_some_task(*args, **kwargs):
     try:
         import some_benchmark
     except ImportError as exc:

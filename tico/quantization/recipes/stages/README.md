@@ -28,6 +28,7 @@ exactly as written in the config, so `pipeline.PTQ.enabled` addresses `name: PTQ
 ```python
 class Stage(ABC):
     name: str
+    requires_calibration_inputs: bool = False
 
     def run(self, ctx: RecipeContext, stage_cfg: Mapping[str, Any]) -> RecipeContext:
         ...
@@ -76,7 +77,9 @@ Assume the new stage is `awq`.
 tico/quantization/recipes/stages/awq.py
 ```
 
-Skeleton:
+Set `requires_calibration_inputs = True` for a stage that consumes calibration
+samples. The runner skips input construction unless an enabled stage or the
+adapter requires it.
 
 ```python
 from typing import Any, Mapping
@@ -89,6 +92,7 @@ from tico.quantization.recipes.utils import stage_payload
 
 class AWQStage(Stage):
     name = "awq"
+    requires_calibration_inputs = True
 
     def run(self, ctx: RecipeContext, stage_cfg: Mapping[str, Any]) -> RecipeContext:
         payload = stage_payload(stage_cfg)
@@ -115,11 +119,7 @@ Edit `recipes/stages/__init__.py`:
 ```python
 from tico.quantization.recipes.stages.awq import AWQStage
 
-_STAGE_REGISTRY = {
-    "gptq": GPTQStage(),
-    "ptq": PTQStage(),
-    "awq": AWQStage(),
-}
+_STAGE_REGISTRY["awq"] = AWQStage()
 ```
 
 ### 3. Add config usage

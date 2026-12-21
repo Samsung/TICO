@@ -2,8 +2,10 @@
 
 Wrapper smoke check is a lightweight developer workflow for validating
 quantization wrappers, export paths, and numerical parity at module level. It
-runs `prepare -> calibrate -> convert`, compares FP and quantized outputs, and
-optionally plots differences or exports the wrapped module to Circle.
+calibrates the prepared module by calling `case.forward(prepared, sample)`
+for each calibration input under `torch.no_grad()`. After conversion, it
+compares FP and quantized outputs and can plot differences or export the
+wrapped module to Circle.
 
 Each case uses a deterministic synthetic module and representative inputs. This
 supports local debugging and CI smoke checks; it does not replace full-model
@@ -378,7 +380,7 @@ Static dimensions can be overridden for targeted debugging:
 
 ```bash
 --set debug.wrapper_smoke.gemma4.static_runtime.max_seq=1024
---set debug.wrapper_smoke.gemma4.static_runtime.num_visual_tokens=256
+--set debug.wrapper_smoke.gemma4.static_runtime.num_visual_tokens=264
 --set debug.wrapper_smoke.gemma4.static_runtime.max_soft_tokens=280
 ```
 
@@ -415,7 +417,7 @@ required.
 │ Quant finite     : True
 └─────────────────────────────────────────────────
 Artifacts:
-  - circle: ./out/wrapper_smoke/llama_attention_prefill/model.circle
+  - circle: ./out/wrapper_smoke/llama_attention_prefill.q.circle
 ```
 
 When a check fails, the status line lists the failure kinds and each detail is
@@ -455,10 +457,10 @@ they run quickly on CPU whenever possible. Synthetic inputs should approximate
 the real wrapper contract without large datasets or external preprocessing
 pipelines. Reuse the shared runner for common quantization and export behavior.
 
-After registration, the case automatically becomes available through:
+After registration, replace `llama_attention_prefill` with the new case name:
 
 ```bash
-python -m tico.quantization.examples.inspector   --mode wrapper-smoke   --case <new_case>
+python -m tico.quantization.examples.inspector --mode wrapper-smoke --case llama_attention_prefill
 ```
 
 ## Architecture

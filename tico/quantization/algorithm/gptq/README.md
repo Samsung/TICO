@@ -7,7 +7,8 @@ step. Activations are left untouched. The updated weights remain floating-point
 tensors; see [Precautions](#precautions) for the subsequent quantization step.
 
 The classic `GPTQQuantizer` supports `nn.Linear`, `nn.Conv1d`, `nn.Conv2d`, `nn.Conv3d`,
-and `nn.ConvTranspose2d` modules, and targets LLaMA-like decoder architectures
+and `nn.ConvTranspose2d` modules. Conv3d requires `groups=1` and unit dilation.
+The quantizer targets LLaMA-like decoder architectures
 (models exposing `model.layers` as an `nn.ModuleList`). Models without that
 structure are treated as a single layer (fallback). For replay and caching without
 that decoder layout, see [Universal GPTQ](#universal-gptq).
@@ -38,7 +39,11 @@ propagates. This cleanup does not roll back weights or device placement.
 
 After `convert()`, the per-module `Quantizer` objects (holding scale/zero-point)
 are attached to the model as `model.quantizers` (a `dict[str, Quantizer]` keyed by
-full module name), so downstream tooling can reuse the exact quantization grid.
+full module name). For ungrouped GPTQ (`groupsize=-1`), compatible PTQ observers
+can reuse these grids. For grouped GPTQ, the saved quantizers lack a complete
+mapping from columns to group grids. Reapplying a single saved grid can change
+the weights even when the scale and zero-point shapes pass validation. See the
+[PTQ handoff checks](../../recipes/qparams.py).
 
 ### Configuration (`GPTQConfig`)
 
@@ -189,7 +194,7 @@ assert not hasattr(quantized, "tico_quantizer")
 Successful conversion restores module forwards and attaches `model.quantizers`,
 keyed by full module name. With `debug_mode=False`, it also removes the internal
 module replay state and its buffers. As with classic GPTQ, weights remain float
-values on a quantization grid; a later PTQ stage can reuse the qparams. See the
+values on a quantization grid. The same limits on grouped reuse apply. See the
 [GPTQ-to-PTQ handoff](../../examples/configs/README.md#gptq-to-ptq-weight-qparam-reuse).
 
 #### Replay and caching options
@@ -281,13 +286,14 @@ defaults; `variant: universal` alone does not enable GPTQv2.
 The `mse` parameter of `GPTQConfig` tunes the quantizer used inside GPTQ.
 There are four options:
 
-#### 1. `mse` — vanilla MSE
+#### 1. `mse` — weight error grid search
 
-Produce quantization parameters for the GPTQ quantizer (`min`/`max`) which
-minimize the mean squared error of quantization:
+For each candidate grid, the [quantizer](./quant.py) sums absolute errors raised
+to the power `norm` along each row. The default exponent is **2.4**, so the
+option named `mse` can select a different grid from a squared-error search.
 
 $$
-MSE_{MIN, MAX}(W) = \underset{min, max}{argmin} \, ||W-Q_{min, max}(W)||^2
+E_i(Q) = \sum_j |W_{ij} - Q(W_{ij})|^{2.4}
 $$
 
 #### 2. `smse` — sensitivity-based MSE
@@ -339,13 +345,17 @@ This is slower than `mse`/`smse` but can provide better accuracy. To stabilize
 computations you may need to increase `percdamp` to >= 0.1, because
 `mse_for_gptq` overfits pretty fast.
 
-Examples:
+Both GPTQ-adjusted modes require `groupsize=-1`. Choose one configuration
+for the desired objective.
 
 ```python
-cfg = GPTQConfig(..., mse="mse")                                     # vanilla mse
-cfg = GPTQConfig(..., mse="smse", sensitivity=some_sensitivity)      # sensitivity-weighted
-cfg = GPTQConfig(..., mse="mse_for_gptq")                            # GPTQ-adjusted
-cfg = GPTQConfig(..., mse="smse_for_gptq", sensitivity=some_sensitivity)
+from tico.quantization.config.gptq import GPTQConfig
+
+cfg = GPTQConfig(mse="mse")
+# Alternatives
+# cfg = GPTQConfig(mse="smse", sensitivity=some_sensitivity)
+# cfg = GPTQConfig(mse="mse_for_gptq")
+# cfg = GPTQConfig(mse="smse_for_gptq", sensitivity=some_sensitivity)
 ```
 
 `some_sensitivity` is a dictionary of module sensitivities
@@ -358,7 +368,8 @@ empirical Fisher information (see the `SensitivityCalibrator` util class).
   tensors (they are snapped to the quantization grid). A real quantization step —
   e.g. using `wrapq` or the PTQ stage — must be applied afterwards. If the weight
   quantization applied later differs from GPTQ's internal grid, the benefit of
-  GPTQ may be diminished; use `model.quantizers` to keep them consistent.
+  GPTQ may be diminished. Use `model.quantizers` for compatible ungrouped
+  grids only.
 - **Memory.** Classic GPTQ keeps cached first-layer inputs on CPU, but `convert()` moves
   each batch to the model device per layer. For deep/large models consider
   `use_orig_model_inference=True` for stability, keeping the extra memory cost
