@@ -859,22 +859,24 @@ class LegalizeMxAffineDomainsExportTest(unittest.TestCase):
                     self.assertEqual(adapter.inputs[0], graph.inputs[0])
                     self.assertEqual(adapter.outputs[0], multiply.inputs[0])
                     self.assertEqual(multiply.inputs[1], graph.inputs[1])
-                    minimums = _operators(document, _OPS.MINIMUM)
                     maximums = _operators(document, _OPS.MAXIMUM)
-                    self.assertEqual(len(minimums), 1 if include_clamp else 0)
+                    minimums = _operators(document, _OPS.MINIMUM)
                     self.assertEqual(len(maximums), 1 if include_clamp else 0)
+                    self.assertEqual(len(minimums), 1 if include_clamp else 0)
                     if include_clamp:
                         self._assert_affine(graph.tensors[graph.outputs[1]], 0.125, 0)
-                        minimum, maximum = minimums[0][1], maximums[0][1]
-                        self.assertEqual(minimum.inputs[0], graph.inputs[0])
-                        self.assertEqual(minimum.outputs[0], maximum.inputs[0])
-                        self.assertEqual(maximum.outputs[0], graph.outputs[1])
-                        for operation in (minimum, maximum):
+                        max_index, maximum = maximums[0]
+                        min_index, minimum = minimums[0]
+                        self.assertLess(max_index, min_index)
+                        self.assertEqual(maximum.inputs[0], graph.inputs[0])
+                        self.assertEqual(maximum.outputs[0], minimum.inputs[0])
+                        self.assertEqual(minimum.outputs[0], graph.outputs[1])
+                        for operation in (maximum, minimum):
                             for index in (*operation.inputs, *operation.outputs):
                                 self._assert_affine(graph.tensors[index], 0.125, 0)
                         # Bounds are rounded independently in the preserved .125 grid:
                         # -.22 -> code -2, .88 -> code 7.
-                        for operation, expected_code in ((minimum, 7), (maximum, -2)):
+                        for operation, expected_code in ((maximum, -2), (minimum, 7)):
                             bound = graph.tensors[operation.inputs[1]]
                             codes = np.frombuffer(
                                 document.model.buffers[bound.buffer].data,

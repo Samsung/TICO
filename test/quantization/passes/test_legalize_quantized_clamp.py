@@ -24,10 +24,12 @@ from tico.passes.remove_unused_placeholder import RemoveUnusedPlaceholder
 from tico.quantization.passes.fold_quant_ops import FoldQuantOps
 from tico.quantization.passes.legalize_quantized_clamp import LegalizeQuantizedClamp
 from tico.quantization.wrapq.utils.check_missing_qparam import check_missing_qparam
-from tico.serialize.quant_param import QPARAM_KEY
+from tico.serialize.quant_param import QPARAM_KEY, QuantParam
 from tico.utils.errors import NotYetSupportedError
 from tico.utils.validate_args_kwargs import ClampArgs
 from torch._export.utils import get_lifted_tensor_constant
+
+from test.quantization.passes.test_quantized_clamp_export import QuantizedClampCase
 
 
 class _TensorBoundClamp(torch.nn.Module):
@@ -129,6 +131,16 @@ def _clamp_nodes(
 class TestLegalizeQuantizedClamp(unittest.TestCase):
     """Validate qparam alignment and offline bound quantization."""
 
+    def _legalize_twice(self, program: torch.export.ExportedProgram) -> None:
+        target_pass = LegalizeQuantizedClamp()
+        self.assertTrue(target_pass.call(program).modified)
+        nodes = tuple(program.graph.nodes)
+        self.assertFalse(target_pass.call(program).modified)
+        self.assertEqual(tuple(program.graph.nodes), nodes)
+        RemoveUnusedPlaceholder().call(program)
+        self.assertEqual(program.graph_signature.inputs_to_buffers, {})
+        check_missing_qparam(program, strict=True)
+
     def test_int16_bounds_share_output_domain_and_input_is_requantized(self) -> None:
         """Finite tensor bounds should become INT16 constants in the Clamp domain."""
         exported_program = _fold_fake_quant(
@@ -136,10 +148,7 @@ class TestLegalizeQuantizedClamp(unittest.TestCase):
             (torch.randn(2, 3),),
         )
 
-        target_pass = LegalizeQuantizedClamp()
-        self.assertTrue(target_pass.call(exported_program).modified)
-        self.assertFalse(target_pass.call(exported_program).modified)
-        RemoveUnusedPlaceholder().call(exported_program)
+        self._legalize_twice(exported_program)
 
         clamps = _clamp_nodes(exported_program)
         self.assertEqual(len(clamps), 1)
@@ -168,8 +177,83 @@ class TestLegalizeQuantizedClamp(unittest.TestCase):
         self.assertEqual(clamp_args.min.meta[QPARAM_KEY], clamp.meta[QPARAM_KEY])
         self.assertEqual(clamp_args.max.meta[QPARAM_KEY], clamp.meta[QPARAM_KEY])
 
-        self.assertEqual(exported_program.graph_signature.inputs_to_buffers, {})
-        check_missing_qparam(exported_program, strict=True)
+    def test_full_range_bounds_preserve_broadcast_shape(self) -> None:
+        """Expand dimensions or rank even when all bound values are identities."""
+        sample = torch.tensor([[-2.0, 0.0, 2.0]])
+        for lower, upper, keep_min, keep_max in (
+            ((2, 1), (2, 1), True, True),
+            ((1, 1, 1), (), True, False),
+            ((3,), (2, 1), False, True),
+            ((1, 3), (), False, False),
+        ):
+            with self.subTest(lower=lower, upper=upper):
+                model = QuantizedClampCase(
+                    torch.full(lower, -50.0), torch.full(upper, 50.0)
+                )
+                program = _fold_fake_quant(model, (sample,))
+                self._legalize_twice(program)
+
+                (quantize,) = program.graph.find_nodes(
+                    op="call_function",
+                    target=torch.ops.quantized_decomposed.quantize_per_tensor.default,
+                )
+                self.assertEqual(quantize.args[1:], (0.125, 8, 0, 255, torch.uint8))
+                self.assertEqual(len(program.constants), keep_min + keep_max)
+                clamps = _clamp_nodes(program)
+                if not (keep_min or keep_max):
+                    self.assertEqual(clamps, [])
+                    continue
+
+                (clamp,) = clamps
+                args = ClampArgs(*clamp.args, **clamp.kwargs)  # type: ignore[arg-type]
+                self.assertIs(args.input, quantize)
+                self.assertEqual(clamp.meta["val"].shape, model(sample).shape)
+                for bound, keep, shape, code in (
+                    (args.min, keep_min, lower, 0),
+                    (args.max, keep_max, upper, 255),
+                ):
+                    if not keep:
+                        self.assertIsNone(bound)
+                        continue
+                    assert isinstance(bound, torch.fx.Node)
+                    self.assertEqual(bound.meta[QPARAM_KEY], quantize.meta[QPARAM_KEY])
+                    value = get_lifted_tensor_constant(program, bound)
+                    assert value is not None
+                    expected = torch.full(shape, code, dtype=torch.uint8)
+                    torch.testing.assert_close(value, expected, rtol=0, atol=0)
+
+    def test_removed_clamp_preserves_both_requantizations(self) -> None:
+        """The first UINT8 domain saturates -2 to -1 before the second Clamp."""
+        sample = torch.tensor([[-2.0, 0.0, 2.0]])
+        model = QuantizedClampCase(-50.0, 50.0, chain=True)
+        program = _fold_fake_quant(model, (sample,))
+        first_clamp, second_clamp = _clamp_nodes(program)
+        source = first_clamp.args[0]
+        self._legalize_twice(program)
+
+        first, second, clamp = [
+            node for node in program.graph.nodes if node.op == "call_function"
+        ]
+        self.assertEqual(_clamp_nodes(program), [clamp])
+        self.assertIs(clamp.args[0], second)
+        self.assertEqual(clamp.meta[QPARAM_KEY], second.meta[QPARAM_KEY])
+        for node, parent, scale, zp, original in (
+            (first, source, 0.125, 8, first_clamp),
+            (second, first, 0.25, 6, second_clamp),
+        ):
+            self.assertEqual(
+                node.target, torch.ops.quantized_decomposed.quantize_per_tensor.default
+            )
+            self.assertEqual(node.args, (parent, scale, zp, 0, 255, torch.uint8))
+            self.assertEqual(node.meta["val"].shape, sample.shape)
+            self.assertEqual(node.meta["val"].dtype, torch.uint8)
+            self.assertEqual(
+                node.meta["nn_module_stack"], original.meta["nn_module_stack"]
+            )
+            self.assertEqual(
+                node.meta[QPARAM_KEY],
+                QuantParam(scale=[scale], zero_point=[zp], dtype="uint8"),
+            )
 
     def test_full_uint8_range_removes_clamp_and_original_buffers(self) -> None:
         """Infinite bounds should collapse to the UINT8 dtype range and disappear."""
@@ -178,12 +262,9 @@ class TestLegalizeQuantizedClamp(unittest.TestCase):
             (torch.randn(2, 3),),
         )
 
-        self.assertTrue(LegalizeQuantizedClamp().call(exported_program).modified)
-        RemoveUnusedPlaceholder().call(exported_program)
+        self._legalize_twice(exported_program)
 
         self.assertEqual(_clamp_nodes(exported_program), [])
-        self.assertEqual(exported_program.graph_signature.inputs_to_buffers, {})
-        check_missing_qparam(exported_program, strict=True)
 
     def test_scalar_overload_is_normalized_to_quantized_tensor_bounds(self) -> None:
         """Scalar literals should become UINT8 tensor constants with shared qparams."""
