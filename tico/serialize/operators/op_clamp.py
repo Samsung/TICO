@@ -24,7 +24,11 @@ from circle_schema import circle
 from tico.passes import ops
 from tico.serialize.circle_graph import CircleSubgraph
 
-from tico.serialize.circle_mapping import extract_circle_dtype, extract_circle_shape
+from tico.serialize.circle_mapping import (
+    extract_circle_dtype,
+    extract_shape,
+    to_circle_shape,
+)
 from tico.serialize.operators.hashable_opcode import OpCode
 from tico.serialize.operators.node_visitor import NodeVisitor, register_node_visitor
 from tico.serialize.operators.utils import create_builtin_operator, get_op_index
@@ -103,30 +107,30 @@ class ClampVisitor(NodeVisitor):
             return self.define_minimum_node([input, max_val], [node])
 
         elif min_val is not None and max_val is not None:
-            input_shape, input_shape_signature = extract_circle_shape(input)
-            input_dtype = extract_circle_dtype(input)
+            # PyTorch applies the upper bound last, including where lower > upper.
+            lower_shape = (
+                extract_shape(min_val) if isinstance(min_val, torch.fx.Node) else ()
+            )
+            shape, signature = to_circle_shape(
+                torch.broadcast_shapes(extract_shape(input), lower_shape)
+            )
             qparam = (
                 copy.deepcopy(node.meta[QPARAM_KEY])
                 if QPARAM_KEY in node.meta
                 else None
             )
-            minimum_tensor = self.graph.add_tensor_from_scratch(
-                prefix=f"{input.name}_min",
-                dtype=input_dtype,
-                shape=input_shape,
-                shape_signature=input_shape_signature,
+            maximum_tensor = self.graph.add_tensor_from_scratch(
+                prefix=f"{input.name}_max",
+                dtype=extract_circle_dtype(input),
+                shape=shape,
+                shape_signature=signature,
                 qparam=qparam,
                 source_node=node,
             )
-            minimum_opertor = self.define_minimum_node(
-                [input, max_val], [minimum_tensor]
+            self.graph.add_operator(
+                self.define_maximum_node([input, min_val], [maximum_tensor])
             )
-            self.graph.add_operator(minimum_opertor)
-
-            maximum_operator = self.define_maximum_node(
-                [minimum_tensor, min_val], [node]
-            )
-            return maximum_operator
+            return self.define_minimum_node([maximum_tensor, max_val], [node])
 
         else:
             raise RuntimeError("Cannot reach here")

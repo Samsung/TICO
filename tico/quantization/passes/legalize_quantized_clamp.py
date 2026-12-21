@@ -37,7 +37,7 @@ from tico.utils.trace_decorators import (
     trace_const_diff_on_pass,
     trace_graph_diff_on_pass,
 )
-from tico.utils.utils import quant_min_max, set_new_meta_val
+from tico.utils.utils import quant_min_max
 from tico.utils.validate_args_kwargs import ClampArgs
 
 _SUPPORTED_DTYPES: dict[str, torch.dtype] = {
@@ -152,7 +152,9 @@ def _insert_requantize_before(
                 node.meta["nn_module_stack"]
             )
         quantize.meta[QPARAM_KEY] = _copy_qparam(qparam)
-        set_new_meta_val(quantize)
+        # A preceding Quantize can already have integer metadata, which the
+        # float-only quantize_per_tensor meta kernel rejects.
+        quantize.meta["val"] = torch.empty_like(input_node.meta["val"], dtype=dtype)
 
     node.replace_input_with(input_node, quantize)
     return quantize
@@ -246,14 +248,22 @@ def _quantize_real_bound(
 def _is_identity_bound(
     tensor: torch.Tensor,
     *,
+    input_shape: torch.Size,
     is_minimum: bool,
     qparam: QuantParam,
     context: str,
 ) -> bool:
-    """Return whether an integer bound leaves the full dtype range untouched."""
+    """Return whether a bound preserves both the input shape and integer range."""
     _, _, qmin, qmax, dtype = _validate_qparam(qparam, context=context)
-    if tensor.dtype != dtype:
+    if tensor.dtype != dtype or tensor.ndim > len(input_shape):
         return False
+    # Only singleton bounds can safely broadcast against an unknown dimension.
+    # Comparing a symbolic size to a constant could specialize the input shape.
+    for bound_dim, input_dim in zip(reversed(tensor.shape), reversed(input_shape)):
+        if bound_dim != 1 and (
+            not isinstance(input_dim, int) or input_dim != bound_dim
+        ):
+            return False
     identity_value = qmin if is_minimum else qmax
     return bool(torch.all(tensor == identity_value).item())
 
@@ -263,6 +273,7 @@ def _legalize_bound(
     clamp_node: "torch.fx.Node",
     value: Any,
     *,
+    input_shape: torch.Size,
     name: str,
     is_minimum: bool,
     qparam: QuantParam,
@@ -287,6 +298,7 @@ def _legalize_bound(
                 return value, False
             if _is_identity_bound(
                 constant,
+                input_shape=input_shape,
                 is_minimum=is_minimum,
                 qparam=qparam,
                 context=f"{clamp_node.name}.{name}",
@@ -320,6 +332,7 @@ def _legalize_bound(
     )
     if _is_identity_bound(
         quantized,
+        input_shape=input_shape,
         is_minimum=is_minimum,
         qparam=qparam,
         context=f"{clamp_node.name}.{name}",
@@ -361,7 +374,7 @@ def _set_optional_argument(
 class LegalizeQuantizedClamp(PassBase):
     """Quantize Clamp bounds and align every operand to one affine domain.
 
-    Circle represents ``aten.clamp`` as ``MINIMUM`` followed by ``MAXIMUM``.
+    Circle represents two-sided ``aten.clamp`` as ``MAXIMUM`` followed by ``MINIMUM``.
     Integer comparison is valid only when the activation and both bounds use the
     same dtype, scale, and zero point. This pass therefore:
 
@@ -369,8 +382,7 @@ class LegalizeQuantizedClamp(PassBase):
     - requantizes the activation input when its domain differs;
     - replaces constant real-valued bounds with integer constants carrying the
       canonical qparam; and
-    - removes bounds, or the complete Clamp, when they cover the full integer
-      range.
+    - removes full-range bounds only when they do not expand the input shape.
 
     Backend-specific lowering and Linear/Clamp fusion intentionally remain NPU
     compiler responsibilities.
@@ -409,10 +421,13 @@ class LegalizeQuantizedClamp(PassBase):
             )
             modified |= canonical_input is not input_node
 
+            # Compare both bounds with the input, since both may be removed.
+            input_shape = canonical_input.meta["val"].shape
             min_value, min_modified = _legalize_bound(
                 exported_program,
                 node,
                 args.min,
+                input_shape=input_shape,
                 name="min",
                 is_minimum=True,
                 qparam=qparam,
@@ -421,6 +436,7 @@ class LegalizeQuantizedClamp(PassBase):
                 exported_program,
                 node,
                 args.max,
+                input_shape=input_shape,
                 name="max",
                 is_minimum=False,
                 qparam=qparam,

@@ -373,13 +373,25 @@ and determines activation domains before bias quantization. The phase boundary
 also applies when the MX/affine option is disabled; the existing enabled pre-fold
 policies keep their order and downstream passes retain their restart behavior.
 
-`LegalizeQuantizedClamp` converts constant Clamp bounds to the activation's
-per-tensor integer domain, aligns the Clamp input to that same scale and zero point,
-and removes bounds that cover the complete quantized dtype range. Backend-specific
-Clamp lowering and Linear fusion remain outside the core converter.
+`LegalizeQuantizedClamp` aligns the input and constant bounds to the Clamp
+output's per-tensor integer domain. It removes a full-range bound only when
+broadcasting it leaves the input shape unchanged. If both bounds disappear,
+the input requantization remains so that its rounding and saturation still
+apply before subsequent operations.
 
-It then reports missing qparams non-strictly, with a specific exception for
-`split_with_sizes` because qparams are attached to its `getitem` result nodes.
+For both floating-point and quantized two-sided Clamps, the serializer emits
+`MAXIMUM(input, lower)` followed by `MINIMUM(result, upper)`. The intermediate
+shape comes from broadcasting the input with the lower bound alone. This order
+returns the upper bound wherever the bounds cross, matching PyTorch.
+For static, dense, unquantized FLOAT32 tensors, Circle O1 can recognize either
+comparison order as `RELU6` when the scalar-like bounds are exactly 0 and 6
+and the input and output contracts match. A compatible producer can then
+absorb the activation.
+Backend-specific Clamp lowering and Linear fusion remain outside the core converter.
+
+After the quantization passes, the converter reports missing qparams non-strictly.
+It skips `split_with_sizes` because qparams are attached to its `getitem` result
+nodes.
 
 MX quantization stores a validated, non-negative block axis in tensor qparams.
 Propagation remaps that axis through permutations and permits reshapes only when

@@ -29,6 +29,7 @@ from tico.circle.passes.optimization.policy import FloatingPointRewritePolicy
 
 from test.unit_test.circle.infrastructure_fixture import (
     add_runtime_tensor,
+    FakeQuantizationParameters,
     FLOAT32,
     make_empty_document,
 )
@@ -220,7 +221,7 @@ class FuseCompositeOpsPassTest(unittest.TestCase):
         self.assertFalse(result.modified)
 
     def test_recognizes_minimum_maximum_relu6(self) -> None:
-        """Replace MAXIMUM(MINIMUM(x, 6), 0) with RELU6."""
+        """Preserve both MAXIMUM and RELU after MINIMUM(x, 6) as RELU6 patterns."""
 
         document = make_empty_document()
         builder = make_builder(document, self.codec)
@@ -246,14 +247,102 @@ class FuseCompositeOpsPassTest(unittest.TestCase):
             (1, 2),
             "output",
         )
-        document.subgraph().outputs = [output]
+        relu = self._op(builder, RELU, (minimum,), (1, 2), "relu")
+        document.subgraph().outputs = [output, relu]
 
         result = self._pass().run(document, self.context)
 
         self.assertTrue(result.modified)
-        anchor = document.subgraph().operators[-1]
-        self.assertEqual(operator_builtin_code(document.model, anchor), RELU6)
-        self.assertEqual(anchor.inputs, [source])
+        for anchor, expected_output in zip(
+            document.subgraph().operators[-2:], (output, relu), strict=True
+        ):
+            self.assertEqual(operator_builtin_code(document.model, anchor), RELU6)
+            self.assertEqual(anchor.inputs, [source])
+            self.assertEqual(anchor.outputs, [expected_output])
+
+    def _lower_first_clamp(self, lower=0.0, upper=6.0):
+        """Build MINIMUM(MAXIMUM(x, lower), upper) with broadcasted shapes."""
+        document = make_empty_document()
+        builder = make_builder(document, self.codec)
+        source = add_runtime_tensor(
+            document, subgraph_index=0, name="source", shape=[2]
+        )
+        lower_id = add_f32(builder, "lower", lower)
+        upper_id = add_f32(builder, "upper", upper)
+        shape = np.broadcast_shapes((2,), np.shape(lower))
+        maximum = self._binary(builder, MAXIMUM, source, lower_id, shape, "maximum")
+        output = self._binary(
+            builder,
+            MINIMUM,
+            maximum,
+            upper_id,
+            np.broadcast_shapes(shape, np.shape(upper)),
+            "output",
+        )
+        document.subgraph().inputs = [source]
+        document.subgraph().outputs = [output]
+        return document
+
+    def test_recognizes_lower_first_relu6_in_both_operand_orders(self) -> None:
+        for swap_max in (False, True):
+            for swap_min in (False, True):
+                with self.subTest(swap_max=swap_max, swap_min=swap_min):
+                    document = self._lower_first_clamp(lower=[0.0])
+                    graph = document.subgraph()
+                    maximum, minimum = graph.operators
+                    if swap_max:
+                        maximum.inputs.reverse()
+                    if swap_min:
+                        minimum.inputs.reverse()
+
+                    self.assertTrue(self._pass().run(document, self.context).modified)
+                    anchor = graph.operators[-1]
+                    self.assertEqual(
+                        operator_builtin_code(document.model, anchor), RELU6
+                    )
+                    self.assertEqual(anchor.inputs, graph.inputs)
+                    self.assertEqual(anchor.outputs, graph.outputs)
+
+    def test_rejects_non_relu6_bounds_and_rank_expansion(self) -> None:
+        for lower, upper in (
+            (1.0, 6.0),
+            (0.0, np.nextafter(np.float32(6), np.float32(0))),
+            (6.0, 0.0),
+            ([0.0, 0.0], 6.0),
+            ([[0.0]], 6.0),  # Scalar-like, but adds a leading dimension.
+            (0.0, [[6.0]]),
+        ):
+            with self.subTest(lower=lower, upper=upper):
+                document = self._lower_first_clamp(lower, upper)
+                self.assertFalse(self._pass().run(document, self.context).modified)
+
+    def test_rejects_quantized_relu6_intermediate(self) -> None:
+        document = self._lower_first_clamp()
+        graph = document.subgraph()
+        intermediate = graph.operators[0].outputs[0]
+        graph.tensors[intermediate].quantization = FakeQuantizationParameters(
+            [0.25], [0]
+        )
+        self.assertFalse(self._pass().run(document, self.context).modified)
+
+    def test_relu6_preserves_shared_maximum(self) -> None:
+        document = self._lower_first_clamp()
+        graph = document.subgraph()
+        maximum = graph.operators[0].outputs[0]
+        other = self._op(
+            make_builder(document, self.codec), ABS, (maximum,), (2,), "other"
+        )
+        graph.outputs.append(other)
+
+        self.assertTrue(self._pass().run(document, self.context).modified)
+        DeadCodeEliminationPass().run(document, self.context)
+        self.assertEqual(
+            [operator_builtin_code(document.model, op) for op in graph.operators],
+            [MAXIMUM, RELU6, ABS],
+        )
+        self.assertEqual(graph.operators[1].inputs, graph.inputs)
+        self.assertEqual(graph.operators[2].inputs, [maximum])
+        self.assertEqual(graph.operators[0].outputs, [maximum])
 
     def test_recognizes_reciprocal_sqrt(self) -> None:
         """Replace DIV(1, SQRT(x)) with RSQRT(x)."""
@@ -507,6 +596,11 @@ class FuseCompositeOpsPassTest(unittest.TestCase):
         result = self._pass(policy=policy).run(document, self.context)
 
         self.assertFalse(result.modified)
+        self.assertFalse(
+            self._pass(policy=policy)
+            .run(self._lower_first_clamp(), self.context)
+            .modified
+        )
 
 
 if __name__ == "__main__":
