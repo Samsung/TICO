@@ -47,6 +47,22 @@ class _ClampModule(torch.nn.Module):
         return torch.clamp(inputs, self.lower, self.upper)
 
 
+class _Relu6Clamp(torch.nn.Module):
+    lower: torch.Tensor
+    upper: torch.Tensor
+
+    def __init__(self, add_bias: bool) -> None:
+        super().__init__()
+        self.add_bias = add_bias
+        self.register_buffer("lower", torch.tensor(0.0, dtype=torch.float32))
+        self.register_buffer("upper", torch.tensor(6.0, dtype=torch.float32))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self.add_bias:
+            x = x + 1.0
+        return torch.clamp(x, self.lower, self.upper)
+
+
 class TestClampVisitor(unittest.TestCase):
     """Validate MAXIMUM followed by MINIMUM for two-sided Clamp."""
 
@@ -122,6 +138,36 @@ class TestClampVisitor(unittest.TestCase):
         x = torch.tensor([-2.0, 0.0, 2.0]).repeat(2, 4, 1)
         model = tico.convert(module, (x,))
         np.testing.assert_array_equal(model(x), module(x).numpy())
+
+    def test_tensor_bounds_preserve_relu6_fusion(self) -> None:
+        x = torch.tensor([[-2.0, -1.0, 0.0, 2.5, 5.0, 6.0, 8.0]])
+        builtin = circle.BuiltinOperator.BuiltinOperator
+        activation = circle.ActivationFunctionType.ActivationFunctionType
+        clamp = [builtin.MAXIMUM, builtin.MINIMUM]
+        for add_bias, raw, optimized in (
+            (False, clamp, [builtin.RELU6]),
+            (True, [builtin.ADD, *clamp], [builtin.ADD]),
+        ):
+            module = _Relu6Clamp(add_bias).eval()
+            expected = module(x).numpy()
+            for optimize, expected_codes in ((False, raw), (True, optimized)):
+                with self.subTest(add_bias=add_bias, optimize=optimize):
+                    config = tico.CompileConfigV1(circle_optimize=optimize)
+                    model = tico.convert(module, (x,), config=config)
+                    document = CircleDocument.from_bytes(model.circle_binary)
+                    self.assertTrue(document.verify().ok)
+                    np.testing.assert_array_equal(model(x), expected)
+                    operators = document.model.subgraphs[0].operators
+                    codes = [
+                        document.model.operatorCodes[op.opcodeIndex].builtinCode
+                        for op in operators
+                    ]
+                    self.assertEqual(codes, expected_codes)
+                    if add_bias:
+                        self.assertEqual(
+                            operators[0].builtinOptions.fusedActivationFunction,
+                            activation.RELU6 if optimize else activation.NONE,
+                        )
 
 
 if __name__ == "__main__":

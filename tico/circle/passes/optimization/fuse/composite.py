@@ -302,7 +302,7 @@ class _FuseActivationAttributeRule(_CompositeRuleBase):
 
 
 class _RecognizeRelu6Rule(_CompositeRuleBase):
-    """Replace MIN/MAX or MIN/RELU clamp decompositions with RELU6."""
+    """Recognize a clamp to [0, 6] in either order, including RELU after MINIMUM."""
 
     def match(
         self,
@@ -321,16 +321,60 @@ class _RecognizeRelu6Rule(_CompositeRuleBase):
         operators = as_list(graph.subgraph.operators)
         anchor = operators[operator_index]
         anchor_code = operator_builtin_code(document.model, anchor)
-        if anchor_code == self.codes["MAXIMUM"]:
-            match = self._min_max(document, graph, operator_index, anchor)
-        elif anchor_code == self.codes["RELU"]:
-            match = self._min_relu(document, graph, operator_index, anchor)
+        if anchor_code not in (
+            self.codes["MAXIMUM"],
+            self.codes["MINIMUM"],
+            self.codes["RELU"],
+        ):
+            return None
+        outputs = as_indices(getattr(anchor, "outputs", None))
+        if not operator_is_plain(anchor) or len(outputs) != 1:
+            return None
+
+        # MINIMUM always supplies the upper bound. MAXIMUM or RELU supplies zero.
+        upper_last = anchor_code == self.codes["MINIMUM"]
+        inputs = as_indices(getattr(anchor, "inputs", None))
+        if anchor_code == self.codes["RELU"]:
+            if len(inputs) != 1:
+                return None
+            intermediate = inputs[0]
         else:
+            outer = _binary_with_scalar(
+                self.codec,
+                document,
+                graph,
+                anchor,
+                expected=6.0 if upper_last else 0.0,
+                float32_type=self.float32_type,
+                require_finite=self.policy.require_finite_constants,
+            )
+            if outer is None:
+                return None
+            intermediate, _ = outer
+
+        producer = producer_matching(
+            document,
+            graph,
+            intermediate,
+            builtin_code=self.codes["MAXIMUM"] if upper_last else self.codes["MINIMUM"],
+            input_count=2,
+        )
+        if producer is None or not self._float_contract(graph, intermediate):
             return None
-        if match is None:
+        inner_index, inner = producer
+        operands = _binary_with_scalar(
+            self.codec,
+            document,
+            graph,
+            inner,
+            expected=0.0 if upper_last else 6.0,
+            float32_type=self.float32_type,
+            require_finite=self.policy.require_finite_constants,
+        )
+        if operands is None:
             return None
-        source_tensor, minimum_index, constants = match
-        output_tensor = as_indices(getattr(anchor, "outputs", None))[0]
+        source_tensor, inner_bound = operands
+        output_tensor = outputs[0]
         if tensor_contract(graph, source_tensor) != tensor_contract(
             graph,
             output_tensor,
@@ -344,100 +388,9 @@ class _RecognizeRelu6Rule(_CompositeRuleBase):
             anchor_operator_index=operator_index,
             replacement_builtin_code=self.codes["RELU6"],
             replacement_inputs=(source_tensor,),
-            supporting_operator_indices=(minimum_index,),
-            tensor_indices=(*constants, source_tensor, output_tensor),
+            supporting_operator_indices=(inner_index,),
+            tensor_indices=(*inputs, inner_bound, source_tensor, output_tensor),
         )
-
-    def _min_max(
-        self,
-        document: CircleDocument,
-        graph: CircleGraph,
-        operator_index: int,
-        anchor: Any,
-    ) -> tuple[int, int, tuple[int, ...]] | None:
-        """Match MAXIMUM(MINIMUM(x, 6), 0) with commutative operands."""
-
-        if not operator_is_plain(anchor):
-            return None
-        inputs = tuple(as_indices(getattr(anchor, "inputs", None)))
-        outputs = tuple(as_indices(getattr(anchor, "outputs", None)))
-        if len(inputs) != 2 or len(outputs) != 1:
-            return None
-        for minimum_tensor, zero_tensor in (inputs, inputs[::-1]):
-            zero = scalar_float32(
-                self.codec,
-                document,
-                graph,
-                zero_tensor,
-                float32_type=self.float32_type,
-                require_finite=self.policy.require_finite_constants,
-            )
-            if zero != 0.0:
-                continue
-            minimum_match = producer_matching(
-                document,
-                graph,
-                minimum_tensor,
-                builtin_code=self.codes["MINIMUM"],
-                input_count=2,
-            )
-            if minimum_match is None:
-                continue
-            minimum_index, minimum = minimum_match
-            dynamic = _binary_with_scalar(
-                self.codec,
-                document,
-                graph,
-                minimum,
-                expected=6.0,
-                float32_type=self.float32_type,
-                require_finite=self.policy.require_finite_constants,
-            )
-            if dynamic is None:
-                continue
-            source_tensor, six_tensor = dynamic
-            return source_tensor, minimum_index, (zero_tensor, six_tensor)
-        return None
-
-    def _min_relu(
-        self,
-        document: CircleDocument,
-        graph: CircleGraph,
-        operator_index: int,
-        anchor: Any,
-    ) -> tuple[int, int, tuple[int, ...]] | None:
-        """Match RELU(MINIMUM(x, 6))."""
-
-        del operator_index
-        if not operator_is_plain(anchor):
-            return None
-        inputs = tuple(as_indices(getattr(anchor, "inputs", None)))
-        outputs = tuple(as_indices(getattr(anchor, "outputs", None)))
-        if len(inputs) != 1 or len(outputs) != 1:
-            return None
-        minimum_match = producer_matching(
-            document,
-            graph,
-            inputs[0],
-            builtin_code=self.codes["MINIMUM"],
-            input_count=2,
-        )
-        if minimum_match is None:
-            return None
-        minimum_index, minimum = minimum_match
-        dynamic = _binary_with_scalar(
-            self.codec,
-            document,
-            graph,
-            minimum,
-            expected=6.0,
-            float32_type=self.float32_type,
-            require_finite=self.policy.require_finite_constants,
-        )
-        if dynamic is None:
-            return None
-        source_tensor, six_tensor = dynamic
-        return source_tensor, minimum_index, (six_tensor,)
 
 
 class _RecognizeRsqrtRule(_CompositeRuleBase):

@@ -383,6 +383,10 @@ For both floating-point and quantized two-sided Clamps, the serializer emits
 `MAXIMUM(input, lower)` followed by `MINIMUM(result, upper)`. The intermediate
 shape comes from broadcasting the input with the lower bound alone. This order
 returns the upper bound wherever the bounds cross, matching PyTorch.
+For static, dense, unquantized FLOAT32 tensors, Circle O1 can recognize either
+comparison order as `RELU6` when the scalar-like bounds are exactly 0 and 6
+and the input and output contracts match. A compatible producer can then
+absorb the activation.
 Backend-specific Clamp lowering and Linear fusion remain outside the core converter.
 
 After the quantization passes, the converter reports missing qparams non-strictly.
