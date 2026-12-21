@@ -136,6 +136,19 @@ class TestActivationFeatureCollector(unittest.TestCase):
                 capture="both",  # type: ignore[arg-type]
             )
 
+    def test_rejects_unknown_pooling_mode(self):
+        with self.assertRaisesRegex(ValueError, "pooling mode"):
+            ActivationFeatureCollector(
+                _two_layer_model(),
+                pooling="max",  # type: ignore[arg-type]
+            )
+        with self.assertRaisesRegex(ValueError, "pooling mode"):
+            collect_activation_features(
+                _two_layer_model(),
+                self._samples(),
+                pooling="max",  # type: ignore[arg-type]
+            )
+
     def test_no_parameter_model_requires_explicit_device(self):
         model = nn.Sequential(nn.ReLU())
         with self.assertRaisesRegex(ValueError, "no parameters"):
@@ -183,6 +196,74 @@ class TestActivationFeatureCollector(unittest.TestCase):
             features = collect_activation_features(model, self._samples(2))
         self.assertEqual(set(features), {"used"})
         self.assertTrue(any("unused" in line for line in logs.output))
+
+    def test_rms_pooling_is_second_moment_aware(self):
+        """The reviewer's counterexample: same mean, very different Hessian.
+
+        Samples ``[1, -1]`` and ``[100, -100]`` pool to the same mean-``0``
+        feature but contribute Hessian masses of ``2`` and ``20000``; RMS
+        pooling separates them.
+        """
+        model = nn.Sequential(nn.Identity()).eval()
+        samples = [
+            torch.tensor([[[1.0], [-1.0]]]),  # (B=1, T=2, D=1): mean 0, rms 1
+            torch.tensor([[[100.0], [-100.0]]]),  # mean 0, rms 100
+        ]
+        mean_feats = collect_activation_features(
+            model,
+            samples,
+            layer_types=(nn.Identity,),
+            pooling="mean",
+            device=torch.device("cpu"),
+        )
+        rms_feats = collect_activation_features(
+            model,
+            samples,
+            layer_types=(nn.Identity,),
+            pooling="rms",
+            device=torch.device("cpu"),
+        )
+        self.assertTrue(
+            torch.equal(mean_feats["0"], torch.zeros(2, 1, dtype=torch.float64))
+        )
+        self.assertFalse(torch.equal(mean_feats["0"], rms_feats["0"]))
+        self.assertTrue(
+            torch.allclose(
+                rms_feats["0"], torch.tensor([[1.0], [100.0]], dtype=torch.float64)
+            )
+        )
+
+    def test_rms_pooling_matches_fp64_reference(self):
+        model = _two_layer_model()
+        samples = self._samples()
+        features = collect_activation_features(model, samples, pooling="rms")
+        # Naive fp64 reference: sqrt of the mean square over token positions.
+        naive = {}
+        captured = []
+        handle = model[0].register_forward_hook(
+            lambda m, i, o: captured.append(i[0].detach())
+        )
+        try:
+            with torch.no_grad():
+                for sample in samples:
+                    model(sample)
+        finally:
+            handle.remove()
+        raw = torch.cat(captured, dim=0)
+        # Same fp32 pooling arithmetic as the kernel, then fp64 (exact).
+        naive["0"] = raw.pow(2).mean(dim=1).sqrt().to(torch.float64)
+        self.assertTrue(torch.allclose(features["0"], naive["0"], rtol=0.0, atol=1e-12))
+
+    def test_rms_pooling_with_output_capture(self):
+        model = _two_layer_model()
+        features = collect_activation_features(
+            model, self._samples(), capture="output", pooling="rms"
+        )
+        self.assertEqual(features["0"].shape, (3, 6))
+        self.assertTrue(bool((features["0"] >= 0.0).all()))
+        # Default remains mean pooling: untouched behavior.
+        default_feats = collect_activation_features(model, self._samples())
+        self.assertFalse(torch.equal(default_feats["0"], features["0"]))
 
     def test_hooks_removed_after_success(self):
         model = _two_layer_model()

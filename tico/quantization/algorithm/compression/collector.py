@@ -24,9 +24,16 @@ layer lists arrive later via configuration (T11b).
 
 Memory discipline (ported from the reference draft's "saving resources" /
 "batching" commits): raw activation tensors are never stored. Each forward
-hook immediately reduces its activation to per-sample means over all
+hook immediately reduces its activation to per-sample pooled vectors over all
 non-batch, non-feature dimensions (fp32 on-device pooling, fp64 CPU
 accumulation) and only ``(N, D)`` pooled statistics are retained.
+
+Objective note: per-sample GPTQ Hessian contributions are uncentered second
+moments (``sum_t x_t x_t^T``), while the default mean pooling keeps only the
+per-channel first moment. ``pooling="rms"`` switches to root-mean-square
+pooling, a second-moment-aware feature scale for the T11b evaluation of the
+clustering objective against the Hessian it is meant to preserve (see the
+compression README, "Limitations").
 """
 
 from __future__ import annotations
@@ -54,6 +61,17 @@ CaptureSpace = Literal["input", "output"]
 - ``"output"``: the first element of the layer output.
 """
 
+PoolingMode = Literal["mean", "rms"]
+"""How token/position dimensions are reduced to one feature vector per sample.
+
+- ``"mean"`` (default): the per-channel mean, ``mean_t x_t`` — first-moment
+  similarity only.
+- ``"rms"``: the per-channel root mean square, ``sqrt(mean_t x_t^2)`` —
+  second-moment-aware scale, distinguishing samples that the mean collapses
+  (e.g. ``[1, -1]`` and ``[100, -100]`` both pool to ``0`` but contribute
+  Hessian masses of ``2`` and ``20000``).
+"""
+
 
 def _resolve_layers(
     model: nn.Module,
@@ -78,25 +96,29 @@ def _resolve_layers(
     return {name: found[name] for name in layer_names}
 
 
-def _pooled_per_sample(activation: torch.Tensor) -> torch.Tensor:
-    """Reduce one activation to per-sample mean vectors.
+def _pooled_per_sample(activation: torch.Tensor, pooling: PoolingMode) -> torch.Tensor:
+    """Reduce one activation to per-sample pooled feature vectors.
 
     The last dimension is the feature dimension; dimension 0 is the batch;
-    every dimension in between (token positions, heads, ...) is averaged.
-    Returns the pooled ``(B, D)`` fp32 tensor.
+    every dimension in between (token positions, heads, ...) is reduced by
+    the requested ``pooling`` rule. Returns the pooled ``(B, D)`` fp32 tensor.
 
     Note: a 1-D ``(D,)`` activation is treated as a single sample, not as a
     batch of ``D`` one-element samples (matters for unbatched Conv1d-style
-    outputs).
+    outputs); for it, ``"rms"`` pooling degenerates to the per-channel
+    absolute value.
     """
     act = activation.detach()
     if act.dim() == 1:
         # A bare feature vector: a single sample.
-        return act.reshape(1, -1).to(torch.float32)
-    flat = act.reshape(act.shape[0], -1, act.shape[-1])
-    # fp32 pooling on-device keeps memory bounded; converting the fp32 mean to
-    # fp64 afterwards is exact.
-    return flat.to(torch.float32).mean(dim=1)
+        flat = act.reshape(1, -1).to(torch.float32)
+    else:
+        flat = act.reshape(act.shape[0], -1, act.shape[-1]).to(torch.float32)
+    # fp32 pooling on-device keeps memory bounded; converting the fp32 result
+    # to fp64 afterwards is exact.
+    if pooling == "rms":
+        return flat.pow(2).mean(dim=1).sqrt()
+    return flat.mean(dim=1)
 
 
 class ActivationFeatureCollector:
@@ -126,6 +148,9 @@ class ActivationFeatureCollector:
             ``layer_names`` is ``None``.
         capture: Which activation to pool (see :data:`CaptureSpace`); defaults
             to layer inputs, matching the GPTQ Hessian metric space.
+        pooling: How token/position dimensions are reduced per sample (see
+            :data:`PoolingMode`); defaults to ``"mean"``. ``"rms"`` provides a
+            second-moment-aware feature scale (see the README "Limitations").
         device: Device the samples are moved to before the forward call;
             defaults to the model's parameter device.
         forward: Optional custom callable ``(model, sample)`` for models whose
@@ -139,6 +164,7 @@ class ActivationFeatureCollector:
         layer_names: Sequence[str] | None = None,
         layer_types: tuple[type[nn.Module], ...] = (nn.Linear,),
         capture: CaptureSpace = "input",
+        pooling: PoolingMode = "mean",
         device: torch.device | None = None,
         forward: ForwardFn | None = None,
     ) -> None:
@@ -146,9 +172,14 @@ class ActivationFeatureCollector:
             raise ValueError(
                 f"Unknown capture space: {capture!r}. Expected 'input' or 'output'"
             )
+        if pooling not in ("mean", "rms"):
+            raise ValueError(
+                f"Unknown pooling mode: {pooling!r}. Expected 'mean' or 'rms'"
+            )
         self._model = model
         self._layers = _resolve_layers(model, layer_names, layer_types)
         self._capture = capture
+        self._pooling = pooling
         if device is not None:
             self._device = device
         else:
@@ -192,7 +223,7 @@ class ActivationFeatureCollector:
                         f"Layer {_name} produced a non-tensor {kind} "
                         f"({type(activation)}); it cannot be pooled"
                     )
-                pooled = _pooled_per_sample(activation)
+                pooled = _pooled_per_sample(activation, self._pooling)
                 # Accumulate pooled statistics only: the raw activation is
                 # never retained.
                 self._chunks.setdefault(_name, []).append(
@@ -296,6 +327,7 @@ def collect_activation_features(
     layer_names: Sequence[str] | None = None,
     layer_types: tuple[type[nn.Module], ...] = (nn.Linear,),
     capture: CaptureSpace = "input",
+    pooling: PoolingMode = "mean",
     device: torch.device | None = None,
     forward: ForwardFn | None = None,
 ) -> dict[str, torch.Tensor]:
@@ -316,6 +348,8 @@ def collect_activation_features(
             ``(torch.nn.Linear,)``).
         capture: Which activation to pool (see :data:`CaptureSpace`); defaults
             to layer inputs.
+        pooling: How token/position dimensions are reduced per sample (see
+            :data:`PoolingMode`); defaults to ``"mean"``.
         device: Device for the forwards; defaults to the model's device.
         forward: Optional custom callable ``(model, sample)``.
 
@@ -326,14 +360,16 @@ def collect_activation_features(
     Raises:
         KeyError: If a requested ``layer_names`` entry is absent.
         ValueError: If no layer matches and ``layer_names`` is ``None``, the
-            model has no parameters and ``device`` is not given, or captured
-            layers disagree on row counts.
+            model has no parameters and ``device`` is not given, captured
+            layers disagree on row counts, or ``capture``/``pooling`` is
+            unknown.
     """
     collector = ActivationFeatureCollector(
         model,
         layer_names=layer_names,
         layer_types=layer_types,
         capture=capture,
+        pooling=pooling,
         device=device,
         forward=forward,
     )

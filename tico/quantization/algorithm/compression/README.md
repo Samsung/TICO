@@ -27,10 +27,13 @@ sizes through the existing opt-in ``GPTQConfig.sample_weights`` knob.
 - [`collector.py`](./collector.py) — model-agnostic activation-feature
   collector. Forward hooks capture per-sample, per-layer **input**
   activations by default (``capture="output"`` switches to layer outputs) and
-  immediately pool them to one mean vector per sample (fp32 on-device
-  pooling, fp64 accumulation; raw activations are never materialized). Input
-  capture is the default because it matches the space the GPTQ Hessian is
-  computed in, so cluster-size weights weight that Hessian consistently.
+  immediately pool them to one vector per sample (fp32 on-device
+  pooling, fp64 accumulation; raw activations are never materialized). The
+  default ``pooling="mean"`` keeps the per-channel first moment;
+  ``pooling="rms"`` pools per-channel root mean squares instead — a
+  second-moment-aware scale (see Limitations). Input capture is the default
+  because it matches the space the GPTQ Hessian is computed in, so
+  cluster-size weights weight that Hessian consistently.
   Layer selection uses the generic ``find_layers`` matcher, so no
   model-family names appear. Also provides ``concatenate_layer_features``
   for the "all layers" concat mode (documented scaling semantics).
@@ -53,3 +56,32 @@ result = best.selections[best.chosen_layer]
 # result.selected_indices: rows of the calibration set to keep
 # result.weights: cluster sizes, consumable by GPTQConfig.sample_weights
 ```
+
+## Limitations
+
+The clustering objective approximates, but does not optimize, the GPTQ
+Hessian-preservation objective:
+
+- Per-sample GPTQ Hessian contributions are uncentered second moments
+  (``H_i = sum_t x_{i,t} x_{i,t}^T``), while the default mean pooling keeps
+  only the per-channel first moment (``f_i = mean_t x_{i,t}``). Samples with
+  identical pooled features can contribute very different Hessian mass — e.g.
+  token activations ``[1, -1]`` and ``[100, -100]`` both pool to ``0`` but
+  contribute ``2`` and ``20000``.
+- Even with ideal clusters, replacing members by one representative yields
+  ``sum_c n_c * H_rep_c`` instead of the exact
+  ``sum_c (n_c * mu_c mu_c^T + S_c)``; the approximation error is dominated by
+  the within-cluster second-moment scatter ``S_c``, which mean-pooled features
+  do not control. The representative rules (medoid / nearest-to-centroid) also
+  pick by mean-space distance, not by Hessian mass.
+- The silhouette score in ``best_layer.py`` measures cluster separation in the
+  clustering space; it is a heuristic for choosing the feature layer, **not** a
+  proxy for Hessian approximation error or downstream quantization accuracy.
+
+T11b (recipe integration) will evaluate, at equal calibration budget:
+random subsampling, k-means selection without cluster weights, k-means with
+cluster-size weights (the default here), and second-moment-aware features
+(``pooling="rms"``), comparing the layer-wise relative Hessian error
+``||H - H_hat||_F / ||H||_F``, downstream quantization accuracy, and
+end-to-end calibration time including feature collection. Until then this
+module is opt-in and nothing in the production pipeline consumes it.
