@@ -17,7 +17,6 @@
 import unittest
 
 import torch
-
 from tico.quantization.algorithm.compression.best_layer import (
     _silhouette_score,
     select_best_layer,

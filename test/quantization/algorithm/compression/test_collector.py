@@ -17,13 +17,12 @@
 import unittest
 
 import torch
-from torch import nn
-
 from tico.quantization.algorithm.compression.collector import (
     ActivationFeatureCollector,
     collect_activation_features,
     concatenate_layer_features,
 )
+from torch import nn
 
 
 def _two_layer_model(seed: int = 0) -> nn.Sequential:

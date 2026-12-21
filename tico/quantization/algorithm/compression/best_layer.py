@@ -34,11 +34,11 @@ from collections.abc import Mapping
 import torch
 
 from tico.quantization.algorithm.compression.selection import (
+    _project,
     ProjectionMode,
     RepresentativeMode,
-    SelectionResult,
-    _project,
     select_representatives,
+    SelectionResult,
 )
 
 

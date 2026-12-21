@@ -13,8 +13,8 @@ from tico.quantization.algorithm.compression.collector import (
 from tico.quantization.algorithm.compression.selection import (
     ProjectionMode,
     RepresentativeMode,
-    SelectionResult,
     select_representatives,
+    SelectionResult,
 )
 
 __all__ = [

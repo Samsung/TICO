@@ -17,10 +17,9 @@
 import unittest
 
 import torch
-
 from tico.quantization.algorithm.compression.selection import (
-    SelectionResult,
     select_representatives,
+    SelectionResult,
 )
 
 

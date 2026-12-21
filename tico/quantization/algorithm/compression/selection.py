@@ -264,15 +264,21 @@ def _cluster(
     """Best-of-``n_init`` k-means runs. Returns (labels, centers, inertia)."""
     generator = torch.Generator()
     generator.manual_seed(int(seed))
-    best: tuple[torch.Tensor, torch.Tensor, float] | None = None
+    # Separate trackers instead of one optional tuple: pylint's
+    # unsubscriptable-object rejects subscripting the union-typed variable,
+    # and the split makes the best-run state explicit.
+    best_labels: torch.Tensor | None = None
+    best_centers: torch.Tensor | None = None
+    best_inertia = float("inf")
     for _ in range(n_init):
         centers = _kmeans_pp_init(X, k, generator)
         labels, centers, inertia = _lloyd(X, centers, max_iter)
         # Strict '<' keeps the first restart on ties: deterministic.
-        if best is None or inertia < best[2]:
-            best = (labels, centers, inertia)
-    assert best is not None
-    return best
+        if inertia < best_inertia:
+            best_labels, best_centers, best_inertia = labels, centers, inertia
+    assert best_labels is not None
+    assert best_centers is not None
+    return best_labels, best_centers, best_inertia
 
 
 def _select_in_cluster(
