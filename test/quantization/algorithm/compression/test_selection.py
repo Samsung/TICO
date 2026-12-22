@@ -158,12 +158,18 @@ class TestSelectRepresentatives(unittest.TestCase):
         for c in range(8):
             members = (result.assignments == c).nonzero(as_tuple=True)[0]
             self.assertGreater(members.numel(), 0)
-            member_x = X[members].to(torch.float64)
-            mean = member_x.mean(dim=0)
-            dists = (member_x - mean).norm(dim=1)
             chosen = int(
                 (result.selected_indices[c] == members).nonzero(as_tuple=True)[0].item()
             )
+            if members.numel() == 2:
+                # 2-member clusters take the explicit lowest-index tie-break
+                # (see _select_in_cluster); the fp argmin is not reliable on
+                # them because the computed mean is not the exact midpoint.
+                self.assertEqual(chosen, 0, f"cluster {c}: tie-break not lowest-index")
+                continue
+            member_x = X[members].to(torch.float64)
+            mean = member_x.mean(dim=0)
+            dists = (member_x - mean).norm(dim=1)
             # The selected representative must be the member nearest to the
             # final assignment's cluster mean (argmin first-index tie-break).
             self.assertEqual(
@@ -216,14 +222,18 @@ class TestSelectRepresentatives(unittest.TestCase):
         self.assertEqual(int(result.cluster_sizes.sum().item()), 128)
 
     def test_centroid_tie_breaks_towards_lowest_index(self):
-        """2-member clusters are exactly tied; the lowest index must win.
+        """2-member clusters are tied by definition: the lowest index must win.
 
-        The direct form ``(x - c)^2`` used by the centroid rule is bit-identical
-        for sign-symmetric members, so every 2-member cluster is an exact tie;
-        the expansion form ``x^2 + c^2 - 2xc`` rounds differently per row and
-        used to flip such ties against the documented rule. Sweep seeds so the
-        scan is guaranteed to hit 2-member clusters (the assertion below fails
-        if none occur, keeping the test from passing vacuously).
+        Both members of a 2-member cluster are mathematically equidistant from
+        the cluster mean, but the computed mean is generally not the exact fp
+        midpoint (e.g. fl(0.1 + 0.2) = 0.15000000000000002), so no distance
+        formula — direct or expansion — is guaranteed to round the two
+        distances identically; the kernel therefore short-circuits 2-member
+        clusters to the lowest index. The reference below is structural (the
+        lowest member index), not a re-evaluation of the same fp expression,
+        which would inherit the kernel's rounding bias. Sweep seeds so the
+        scan is guaranteed to hit 2-member clusters (the assertion below
+        fails if none occur, keeping the test from passing vacuously).
         """
         generator = torch.Generator().manual_seed(11)
         X = torch.randn(40, 4, generator=generator) * 3.0
@@ -236,24 +246,33 @@ class TestSelectRepresentatives(unittest.TestCase):
                 members = (result.assignments == c).nonzero(as_tuple=True)[0]
                 if members.numel() == 2:
                     saw_two_member_cluster = True
-                member_x = X[members].to(torch.float64)
-                # Direct-form reference, identical expression to the kernel so
-                # exact ties resolve the same way on both sides.
-                d2 = ((member_x - member_x.mean(dim=0)) ** 2).sum(dim=1)
-                chosen = int(
-                    (result.selected_indices[c] == members)
-                    .nonzero(as_tuple=True)[0]
-                    .item()
-                )
-                self.assertEqual(
-                    chosen,
-                    int(d2.argmin().item()),
-                    f"seed {seed}, cluster {c}: tie-break not lowest-index",
-                )
+                    # members is ascending: position 0 is the lowest index.
+                    chosen = int(
+                        (result.selected_indices[c] == members)
+                        .nonzero(as_tuple=True)[0]
+                        .item()
+                    )
+                    self.assertEqual(
+                        chosen,
+                        0,
+                        f"seed {seed}, cluster {c}: tie-break not lowest-index",
+                    )
         self.assertTrue(
             saw_two_member_cluster,
             "scan produced no 2-member cluster; tie path not exercised",
         )
+
+    def test_two_member_centroid_tie_reviewer_example(self):
+        """Regression (reviewer report): [0.1, 0.2] must select index 0.
+
+        fl(0.1 + 0.2) / 2 = 0.15000000000000002, so the two direct-form
+        distances round to different values and ``argmin`` returned index 1
+        despite the mathematical tie; the explicit 2-member branch restores
+        the documented lowest-index tie-break.
+        """
+        X = torch.tensor([[0.1], [0.2]], dtype=torch.float64)
+        result = select_representatives(X, 1, representative="centroid", n_init=1)
+        self.assertEqual(result.selected_indices.tolist(), [0])
 
     def test_projection_none_is_noop_and_pca_preserves_separability(self):
         X = _blob_features()  # D=8, so PCA keeps all components.

@@ -328,10 +328,19 @@ def _select_in_cluster(
         total = pdist.sum(dim=1)
         return int(members[int(total.argmin().item())].item())
     if representative == "centroid":
+        if members.numel() == 2:
+            # Both members are mathematically equidistant from the cluster
+            # mean, but the computed mean is generally not the exact fp
+            # midpoint (e.g. fl(0.1 + 0.2) = 0.15000000000000002), so the two
+            # computed distances round differently and ``argmin`` would not
+            # reliably honor the documented lowest-index tie-break. Enforce it
+            # explicitly (``nonzero`` yields ascending indices).
+            return int(members[0].item())
         # Direct form (x - c)^2, not the expansion form used by
         # _squared_distances: the expansion's different rounding breaks exact
-        # ties (guaranteed for 2-member clusters, both members equidistant
-        # from the mean) against the documented lowest-index tie-break.
+        # ties (guaranteed for sign-symmetric members, where the mean is
+        # exactly representable) against the documented lowest-index
+        # tie-break.
         d2 = ((cluster_x - centers[cluster_id : cluster_id + 1]) ** 2).sum(dim=1)
         return int(members[int(d2.argmin().item())].item())
     raise ValueError(
