@@ -247,10 +247,14 @@ class ActivationFeatureCollector:
         # Original per-module training flags are restored on __exit__, also
         # when an exception propagates.
         self._training_flags = [(m, m.training) for m in self._model.modules()]
-        self._model.eval()
         try:
+            self._model.eval()
             self._register_hooks()
         except BaseException:
+            # __enter__ failed, so __exit__ will never run: undo everything
+            # done so far, including hooks registered before the failure,
+            # otherwise ordinary forwards run the leaked hooks.
+            self._remove_hooks()
             self._restore_training_flags()
             raise
         return self

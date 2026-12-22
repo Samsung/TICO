@@ -510,6 +510,45 @@ class TestActivationFeatureCollector(unittest.TestCase):
         result = select_representatives(feats["0"], k=1, seed=0)
         self.assertEqual(result.selected_indices.numel(), 1)
 
+    def test_failed_hook_registration_leaves_no_hooks(self):
+        """Partial hook registration failure leaves the model untouched.
+
+        If the second ``register_forward_hook`` raises, ``__enter__`` fails
+        and ``__exit__`` never runs; the exception handler itself must remove
+        the hooks registered so far (a reviewer-found leak) and restore the
+        training flags, otherwise ordinary forwards run the leaked hook and
+        later trips the duplicate-execution error in ``features()``.
+        """
+        model = _two_layer_model()
+        # The fixture is constructed in eval mode; compare against that.
+        flags_before = [m.training for m in model.modules()]
+        original = nn.Linear.register_forward_hook
+        state = {"calls": 0}
+
+        def flaky(self, hook, *args, **kwargs):
+            state["calls"] += 1
+            if state["calls"] == 2:
+                raise RuntimeError("boom")
+            return original(self, hook, *args, **kwargs)
+
+        # Patch at the class level: both captured layers are nn.Linear.
+        setattr(nn.Linear, "register_forward_hook", flaky)
+        try:
+            with self.assertRaisesRegex(RuntimeError, "boom"):
+                with ActivationFeatureCollector(model, layer_names=["0", "2"]):
+                    pass
+        finally:
+            setattr(nn.Linear, "register_forward_hook", original)
+        # No hooks remain attached ...
+        self.assertEqual(len(model[0]._forward_hooks), 0)
+        self.assertEqual(len(model[2]._forward_hooks), 0)
+        # ... and the training flags were restored.
+        self.assertEqual([m.training for m in model.modules()], flags_before)
+        # The model remains fully usable: a second collector round-trips.
+        with ActivationFeatureCollector(model, layer_names=["0", "2"]) as retry:
+            retry.step(self._samples()[0])
+        self.assertEqual(retry.features()["0"].shape, (1, 8))
+
     def test_hooks_removed_after_success(self):
         model = _two_layer_model()
         collect_activation_features(model, self._samples())
