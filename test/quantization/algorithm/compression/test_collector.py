@@ -22,6 +22,7 @@ from tico.quantization.algorithm.compression.collector import (
     collect_activation_features,
     concatenate_layer_features,
 )
+from tico.quantization.algorithm.compression.selection import select_representatives
 from torch import nn
 
 
@@ -477,6 +478,37 @@ class TestActivationFeatureCollector(unittest.TestCase):
         )
         self.assertEqual(features["0"].shape, (3, 8))
         self.assertEqual(features["2"].shape, (3, 6))
+
+    def test_one_dim_activations_are_single_samples(self):
+        """A 1-D activation is one sample, not one pooled scalar.
+
+        The RMS-pooling refactor routed the 1-D case through the shared
+        ``mean(dim=1)`` reduction, which collapsed the feature dimension
+        itself and produced an ``(N,)`` table (a reviewer-found regression);
+        downstream ``select_representatives`` then fails on the 1-D matrix.
+        """
+        model = nn.Sequential(nn.Linear(3, 2))
+        samples = [
+            torch.tensor([1.0, -3.0, 5.0]),
+            torch.tensor([2.0, -4.0, 6.0]),
+        ]
+        expected = {
+            "mean": torch.tensor([[1.0, -3.0, 5.0], [2.0, -4.0, 6.0]]),
+            # Singleton pooling dim: per-channel absolute values.
+            "rms": torch.tensor([[1.0, 3.0, 5.0], [2.0, 4.0, 6.0]]),
+        }
+        feats = None
+        for pooling in ("mean", "rms"):
+            feats = collect_activation_features(
+                model, samples, pooling=pooling, device=torch.device("cpu")
+            )
+            self.assertEqual(feats["0"].shape, (2, 3))
+            self.assertTrue(
+                torch.allclose(feats["0"], expected[pooling].to(torch.float64))
+            )
+        # The (N, D) table is consumable by the selection kernel.
+        result = select_representatives(feats["0"], k=1, seed=0)
+        self.assertEqual(result.selected_indices.numel(), 1)
 
     def test_hooks_removed_after_success(self):
         model = _two_layer_model()

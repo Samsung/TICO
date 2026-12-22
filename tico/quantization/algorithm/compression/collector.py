@@ -109,11 +109,12 @@ def _expected_batch_size(sample: Any) -> int | None:
     and the alignment contract must be honored by the caller.
     """
     if isinstance(sample, torch.Tensor):
-        return int(sample.shape[0]) if sample.dim() > 0 else 1
+        # A 1-D tensor carries no batch dimension: it is one sample.
+        return int(sample.shape[0]) if sample.dim() > 1 else 1
     if isinstance(sample, Sequence) and not isinstance(sample, (str, bytes)):
         for item in sample:
             if isinstance(item, torch.Tensor):
-                return int(item.shape[0]) if item.dim() > 0 else 1
+                return int(item.shape[0]) if item.dim() > 1 else 1
     return None
 
 
@@ -131,8 +132,10 @@ def _pooled_per_sample(activation: torch.Tensor, pooling: PoolingMode) -> torch.
     """
     act = activation.detach()
     if act.dim() == 1:
-        # A bare feature vector: a single sample.
-        flat = act.reshape(1, -1).to(torch.float32)
+        # A bare feature vector: a single sample. Insert a singleton pooling
+        # dimension so the ``dim=1`` reduction below leaves the feature
+        # dimension intact: mean keeps the vector, rms gives per-channel |x|.
+        flat = act.reshape(1, 1, -1).to(torch.float32)
     else:
         flat = act.reshape(act.shape[0], -1, act.shape[-1]).to(torch.float32)
     # fp32 pooling on-device keeps memory bounded; converting the fp32 result
