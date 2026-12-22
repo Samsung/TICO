@@ -61,6 +61,16 @@ result = best.selections[best.chosen_layer]
 # result.weights: cluster sizes, consumable by GPTQConfig.sample_weights
 ```
 
+Feeding `result.weights` to `GPTQConfig.sample_weights`: entries are indexed
+per replay **batch**, not per sample. With batch-1 replay of the
+representatives, pass `result.weights` directly. With `B` representatives
+grouped into one replay forward, group the weights in representative order:
+`sample_weights = list(result.weights.split(B))` (or `[result.weights]` when
+all representatives are replayed in a single forward, which applies them per
+row). A flat 1-D tensor with `B > 1` silently applies `weights[0]` to every
+sample of the first batch and drops the rest. T11b adds an integration test
+covering the batched-replay Hessian accumulation.
+
 ## Limitations
 
 The clustering objective approximates, but does not optimize, the GPTQ

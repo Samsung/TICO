@@ -81,7 +81,18 @@ class SelectionResult:
             sizes (``weights[i] == cluster_sizes[i]`` and
             ``weights.sum() == N``), aligned with ``selected_indices``. Feed
             these to ``GPTQConfig.sample_weights`` so that each representative
-            contributes once per member of its cluster.
+            contributes once per member of its cluster. Batching caveat:
+            ``GPTQConfig.sample_weights`` entries are indexed per replay
+            *batch*, not per sample — a bare 1-D tensor is flattened and
+            ``weights[b]`` is applied to replay batch ``b``. With batch-1
+            replay, pass ``result.weights`` directly. With ``B``
+            representatives grouped into one replay forward, preserve the
+            representative order when grouping:
+            ``sample_weights = list(result.weights.split(B))`` (or
+            ``[result.weights]`` when all representatives are replayed in a
+            single forward, which applies them per row). Passing the flat
+            tensor with ``B > 1`` silently applies ``weights[0]`` to every
+            sample of the first batch and drops the rest.
         cluster_sizes: 1-D ``int64`` tensor of shape ``(k,)`` with the number
             of samples per cluster.
         inertia: Final within-cluster sum of squared distances, computed in the
