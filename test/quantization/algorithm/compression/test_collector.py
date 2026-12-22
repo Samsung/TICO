@@ -549,6 +549,46 @@ class TestActivationFeatureCollector(unittest.TestCase):
             retry.step(self._samples()[0])
         self.assertEqual(retry.features()["0"].shape, (1, 8))
 
+    def test_failed_step_contributes_no_rows(self):
+        """A failed step must contribute no rows to the collected features.
+
+        Hooks used to append chunks before the whole step finished, so a step
+        failing after a hook ran (here: the model forward raises between the
+        two captured layers) left a stray row -- ``features()`` returned more
+        rows than there were successful steps (reviewer-found defect).
+        """
+
+        class _Flaky(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.a = nn.Linear(4, 4)
+                self.b = nn.Linear(4, 4)
+                self.calls = 0
+
+            def forward(self, x):
+                self.calls += 1
+                y = self.a(x)
+                if self.calls == 2:
+                    raise RuntimeError("transient failure")
+                return self.b(y)
+
+        model = _Flaky()
+        samples = [torch.randn(1, 4) for _ in range(3)]
+        with ActivationFeatureCollector(
+            model, layer_names=["a"], device=torch.device("cpu")
+        ) as collector:
+            collector.step(samples[0])
+            with self.assertRaisesRegex(RuntimeError, "transient"):
+                collector.step(samples[1])
+            # The failed step contributed nothing: the rows and the step
+            # count still reflect only the first (successful) step.
+            self.assertEqual(len(collector), 1)
+            self.assertEqual(collector.features()["a"].shape, (1, 4))
+            for sample in samples[2:]:
+                collector.step(sample)
+        self.assertEqual(len(collector), 2)
+        self.assertEqual(collector.features()["a"].shape, (2, 4))
+
     def test_hooks_removed_after_success(self):
         model = _two_layer_model()
         collect_activation_features(model, self._samples())

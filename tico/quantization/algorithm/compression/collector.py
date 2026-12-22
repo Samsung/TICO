@@ -233,6 +233,9 @@ class ActivationFeatureCollector:
         # Per-forward validation state (see step() and the hook below).
         self._step_counts: dict[str, int] = {}
         self._step_batch: dict[str, int] = {}
+        # Hooks write here first; rows reach self._chunks only when the whole
+        # step succeeds, so a failed step leaves no trace in the features.
+        self._step_chunks: dict[str, torch.Tensor] = {}
         self._step_expected_rows: int | None = None
         self._executed_pattern: tuple[str, ...] | None = None
 
@@ -320,10 +323,10 @@ class ActivationFeatureCollector:
                         )
                 self._step_batch[_name] = rows
                 # Accumulate pooled statistics only: the raw activation is
-                # never retained.
-                self._chunks.setdefault(_name, []).append(
-                    pooled.to(torch.float64).cpu()
-                )
+                # never retained. Rows land in the per-step buffer; step()
+                # commits them to self._chunks only after all validations of
+                # the step have passed.
+                self._step_chunks[_name] = pooled.to(torch.float64).cpu()
 
             self._handles.append(module.register_forward_hook(hook))
 
@@ -347,7 +350,9 @@ class ActivationFeatureCollector:
         """Run one model forward for one calibration sample.
 
         The sample (tensor, mapping or sequence of tensors) is copied to the
-        collector device; nothing is mutated.
+        collector device; nothing is mutated. If the forward or any per-step
+        validation raises, the step's partial captures are discarded: the
+        collector state reflects only fully completed steps.
         """
         if not self._handles:
             raise RuntimeError(
@@ -356,6 +361,7 @@ class ActivationFeatureCollector:
             )
         self._step_counts.clear()
         self._step_batch.clear()
+        self._step_chunks = {}
         moved = _move_sample_to_device(sample, self._device)
         self._step_expected_rows = _expected_batch_size(moved)
         if self._forward is not None:
@@ -379,6 +385,13 @@ class ActivationFeatureCollector:
                 f"{list(self._executed_pattern)} in earlier steps; every "
                 "captured layer must execute exactly once per forward step"
             )
+        # All validations passed: commit the step's rows atomically. A step
+        # that raised anywhere (in a hook, the forward, or above) contributed
+        # nothing, so the collected rows always stay aligned with the number
+        # of successful steps.
+        for _name, rows in self._step_chunks.items():
+            self._chunks.setdefault(_name, []).append(rows)
+        self._step_chunks = {}
         self._n_steps += 1
 
     def features(self) -> dict[str, torch.Tensor]:
