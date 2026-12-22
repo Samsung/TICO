@@ -349,6 +349,53 @@ def _select_in_cluster(
     )
 
 
+def _cluster_and_select(
+    projected: torch.Tensor,
+    k: int,
+    *,
+    seed: int,
+    representative: RepresentativeMode,
+    max_iter: int,
+    n_init: int,
+) -> SelectionResult:
+    """Cluster an already-projected feature matrix and pick representatives.
+
+    Kept separate from :func:`select_representatives` so that callers that
+    need the projected (clustering-space) matrix themselves -- e.g. the
+    best-layer silhouette scoring -- can project once and reuse the exact
+    same tensor, instead of paying a second SVD per layer and re-deriving a
+    possibly different projection.
+    """
+    labels, centers, inertia = _cluster(
+        projected, k, seed=seed, max_iter=max_iter, n_init=n_init
+    )
+
+    # Recompute the centers from the final assignment. ``_lloyd`` can return
+    # centers that pre-date the last label update or empty-cluster rescue, and
+    # the "centroid" representative rule must measure distance to the true
+    # cluster mean of the returned assignment, not to a stale center.
+    counts = torch.bincount(labels, minlength=k).clamp_min(1)
+    sums = torch.zeros_like(centers)
+    sums.index_add_(0, labels, projected)
+    centers = sums / counts.unsqueeze(1).to(projected.dtype)
+
+    cluster_sizes = torch.bincount(labels, minlength=k)
+    selected_indices = torch.empty(k, dtype=torch.int64)
+    for c in range(k):
+        members = (labels == c).nonzero(as_tuple=True)[0]
+        selected_indices[c] = _select_in_cluster(
+            projected, members, centers, c, representative
+        )
+
+    return SelectionResult(
+        selected_indices=selected_indices,
+        assignments=labels.to(dtype=torch.int64).cpu(),
+        weights=cluster_sizes.to(dtype=torch.float64).cpu(),
+        cluster_sizes=cluster_sizes.to(dtype=torch.int64).cpu(),
+        inertia=inertia,
+    )
+
+
 def select_representatives(
     X: torch.Tensor,
     k: int,
@@ -430,31 +477,11 @@ def select_representatives(
 
     work = X.detach().to(dtype=torch.float64, device=device)
     projected = _project(work, projection, n_components)
-    labels, centers, inertia = _cluster(
-        projected, k, seed=seed, max_iter=max_iter, n_init=n_init
-    )
-
-    # Recompute the centers from the final assignment. ``_lloyd`` can return
-    # centers that pre-date the last label update or empty-cluster rescue, and
-    # the "centroid" representative rule must measure distance to the true
-    # cluster mean of the returned assignment, not to a stale center.
-    counts = torch.bincount(labels, minlength=k).clamp_min(1)
-    sums = torch.zeros_like(centers)
-    sums.index_add_(0, labels, projected)
-    centers = sums / counts.unsqueeze(1).to(projected.dtype)
-
-    cluster_sizes = torch.bincount(labels, minlength=k)
-    selected_indices = torch.empty(k, dtype=torch.int64)
-    for c in range(k):
-        members = (labels == c).nonzero(as_tuple=True)[0]
-        selected_indices[c] = _select_in_cluster(
-            projected, members, centers, c, representative
-        )
-
-    return SelectionResult(
-        selected_indices=selected_indices,
-        assignments=labels.to(dtype=torch.int64).cpu(),
-        weights=cluster_sizes.to(dtype=torch.float64).cpu(),
-        cluster_sizes=cluster_sizes.to(dtype=torch.int64).cpu(),
-        inertia=inertia,
+    return _cluster_and_select(
+        projected,
+        k,
+        seed=seed,
+        representative=representative,
+        max_iter=max_iter,
+        n_init=n_init,
     )

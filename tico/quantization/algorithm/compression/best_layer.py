@@ -34,10 +34,10 @@ from collections.abc import Mapping
 import torch
 
 from tico.quantization.algorithm.compression.selection import (
+    _cluster_and_select,
     _project,
     ProjectionMode,
     RepresentativeMode,
-    select_representatives,
     SelectionResult,
 )
 
@@ -183,27 +183,27 @@ def select_best_layer(
                 f"Best-layer selection requires k < N; layer {name!r} has "
                 f"N={X.shape[0]} rows"
             )
-        result = select_representatives(
-            X,
-            k,
-            seed=seed,
-            projection=projection,
-            n_components=n_components,
-            representative=representative,
-            device=device,
-            max_iter=max_iter,
-            n_init=n_init,
-        )
-        # Stamp the documented provenance: the stored SelectionResult must
-        # carry the layer key that produced it (select_representatives cannot
-        # know it). dataclasses.replace shallow-copies; tensors are shared.
-        selections[name] = dataclasses.replace(result, chosen_layer=name)
-        scored = _project(
+        # Project once per layer: the silhouette must score the exact tensor
+        # the clustering ran on, and PCA's SVD must not run twice per layer.
+        projected = _project(
             X.detach().to(dtype=torch.float64, device=device),
             projection,
             n_components,
         )
-        scores[name] = _silhouette_score(scored, result.assignments)
+        result = _cluster_and_select(
+            projected,
+            k,
+            seed=seed,
+            representative=representative,
+            max_iter=max_iter,
+            n_init=n_init,
+        )
+        # Stamp the documented provenance: the stored SelectionResult must
+        # carry the layer key that produced it (the standalone selection
+        # kernel cannot know it). dataclasses.replace shallow-copies; tensors
+        # are shared.
+        selections[name] = dataclasses.replace(result, chosen_layer=name)
+        scores[name] = _silhouette_score(projected, result.assignments)
 
     chosen = max(sorted(scores), key=lambda name: scores[name])
     return BestLayerSelection(

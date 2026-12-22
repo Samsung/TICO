@@ -15,11 +15,16 @@
 """Tests for the best-layer selection heuristic."""
 
 import unittest
+from unittest import mock
 
 import torch
 from tico.quantization.algorithm.compression.best_layer import (
     _silhouette_score,
     select_best_layer,
+)
+from tico.quantization.algorithm.compression.selection import (
+    _cluster_and_select,
+    _project,
 )
 
 
@@ -127,6 +132,54 @@ class TestSelectBestLayer(unittest.TestCase):
         self.assertEqual(
             best.selections[best.chosen_layer].chosen_layer, best.chosen_layer
         )
+
+    def test_pca_projection_computed_once_per_layer(self):
+        """Clustering and silhouette must reuse one projection per layer.
+
+        With ``projection=pca`` the projection (an SVD) used to run twice per
+        layer -- once inside the selection, once for silhouette scoring --
+        which doubles the dominant cost when evaluating many high-dimensional
+        layers.
+        """
+        features = {"layer.bad": _overlapping(), "layer.good": _separated()}
+        with mock.patch("torch.linalg.svd", side_effect=torch.linalg.svd) as spy:
+            select_best_layer(features, k=3, seed=0, projection="pca")
+        self.assertEqual(
+            spy.call_count,
+            len(features),
+            "projection ran more than once per layer",
+        )
+
+    def test_pca_scores_match_single_projection_reference(self):
+        """Scores equal a reference that projects once and reuses the tensor.
+
+        The projection is deterministic, so the previous double projection was
+        numerically equivalent; this pins the single-projection behavior and
+        that silhouette scoring happens in the clustering space.
+        """
+        features = {"layer.bad": _overlapping(), "layer.good": _separated()}
+        best = select_best_layer(features, k=3, seed=0, projection="pca")
+        for name, X in features.items():
+            projected = _project(X.detach().to(torch.float64), "pca", 64)
+            ref = _cluster_and_select(
+                projected,
+                3,
+                seed=0,
+                representative="medoid",
+                max_iter=300,
+                n_init=10,
+            )
+            self.assertEqual(
+                best.selections[name].selected_indices.tolist(),
+                ref.selected_indices.tolist(),
+                f"layer {name}: selection differs from single-projection ref",
+            )
+            self.assertAlmostEqual(
+                best.scores[name],
+                _silhouette_score(projected, ref.assignments),
+                places=12,
+                msg=f"layer {name}: score differs from single-projection ref",
+            )
 
     def test_selections_are_reusable(self):
         good = _separated()
