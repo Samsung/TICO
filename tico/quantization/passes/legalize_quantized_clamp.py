@@ -37,13 +37,10 @@ from tico.utils.trace_decorators import (
     trace_const_diff_on_pass,
     trace_graph_diff_on_pass,
 )
-from tico.utils.utils import quant_min_max
+from tico.utils.utils import quant_min_max, quant_storage_dtype
 from tico.utils.validate_args_kwargs import ClampArgs
 
-_SUPPORTED_DTYPES: dict[str, torch.dtype] = {
-    "uint8": torch.uint8,
-    "int16": torch.int16,
-}
+_SUPPORTED_DTYPES = {"uint4", "uint8", "int16"}
 
 
 def _copy_qparam(qparam: QuantParam) -> QuantParam:
@@ -95,7 +92,7 @@ def _validate_qparam(
             f"Quantized Clamp at {context} has zero_point={zero_point} outside "
             f"[{qmin}, {qmax}]."
         )
-    return scale, zero_point, qmin, qmax, _SUPPORTED_DTYPES[qparam.dtype]
+    return scale, zero_point, qmin, qmax, quant_storage_dtype(qparam.dtype)
 
 
 def _get_canonical_qparam(
