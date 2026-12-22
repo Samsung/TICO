@@ -158,14 +158,16 @@ class TestSelectBestLayer(unittest.TestCase):
         that silhouette scoring happens in the clustering space.
         """
         features = {"layer.bad": _overlapping(), "layer.good": _separated()}
-        best = select_best_layer(features, k=3, seed=0, projection="pca")
+        best = select_best_layer(
+            features, k=3, seed=0, projection="pca", representative="centroid"
+        )
         for name, X in features.items():
             projected = _project(X.detach().to(torch.float64), "pca", 64)
             ref = _cluster_and_select(
                 projected,
                 3,
                 seed=0,
-                representative="medoid",
+                representative="centroid",
                 max_iter=300,
                 n_init=10,
             )

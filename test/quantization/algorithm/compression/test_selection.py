@@ -131,6 +131,25 @@ class TestSelectRepresentatives(unittest.TestCase):
         with self.assertRaisesRegex(TypeError, "torch.Tensor"):
             select_representatives([[1.0, 2.0]], 1, seed=0)  # type: ignore[arg-type]
 
+    def test_default_representative_is_centroid(self):
+        """The default rule matches the reference draft: nearest-to-centroid.
+
+        Regression for the reviewer's example: in a single cluster containing
+        ``[0, 1, 2, 3, 14]`` the medoid rule picks ``2`` (smallest total
+        intra-cluster distance) while the nearest-to-centroid rule picks
+        ``3``. The default must be the centroid rule, which follows the
+        reference draft (#782) and the k-means objective.
+        """
+        X = torch.tensor([[0.0], [1.0], [2.0], [3.0], [14.0]])
+        default = select_representatives(X, 1, n_init=1)
+        explicit = select_representatives(X, 1, n_init=1, representative="centroid")
+        self.assertEqual(
+            default.selected_indices.tolist(), explicit.selected_indices.tolist()
+        )
+        # The chosen representative is the value 3 (nearest to the mean 4),
+        # not the medoid 2.
+        self.assertEqual(default.selected_indices.tolist(), [3])
+
     def test_medoid_vs_centroid(self):
         X = _blob_features()
         medoid = select_representatives(X, 3, seed=7, representative="medoid")

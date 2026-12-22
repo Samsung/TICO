@@ -19,11 +19,14 @@ sizes through the existing opt-in ``GPTQConfig.sample_weights`` knob.
   sklearn/scipy dependency). Input: a feature matrix ``(N, D)`` plus options;
   output: a frozen `SelectionResult` with `selected_indices`, `assignments`,
   `weights` (cluster sizes, `weights.sum() == N`), cluster sizes and inertia.
-  Optional ``"pca"`` pre-projection (``"none"`` is the default no-op), medoid
-  or nearest-to-centroid representatives, and an optional ``device`` for the
-  clustering compute. Everything is driven by an explicit seed, so identical
-  inputs and seed always produce identical output on the same device and
-  build.
+  Optional ``"pca"`` pre-projection (``"none"`` is the default no-op) and an
+  optional ``device`` for the clustering compute. The representative rule
+  defaults to nearest-to-centroid (matching the TICO reference draft #782
+  and the k-means objective, O(m) per cluster of size m); ``"medoid"``
+  (smallest total intra-cluster distance, O(m^2) pairwise distances per
+  cluster) is available as an option for the T11b ablation. Everything is
+  driven by an explicit seed, so identical inputs and seed always produce
+  identical output on the same device and build.
 - [`collector.py`](./collector.py) — model-agnostic activation-feature
   collector. Forward hooks capture per-sample, per-layer **input**
   activations by default (``capture="output"`` switches to layer outputs) and
@@ -101,7 +104,9 @@ Hessian-preservation objective:
 
 T11b (recipe integration) will evaluate, at equal calibration budget:
 random subsampling, k-means selection without cluster weights, k-means with
-cluster-size weights (the default here), and second-moment-aware features
+cluster-size weights (the default here), medoid vs nearest-to-centroid
+representative rules (no experimental evidence currently favors either; the
+default follows the reference draft), and second-moment-aware features
 (``pooling="rms"``), comparing the layer-wise relative Hessian error
 ``||H - H_hat||_F / ||H||_F``, downstream quantization accuracy, and
 end-to-end calibration time including feature collection. The Hessian error

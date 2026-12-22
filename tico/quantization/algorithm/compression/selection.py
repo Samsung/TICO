@@ -48,9 +48,16 @@ ProjectionMode = Literal["none", "pca"]
 RepresentativeMode = Literal["medoid", "centroid"]
 """How to pick one representative sample per cluster.
 
+- ``"centroid"`` (default): the cluster member nearest to the cluster
+  centroid. Matches the TICO reference draft (#782), runs in O(m) per
+  cluster of size m, and is the natural choice for a k-means partition: the
+  representative minimizes the distance to the mean the cluster was built
+  around.
 - ``"medoid"``: the cluster member with the smallest total intra-cluster
-  distance (matches the reference draft behavior).
-- ``"centroid"``: the cluster member nearest to the cluster centroid.
+  distance. Optimizes a different objective and can pick a different member
+  (e.g. cluster ``[0, 1, 2, 3, 14]``: medoid ``2``, nearest-to-centroid
+  ``3``); requires O(m^2) pairwise distances per cluster. Kept as an option
+  for the T11b representative-rule ablation.
 
 Both are computed in the clustering space, i.e. after the optional
 ``projection`` has been applied.
@@ -403,7 +410,7 @@ def select_representatives(
     seed: int = 0,
     projection: ProjectionMode = "none",
     n_components: int = 64,
-    representative: RepresentativeMode = "medoid",
+    representative: RepresentativeMode = "centroid",
     device: torch.device | None = None,
     max_iter: int = 300,
     n_init: int = 10,
