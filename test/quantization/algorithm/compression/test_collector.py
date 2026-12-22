@@ -45,6 +45,62 @@ class _SharedModule(nn.Module):
         return self.shared(self.shared(x))
 
 
+class _SplitBatchModelDictInput(nn.Module):
+    """Same as _SplitBatchModel but invoked with a mapping sample.
+
+    The batch size of a mapping sample cannot be inferred, so the cross-layer
+    per-step batch comparison is the check that fires.
+    """
+
+    def __init__(self):
+        super().__init__()
+        self.layer_a = nn.Linear(4, 4)
+        self.layer_b = nn.Linear(4, 4)
+
+    def forward(self, x):
+        y = self.layer_a(x)
+        return self.layer_b(y[0:1])
+
+
+class _FlattenBatchModel(nn.Module):
+    """Flattens the batch and token dimensions before the captured layer.
+
+    Reviewer follow-up example: ``Flatten(0, 1)`` turns a ``(B, T, D)`` input
+    into ``(B * T, D)``, so every token would be pooled as an independent
+    calibration sample.
+    """
+
+    def __init__(self):
+        super().__init__()
+        self.flatten = nn.Flatten(0, 1)
+        self.lin = nn.Linear(2, 2)
+
+    def forward(self, x):
+        return self.lin(self.flatten(x))
+
+
+class _SequenceFlattenModel(nn.Module):
+    """Flattens the first (sequence-of-tensors) sample's token dimension."""
+
+    def __init__(self):
+        super().__init__()
+        self.lin = nn.Linear(4, 2)
+
+    def forward(self, ids, mask):
+        return self.lin(ids.reshape(-1, ids.shape[-1]))
+
+
+class _SequenceModel(nn.Module):
+    """Passes the first sequence element through unchanged (well-formed)."""
+
+    def __init__(self):
+        super().__init__()
+        self.lin = nn.Linear(4, 2)
+
+    def forward(self, ids, mask):
+        return self.lin(ids)
+
+
 class _ConditionalModel(nn.Module):
     """Executes exactly one of two layers per forward, alternating by input."""
 
@@ -349,6 +405,61 @@ class TestActivationFeatureCollector(unittest.TestCase):
     def test_rejects_inconsistent_per_step_batch_dimensions(self):
         model = _SplitBatchModel().eval()
         samples = [torch.randn(2, 4)]
+        # The sample-batch check fires first: layer_b's 1 row disagrees with
+        # the sample's batch size 2 (a strictly more precise diagnosis than
+        # the cross-layer batch comparison, which it precedes).
+        with self.assertRaisesRegex(ValueError, "batch size 2"):
+            collect_activation_features(model, samples, device=torch.device("cpu"))
+
+    def test_rejects_batch_flattening_layer(self):
+        """Reviewer follow-up regression: batch-flattening layers are caught.
+
+        ``Flatten(0, 1)`` turns a ``(1, 5, 2)`` sample into a ``(5, 2)``
+        Linear input, so each token would be pooled as an independent sample:
+        2 samples produced 10 feature rows and ``selected_indices`` pointed
+        outside the calibration set. The captured row count must match the
+        sample's batch size.
+        """
+        model = _FlattenBatchModel().eval()
+        samples = [torch.full((1, 5, 2), 1.0), torch.full((1, 5, 2), 2.0)]
+        with self.assertRaisesRegex(ValueError, "batch size 1"):
+            collect_activation_features(model, samples, layer_types=(nn.Linear,))
+
+    def test_batched_sample_rows_match_sample_batch(self):
+        """Positive control: genuine batched samples still pass the check."""
+        model = nn.Sequential(nn.Linear(4, 3)).eval()
+        samples = [torch.randn(2, 5, 4), torch.randn(1, 5, 4)]
+        features = collect_activation_features(model, samples)
+        self.assertEqual(features["0"].shape[0], 3)
+
+    def test_sequence_sample_batch_size_checked(self):
+        """Sequence samples: the first tensor's leading dim is the batch.
+
+        A flattening layer inside a ``(ids, mask)`` invocation is rejected,
+        while a well-formed layer that preserves the batch passes.
+        """
+        samples = [
+            (torch.randn(2, 3, 4), torch.ones(2, 3)),
+            (torch.randn(3, 3, 4), torch.ones(3, 3)),
+        ]
+        with self.assertRaisesRegex(ValueError, "batch size 2"):
+            collect_activation_features(
+                _SequenceFlattenModel().eval(), samples, layer_types=(nn.Linear,)
+            )
+        features = collect_activation_features(
+            _SequenceModel().eval(), samples, layer_types=(nn.Linear,)
+        )
+        self.assertEqual(features["lin"].shape[0], 5)
+
+    def test_cross_layer_batch_check_fires_for_mapping_samples(self):
+        """Mapping samples: batch size is not inferable, cross-layer check fires.
+
+        The sample-batch check is skipped for mapping samples (the
+        batch-carrying tensor is ambiguous); the per-step cross-layer batch
+        comparison remains the guard against batch-mismatching layers.
+        """
+        model = _SplitBatchModelDictInput().eval()
+        samples = [{"x": torch.randn(2, 4)}]
         with self.assertRaisesRegex(ValueError, "same batch"):
             collect_activation_features(model, samples, device=torch.device("cpu"))
 

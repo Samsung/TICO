@@ -96,6 +96,27 @@ def _resolve_layers(
     return {name: found[name] for name in layer_names}
 
 
+def _expected_batch_size(sample: Any) -> int | None:
+    """Batch size of a calibration sample, when unambiguously determinable.
+
+    The collector's convention is that dimension 0 of the sample tensor is the
+    batch. For a tensor sample that is ``sample.shape[0]`` (a 1-D sample counts
+    as a batch of one); for the common sequence-of-tensors invocation (e.g.
+    ``(input_ids, attention_mask)``) it is the leading dimension of the first
+    tensor. For any other structure (e.g. keyword mappings or nested kwargs,
+    where the batch-carrying tensor is ambiguous) the batch size cannot be
+    inferred and ``None`` is returned: the sample-batch check is then skipped
+    and the alignment contract must be honored by the caller.
+    """
+    if isinstance(sample, torch.Tensor):
+        return int(sample.shape[0]) if sample.dim() > 0 else 1
+    if isinstance(sample, Sequence) and not isinstance(sample, (str, bytes)):
+        for item in sample:
+            if isinstance(item, torch.Tensor):
+                return int(item.shape[0]) if item.dim() > 0 else 1
+    return None
+
+
 def _pooled_per_sample(activation: torch.Tensor, pooling: PoolingMode) -> torch.Tensor:
     """Reduce one activation to per-sample pooled feature vectors.
 
@@ -137,9 +158,15 @@ class ActivationFeatureCollector:
     samples, :meth:`step` validates every forward: each captured layer must
     execute exactly once (a shared/recurrent module invoked twice per forward
     is rejected), all layers executing in one step must produce the same
-    number of rows (per-step batch check), and the set of executing layers
-    must be identical in every step (conditionally executing layers are
-    rejected). Layers that never execute in any step are omitted with a
+    number of rows (per-step batch check), the number of rows must match the
+    sample's batch size whenever that can be inferred from the sample (tensor
+    samples: dimension 0; sequence samples: the leading dimension of the
+    first tensor) -- this rejects layers that flatten the batch into tokens,
+    e.g. ``Flatten(0, 1)`` or ``view(-1, D)`` -- and the set of executing
+    layers must be identical in every step (conditionally executing layers
+    are rejected). For sample structures where the batch size cannot be
+    inferred (mappings, custom forward callables) the sample-batch check is
+    skipped. Layers that never execute in any step are omitted with a
     warning. Forward hooks
     are registered on ``__enter__`` and always removed on ``__exit__``,
     including on exceptions. The model and the inputs are never mutated, and
@@ -203,6 +230,7 @@ class ActivationFeatureCollector:
         # Per-forward validation state (see step() and the hook below).
         self._step_counts: dict[str, int] = {}
         self._step_batch: dict[str, int] = {}
+        self._step_expected_rows: int | None = None
         self._executed_pattern: tuple[str, ...] | None = None
 
     @property
@@ -251,6 +279,19 @@ class ActivationFeatureCollector:
                         f"({type(activation)}); it cannot be pooled"
                     )
                 pooled = _pooled_per_sample(activation, self._pooling)
+                if (
+                    self._step_expected_rows is not None
+                    and int(pooled.shape[0]) != self._step_expected_rows
+                ):
+                    raise ValueError(
+                        f"Layer {_name} produced {int(pooled.shape[0])} feature "
+                        f"rows in one forward step while the calibration "
+                        f"sample has batch size {self._step_expected_rows}; "
+                        "the captured activation must preserve the sample "
+                        "batch dimension (a layer that flattens the batch "
+                        "into tokens, e.g. Flatten(0, 1) or view(-1, D), "
+                        "breaks the row-to-sample alignment)"
+                    )
                 if _name in self._step_counts:
                     raise ValueError(
                         f"Layer {_name} executed more than once during a "
@@ -309,6 +350,7 @@ class ActivationFeatureCollector:
         self._step_counts.clear()
         self._step_batch.clear()
         moved = _move_sample_to_device(sample, self._device)
+        self._step_expected_rows = _expected_batch_size(moved)
         if self._forward is not None:
             self._forward(self._model, moved)
         elif isinstance(moved, Mapping):
@@ -344,8 +386,9 @@ class ActivationFeatureCollector:
         Raises:
             ValueError: If captured layers disagree on the number of rows.
                 :meth:`step` already validates per-forward execution counts,
-                shared-module invocations and per-step batch sizes, so this
-                total-count check is a backstop; consuming misaligned
+                shared-module invocations, per-step batch sizes and the
+                captured batch dimension against the sample batch size, so
+                this total-count check is a backstop; consuming misaligned
                 matrices as a per-sample feature table would silently break
                 the downstream selection indices and weights.
         """
@@ -433,8 +476,9 @@ def collect_activation_features(
             model has no parameters and ``device`` is not given, a captured
             layer executes more than once per forward or executes
             conditionally across forwards, captured layers disagree on
-            per-step batch sizes or total row counts, or
-            ``capture``/``pooling`` is unknown.
+            per-step batch sizes or total row counts, a captured layer's row
+            count disagrees with the sample batch size (when inferable from
+            the sample), or ``capture``/``pooling`` is unknown.
     """
     collector = ActivationFeatureCollector(
         model,

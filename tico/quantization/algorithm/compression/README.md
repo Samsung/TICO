@@ -40,7 +40,14 @@ sizes through the existing opt-in ``GPTQConfig.sample_weights`` knob.
   alignment is validated per forward: each captured layer must execute
   exactly once per step with a common batch size, and the executing-layer
   set must be identical across steps (``ValueError`` otherwise — e.g. for
-  shared/recurrent modules or conditionally executing layers). Forwards run
+  shared/recurrent modules or conditionally executing layers). The captured
+  row count must also match the sample's batch size whenever that can be
+  inferred from the sample (tensor samples: dimension 0; sequence samples:
+  the leading dimension of the first tensor), which rejects layers that
+  flatten the batch into tokens (e.g. ``Flatten(0, 1)`` or
+  ``view(-1, hidden)``); for sample structures where the batch size cannot
+  be inferred (mappings, custom forward callables) this check is skipped and
+  the caller must ensure the layers preserve the batch dimension. Forwards run
   under ``no_grad`` with the model temporarily in evaluation mode (BatchNorm
   statistics frozen, Dropout disabled); original training flags are restored
   afterwards, including on exceptions.
