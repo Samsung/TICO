@@ -37,7 +37,10 @@ sizes through the existing opt-in ``GPTQConfig.sample_weights`` knob.
   alignment is validated per forward: each captured layer must execute
   exactly once per step with a common batch size, and the executing-layer
   set must be identical across steps (``ValueError`` otherwise — e.g. for
-  shared/recurrent modules or conditionally executing layers).
+  shared/recurrent modules or conditionally executing layers). Forwards run
+  under ``no_grad`` with the model temporarily in evaluation mode (BatchNorm
+  statistics frozen, Dropout disabled); original training flags are restored
+  afterwards, including on exceptions.
   Layer selection uses the generic ``find_layers`` matcher, so no
   model-family names appear. Also provides ``concatenate_layer_features``
   for the "all layers" concat mode (documented scaling semantics).

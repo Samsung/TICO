@@ -399,13 +399,50 @@ class TestActivationFeatureCollector(unittest.TestCase):
     def test_model_and_inputs_not_mutated(self):
         model = _two_layer_model()
         params = {n: p.clone() for n, p in model.named_parameters()}
+        buffers = {n: b.clone() for n, b in model.named_buffers()}
         samples = self._samples()
         originals = [s.clone() for s in samples]
         collect_activation_features(model, samples)
         for n, p in model.named_parameters():
             self.assertTrue(torch.equal(params[n], p))
+        for n, b in model.named_buffers():
+            self.assertTrue(torch.equal(buffers[n], b), f"buffer {n} mutated")
         for before, after in zip(originals, samples):
             self.assertTrue(torch.equal(before, after))
+
+    def test_training_mode_model_buffers_are_not_updated(self):
+        """Reviewer example: training-mode BatchNorm must not update stats.
+
+        ``torch.no_grad()`` alone does not stop BatchNorm from updating its
+        running buffers; the collector temporarily switches the model to
+        evaluation mode and restores the original training flags.
+        """
+        model = nn.Sequential(nn.BatchNorm1d(8), nn.Linear(8, 4))  # train mode
+        before = {n: (b.clone()) for n, b in model.named_buffers()}
+        features = collect_activation_features(
+            model, [torch.ones(4, 8)], device=torch.device("cpu")
+        )
+        # Only the Linear is captured by default; its input is the frozen
+        # BatchNorm output (eval mode: running statistics, not batch stats).
+        self.assertEqual(set(features), {"1"})
+        self.assertEqual(features["1"].shape, (4, 8))
+        for n, b in model.named_buffers():
+            self.assertTrue(torch.equal(before[n], b), f"buffer {n} mutated")
+        # Original training flags restored.
+        self.assertTrue(model.training)
+        self.assertTrue(all(m.training for m in model.modules()))
+
+    def test_training_flags_restored_on_exception(self):
+        model = _two_layer_model().train()
+        collector = ActivationFeatureCollector(model)
+        with self.assertRaisesRegex(RuntimeError, "boom"):
+            with collector:
+                raise RuntimeError("boom")
+        self.assertTrue(model.training)
+        self.assertTrue(all(m.training for m in model.modules()))
+        # Hooks removed on the exception path too.
+        self.assertEqual(collector._handles, [])
+        self.assertFalse(any(m._forward_hooks for m in model.modules()))
 
     def test_step_requires_context_manager(self):
         collector = ActivationFeatureCollector(_two_layer_model())

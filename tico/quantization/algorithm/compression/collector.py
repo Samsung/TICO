@@ -143,7 +143,10 @@ class ActivationFeatureCollector:
     warning. Forward hooks
     are registered on ``__enter__`` and always removed on ``__exit__``,
     including on exceptions. The model and the inputs are never mutated, and
-    forwards run under ``torch.no_grad()``.
+    forwards run under ``torch.no_grad()``: the model is also temporarily
+    switched to evaluation mode for the forwards (freezing BatchNorm running
+    statistics and disabling Dropout) and the original per-module training
+    flags are restored on ``__exit__``, including on exceptions.
 
     Args:
         model: The model to run.
@@ -194,6 +197,7 @@ class ActivationFeatureCollector:
             self._device = param.device
         self._forward = forward
         self._handles: list[torch.utils.hooks.RemovableHandle] = []
+        self._training_flags: list[tuple[nn.Module, bool]] | None = None
         self._chunks: dict[str, list[torch.Tensor]] = {}
         self._n_steps = 0
         # Per-forward validation state (see step() and the hook below).
@@ -207,6 +211,20 @@ class ActivationFeatureCollector:
         return tuple(self._layers)
 
     def __enter__(self) -> "ActivationFeatureCollector":
+        # Evaluation mode for the forwards: BatchNorm running statistics must
+        # not update and Dropout must not randomize the captured features.
+        # Original per-module training flags are restored on __exit__, also
+        # when an exception propagates.
+        self._training_flags = [(m, m.training) for m in self._model.modules()]
+        self._model.eval()
+        try:
+            self._register_hooks()
+        except BaseException:
+            self._restore_training_flags()
+            raise
+        return self
+
+    def _register_hooks(self) -> None:
         for name, module in self._layers.items():
 
             def hook(
@@ -260,10 +278,16 @@ class ActivationFeatureCollector:
                 )
 
             self._handles.append(module.register_forward_hook(hook))
-        return self
+
+    def _restore_training_flags(self) -> None:
+        if self._training_flags is not None:
+            for module, training in self._training_flags:
+                module.training = training
+            self._training_flags = None
 
     def __exit__(self, exc_type, exc_value, traceback) -> None:
         self._remove_hooks()
+        self._restore_training_flags()
 
     def _remove_hooks(self) -> None:
         for handle in self._handles:
