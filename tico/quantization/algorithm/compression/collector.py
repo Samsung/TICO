@@ -133,9 +133,14 @@ class ActivationFeatureCollector:
 
     Each :meth:`step` call must correspond to exactly one model forward
     invocation for one calibration sample (a batched sample yields one feature
-    row per batch element), and every captured layer must execute exactly once
-    per forward; :meth:`features` rejects inconsistent execution counts
-    because they silently break the row-to-sample alignment. Forward hooks
+    row per batch element). To keep feature rows aligned with calibration
+    samples, :meth:`step` validates every forward: each captured layer must
+    execute exactly once (a shared/recurrent module invoked twice per forward
+    is rejected), all layers executing in one step must produce the same
+    number of rows (per-step batch check), and the set of executing layers
+    must be identical in every step (conditionally executing layers are
+    rejected). Layers that never execute in any step are omitted with a
+    warning. Forward hooks
     are registered on ``__enter__`` and always removed on ``__exit__``,
     including on exceptions. The model and the inputs are never mutated, and
     forwards run under ``torch.no_grad()``.
@@ -191,6 +196,10 @@ class ActivationFeatureCollector:
         self._handles: list[torch.utils.hooks.RemovableHandle] = []
         self._chunks: dict[str, list[torch.Tensor]] = {}
         self._n_steps = 0
+        # Per-forward validation state (see step() and the hook below).
+        self._step_counts: dict[str, int] = {}
+        self._step_batch: dict[str, int] = {}
+        self._executed_pattern: tuple[str, ...] | None = None
 
     @property
     def layer_names(self) -> tuple[str, ...]:
@@ -224,6 +233,26 @@ class ActivationFeatureCollector:
                         f"({type(activation)}); it cannot be pooled"
                     )
                 pooled = _pooled_per_sample(activation, self._pooling)
+                if _name in self._step_counts:
+                    raise ValueError(
+                        f"Layer {_name} executed more than once during a "
+                        "single forward step (e.g. a shared or recurrent "
+                        "module); the extra rows would misalign feature rows "
+                        "with calibration samples"
+                    )
+                self._step_counts[_name] = 1
+                rows = int(pooled.shape[0])
+                if self._step_batch:
+                    first_name = next(iter(self._step_batch))
+                    if rows != self._step_batch[first_name]:
+                        raise ValueError(
+                            f"Layer {_name} produced {rows} feature rows in "
+                            f"one forward step while layer {first_name} "
+                            f"produced {self._step_batch[first_name]}; all "
+                            "captured layers must see the same batch in a "
+                            "step"
+                        )
+                self._step_batch[_name] = rows
                 # Accumulate pooled statistics only: the raw activation is
                 # never retained.
                 self._chunks.setdefault(_name, []).append(
@@ -253,6 +282,8 @@ class ActivationFeatureCollector:
                 "ActivationFeatureCollector must be entered (used as a "
                 "context manager) before calling step()"
             )
+        self._step_counts.clear()
+        self._step_batch.clear()
         moved = _move_sample_to_device(sample, self._device)
         if self._forward is not None:
             self._forward(self._model, moved)
@@ -262,6 +293,19 @@ class ActivationFeatureCollector:
             self._model(*moved)
         else:
             self._model(moved)
+        # The set of layers that executed must be identical in every step;
+        # otherwise rows cannot stay aligned with calibration samples (a
+        # layer running conditionally shifts all subsequent rows).
+        pattern = tuple(sorted(self._step_counts))
+        if self._executed_pattern is None:
+            self._executed_pattern = pattern
+        elif pattern != self._executed_pattern:
+            raise ValueError(
+                "Captured layers executed conditionally across steps: "
+                f"{list(pattern)} executed in this step but "
+                f"{list(self._executed_pattern)} in earlier steps; every "
+                "captured layer must execute exactly once per forward step"
+            )
         self._n_steps += 1
 
     def features(self) -> dict[str, torch.Tensor]:
@@ -274,10 +318,12 @@ class ActivationFeatureCollector:
         pooled in fp32 on-device and accumulated in fp64 on the CPU.
 
         Raises:
-            ValueError: If captured layers disagree on the number of rows,
-                which means some layer executed more than once per forward
-                (e.g. a shared/recurrent module); consuming such matrices as
-                a per-sample feature table would silently misalign samples.
+            ValueError: If captured layers disagree on the number of rows.
+                :meth:`step` already validates per-forward execution counts,
+                shared-module invocations and per-step batch sizes, so this
+                total-count check is a backstop; consuming misaligned
+                matrices as a per-sample feature table would silently break
+                the downstream selection indices and weights.
         """
         skipped = [name for name in self._layers if name not in self._chunks]
         if skipped:
@@ -360,9 +406,11 @@ def collect_activation_features(
     Raises:
         KeyError: If a requested ``layer_names`` entry is absent.
         ValueError: If no layer matches and ``layer_names`` is ``None``, the
-            model has no parameters and ``device`` is not given, captured
-            layers disagree on row counts, or ``capture``/``pooling`` is
-            unknown.
+            model has no parameters and ``device`` is not given, a captured
+            layer executes more than once per forward or executes
+            conditionally across forwards, captured layers disagree on
+            per-step batch sizes or total row counts, or
+            ``capture``/``pooling`` is unknown.
     """
     collector = ActivationFeatureCollector(
         model,

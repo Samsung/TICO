@@ -33,7 +33,11 @@ sizes through the existing opt-in ``GPTQConfig.sample_weights`` knob.
   ``pooling="rms"`` pools per-channel root mean squares instead — a
   second-moment-aware scale (see Limitations). Input capture is the default
   because it matches the space the GPTQ Hessian is computed in, so
-  cluster-size weights weight that Hessian consistently.
+  cluster-size weights weight that Hessian consistently. Row-to-sample
+  alignment is validated per forward: each captured layer must execute
+  exactly once per step with a common batch size, and the executing-layer
+  set must be identical across steps (``ValueError`` otherwise — e.g. for
+  shared/recurrent modules or conditionally executing layers).
   Layer selection uses the generic ``find_layers`` matcher, so no
   model-family names appear. Also provides ``concatenate_layer_features``
   for the "all layers" concat mode (documented scaling semantics).

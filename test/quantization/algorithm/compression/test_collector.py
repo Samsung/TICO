@@ -34,6 +34,44 @@ def _two_layer_model(seed: int = 0) -> nn.Sequential:
     ).eval()
 
 
+class _SharedModule(nn.Module):
+    """Executes the same submodule twice per forward (reviewer example)."""
+
+    def __init__(self):
+        super().__init__()
+        self.shared = nn.Linear(4, 4)
+
+    def forward(self, x):
+        return self.shared(self.shared(x))
+
+
+class _ConditionalModel(nn.Module):
+    """Executes exactly one of two layers per forward, alternating by input."""
+
+    def __init__(self):
+        super().__init__()
+        self.layer_a = nn.Linear(4, 4)
+        self.layer_b = nn.Linear(4, 4)
+
+    def forward(self, x):
+        if x.sum() > 0:
+            return self.layer_a(x)
+        return self.layer_b(x)
+
+
+class _SplitBatchModel(nn.Module):
+    """Feeds different batch sizes to two captured layers in one forward."""
+
+    def __init__(self):
+        super().__init__()
+        self.layer_a = nn.Linear(4, 4)
+        self.layer_b = nn.Linear(4, 4)
+
+    def forward(self, x):
+        y = self.layer_a(x)
+        return self.layer_b(y[0:1])
+
+
 class TestActivationFeatureCollector(unittest.TestCase):
     def _samples(self, n: int = 3):
         generator = torch.Generator().manual_seed(11)
@@ -159,7 +197,7 @@ class TestActivationFeatureCollector(unittest.TestCase):
         )
         self.assertEqual(collector._device, torch.device("cpu"))
 
-    def test_features_reject_inconsistent_row_counts(self):
+    def test_step_rejects_shared_module_with_consistent_layer(self):
         class Reuse(nn.Module):
             def __init__(self):
                 super().__init__()
@@ -174,8 +212,22 @@ class TestActivationFeatureCollector(unittest.TestCase):
         model = Reuse().eval()
         collector = ActivationFeatureCollector(model)
         with collector:
-            for sample in self._samples(2):
-                collector.step(sample)
+            # Fail fast at the first offending sample, not at features().
+            with self.assertRaisesRegex(ValueError, "more than once"):
+                collector.step(self._samples(1)[0])
+
+    def test_features_backstop_rejects_inconsistent_row_counts(self):
+        """The totals check is a backstop for state that bypasses step().
+
+        step() validation makes this unreachable through normal use; the
+        chunks are injected directly to pin the backstop behavior.
+        """
+        model = _two_layer_model()
+        collector = ActivationFeatureCollector(model)
+        collector._chunks = {
+            "0": [torch.zeros(2, 8, dtype=torch.float64)],
+            "2": [torch.zeros(3, 6, dtype=torch.float64)],
+        }
         with self.assertRaisesRegex(ValueError, "inconsistent row counts"):
             collector.features()
 
@@ -264,6 +316,56 @@ class TestActivationFeatureCollector(unittest.TestCase):
         # Default remains mean pooling: untouched behavior.
         default_feats = collect_activation_features(model, self._samples())
         self.assertFalse(torch.equal(default_feats["0"], features["0"]))
+
+    def test_rejects_shared_module_executed_twice_per_forward(self):
+        """Reviewer example: ``self.shared(self.shared(x))`` doubles the rows.
+
+        The old totals-only validation passed silently here (one captured
+        layer, self-consistent row count), producing rows outside the
+        calibration set and ``weights.sum()`` beyond the sample count.
+        """
+        model = _SharedModule().eval()
+        samples = [torch.randn(1, 4) for _ in range(2)]
+        with self.assertRaisesRegex(ValueError, "more than once"):
+            collect_activation_features(
+                model,
+                samples,
+                layer_names=["shared"],
+                device=torch.device("cpu"),
+            )
+
+    def test_rejects_conditionally_executing_layers_with_equal_totals(self):
+        """Layers alternating per sample: totals match, rows still misalign.
+
+        Each layer produces one row in total, so the old totals-only
+        validation passed; per-step validation rejects the conditional
+        execution pattern instead.
+        """
+        model = _ConditionalModel().eval()
+        samples = [torch.ones(1, 4), -torch.ones(1, 4)]
+        with self.assertRaisesRegex(ValueError, "conditionally"):
+            collect_activation_features(model, samples, device=torch.device("cpu"))
+
+    def test_rejects_inconsistent_per_step_batch_dimensions(self):
+        model = _SplitBatchModel().eval()
+        samples = [torch.randn(2, 4)]
+        with self.assertRaisesRegex(ValueError, "same batch"):
+            collect_activation_features(model, samples, device=torch.device("cpu"))
+
+    def test_step_batch_may_vary_across_steps(self):
+        """Batched samples are legitimate: B may differ across steps.
+
+        What must stay constant is the executing-layer set and the batch
+        agreement *within* a step, not the batch size across steps.
+        """
+        model = _two_layer_model()
+        features = collect_activation_features(
+            model,
+            [torch.randn(2, 5, 8), torch.randn(1, 5, 8)],
+            device=torch.device("cpu"),
+        )
+        self.assertEqual(features["0"].shape, (3, 8))
+        self.assertEqual(features["2"].shape, (3, 6))
 
     def test_hooks_removed_after_success(self):
         model = _two_layer_model()
