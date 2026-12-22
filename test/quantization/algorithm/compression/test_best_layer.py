@@ -31,7 +31,7 @@ from tico.quantization.algorithm.compression.selection import (
 def _naive_silhouette(X: torch.Tensor, labels: torch.Tensor) -> float:
     """Straightforward per-sample reference implementation of the criterion."""
     n = X.shape[0]
-    dist = torch.cdist(X, X)
+    dist = torch.cdist(X, X, compute_mode="donot_use_mm_for_euclid_dist")
     unique = torch.unique(labels)
     if unique.numel() < 2:
         return 0.0
@@ -83,6 +83,30 @@ class TestSelectBestLayer(unittest.TestCase):
         )
         # Degenerate: a single cluster scores 0.
         self.assertEqual(_silhouette_score(X, torch.zeros(40, dtype=torch.long)), 0.0)
+
+    def test_translation_invariance_of_silhouette_and_best_layer(self):
+        """A common offset must not change silhouette scores or the choice.
+
+        ``torch.cdist`` switches to a matrix-multiplication distance
+        expansion once either point set has more than 25 rows; that
+        expansion loses precision under a large common offset and scored the
+        perfectly separated layer 0.0 after a ``+1e9`` translation, which
+        flipped the best-layer choice to the worse layer (reviewer
+        regression; N=32 crosses the 25-row threshold).
+        """
+        good = torch.tensor([[0.0]] * 16 + [[1.0]] * 16, dtype=torch.float64)
+        other = torch.arange(32, dtype=torch.float64).reshape(-1, 1)
+        labels = torch.tensor([0] * 16 + [1] * 16)
+
+        base = _silhouette_score(good, labels)
+        shifted = _silhouette_score(good + 1e9, labels)
+        self.assertAlmostEqual(base, 1.0, places=9)
+        self.assertAlmostEqual(shifted, base, places=9)
+
+        features = {"layer.good": good + 1e9, "layer.other": other}
+        result = select_best_layer(features, k=2, seed=0)
+        self.assertEqual(result.chosen_layer, "layer.good")
+        self.assertAlmostEqual(result.scores["layer.good"], 1.0, places=9)
 
     def test_prefers_the_separating_layer(self):
         good = _separated()

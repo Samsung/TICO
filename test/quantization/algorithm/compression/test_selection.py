@@ -215,6 +215,35 @@ class TestSelectRepresentatives(unittest.TestCase):
         self.assertAlmostEqual(b.inertia, a.inertia, places=6)
         self.assertEqual(b.selected_indices.tolist(), a.selected_indices.tolist())
 
+    def test_medoid_translation_invariance_above_cdist_mm_threshold(self):
+        """Medoid selection must be translation-invariant for N > 25.
+
+        ``torch.cdist`` switches to a matrix-multiplication distance
+        expansion once either point set has more than 25 rows, and that
+        expansion loses precision under a large common offset: a medoid scan
+        over a tight far-from-origin cluster returned a different member
+        depending on the offset and could select the single outlier
+        (reviewer regression). The direct distance formula is
+        translation-invariant up to rounding.
+        """
+        # 25 evenly spaced samples around a 1e10 offset plus one outlier
+        # (last row); the true medoid is a central blob member.
+        offset = 1e10
+        X = torch.zeros(26, 1, dtype=torch.float64)
+        X[:25, 0] = offset + (torch.arange(25, dtype=torch.float64) - 12.0) * 1e-4
+        X[25, 0] = offset - 8e-4
+
+        a = select_representatives(X, 1, seed=0, representative="medoid")
+        b = select_representatives(X + 123.0, 1, seed=0, representative="medoid")
+        self.assertNotIn(
+            25, a.selected_indices.tolist(), "medoid selected the lone outlier"
+        )
+        self.assertEqual(
+            b.selected_indices.tolist(),
+            a.selected_indices.tolist(),
+            "medoid selection is not translation-invariant",
+        )
+
     def test_lloyd_terminates_early_on_identical_rows(self):
         """Regression: prev_labels aliasing defeated the convergence check.
 

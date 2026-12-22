@@ -65,6 +65,9 @@ def _silhouette_score(X: torch.Tensor, labels: torch.Tensor) -> float:
     For a sample ``i`` with ``a(i)`` the mean distance to the other members of
     its cluster and ``b(i)`` the smallest mean distance to another cluster,
     ``s(i) = (b(i) - a(i)) / max(a(i), b(i))``; singleton clusters score 0.
+    Distances use the direct formula (see the ``cdist`` call below): the
+    default matmul expansion is not translation-invariant under a large
+    common offset.
     The pairwise-distance matrix dominates memory: ``N^2 * 8`` bytes in
     float64 (about 0.5 GB at N=8000); chunk or subsample before calling for
     very large ``N``.
@@ -75,7 +78,13 @@ def _silhouette_score(X: torch.Tensor, labels: torch.Tensor) -> float:
         return 0.0
     n_clusters = int(unique.numel())
 
-    dist = torch.cdist(X, X)
+    # Direct distance computation: with the default compute mode,
+    # ``torch.cdist`` switches to a matrix-multiplication distance expansion
+    # once either point set has more than 25 rows, which is susceptible to
+    # catastrophic cancellation under a large common offset (it scored a
+    # perfectly separated clustering 0.0 after a +1e9 translation and
+    # flipped the best-layer choice to a worse layer).
+    dist = torch.cdist(X, X, compute_mode="donot_use_mm_for_euclid_dist")
     # Map label values to dense cluster ids 0..k-1 (unique is sorted).
     ids = torch.searchsorted(unique, labels)
     membership = torch.zeros((n, n_clusters), dtype=X.dtype, device=X.device)

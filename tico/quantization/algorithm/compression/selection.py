@@ -331,7 +331,16 @@ def _select_in_cluster(
     if representative == "medoid":
         if members.numel() == 1:
             return int(members[0].item())
-        pdist = torch.cdist(cluster_x, cluster_x)
+        # Direct distance computation: with the default compute mode,
+        # ``torch.cdist`` switches to a matrix-multiplication distance
+        # expansion once either point set has more than 25 rows, and that
+        # expansion has the same catastrophic-cancellation behavior as the
+        # expanded squared-distance form (a medoid scan over a cluster with a
+        # large common offset picked a lone outlier or an arbitrary edge
+        # member because noise-level distance totals rounded lowest).
+        pdist = torch.cdist(
+            cluster_x, cluster_x, compute_mode="donot_use_mm_for_euclid_dist"
+        )
         total = pdist.sum(dim=1)
         return int(members[int(total.argmin().item())].item())
     if representative == "centroid":
