@@ -108,6 +108,26 @@ class TestSelectBestLayer(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "same number of rows"):
             select_best_layer({"a": mismatched, "b": good}, k=3, seed=0)
 
+    def test_stored_selections_carry_their_layer_key(self):
+        """SelectionResult.chosen_layer documents per-layer provenance.
+
+        The stored selections must be self-describing: the field documented as
+        "the layer key that produced the feature matrix when the multi-layer
+        best-layer helper was used" was never populated and stayed ``None``.
+        """
+        good = _separated()
+        features = {"layer.bad": _overlapping(), "layer.good": good}
+        best = select_best_layer(features, k=3, seed=0)
+        for name, selection in best.selections.items():
+            self.assertEqual(
+                selection.chosen_layer,
+                name,
+                "stored selection does not name its producing layer",
+            )
+        self.assertEqual(
+            best.selections[best.chosen_layer].chosen_layer, best.chosen_layer
+        )
+
     def test_selections_are_reusable(self):
         good = _separated()
         features = {"only": good}

@@ -194,7 +194,10 @@ def select_best_layer(
             max_iter=max_iter,
             n_init=n_init,
         )
-        selections[name] = result
+        # Stamp the documented provenance: the stored SelectionResult must
+        # carry the layer key that produced it (select_representatives cannot
+        # know it). dataclasses.replace shallow-copies; tensors are shared.
+        selections[name] = dataclasses.replace(result, chosen_layer=name)
         scored = _project(
             X.detach().to(dtype=torch.float64, device=device),
             projection,
