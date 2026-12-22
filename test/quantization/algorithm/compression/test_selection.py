@@ -15,7 +15,9 @@
 """Tests for the deterministic calibration-set selection kernel."""
 
 import unittest
+from unittest import mock
 
+import tico.quantization.algorithm.compression.selection as selection_module
 import torch
 from tico.quantization.algorithm.compression.selection import (
     select_representatives,
@@ -169,6 +171,31 @@ class TestSelectRepresentatives(unittest.TestCase):
                 int(dists.argmin().item()),
                 f"cluster {c}: centroid rep not nearest to final mean",
             )
+
+    def test_lloyd_terminates_early_on_identical_rows(self):
+        """Regression: prev_labels aliasing defeated the convergence check.
+
+        ``_rescue_empty_clusters`` mutates ``labels`` in place at the top of
+        each iteration, so an aliased ``prev_labels`` was modified before the
+        equality check and an all-identical input ran the full ``max_iter``
+        iterations (301 ``_assign`` calls) instead of converging once the
+        assignment stabilized (3 calls). Output was unaffected (zero inertia
+        either way) but the wasted iterations are quadratic in ``k``.
+        """
+        X = torch.ones(128, 64)
+        original_assign = selection_module._assign
+        with mock.patch.object(
+            selection_module, "_assign", side_effect=original_assign
+        ) as spy:
+            result = select_representatives(X, k=32, n_init=1, max_iter=300)
+        self.assertLessEqual(
+            spy.call_count,
+            5,
+            "assignment-stopping rule did not terminate early",
+        )
+        self.assertEqual(result.inertia, 0.0)
+        self.assertEqual(int(result.weights.sum().item()), 128)
+        self.assertEqual(int(result.cluster_sizes.sum().item()), 128)
 
     def test_centroid_tie_breaks_towards_lowest_index(self):
         """2-member clusters are exactly tied; the lowest index must win.

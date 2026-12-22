@@ -246,7 +246,11 @@ def _lloyd(
         if prev_labels is not None and bool(torch.equal(labels, prev_labels)):
             # Assignment-stopping rule: converged.
             break
-        prev_labels = labels
+        # Clone: ``_rescue_empty_clusters`` mutates ``labels`` in place at the
+        # top of the next iteration, so an aliased ``prev_labels`` would be
+        # modified before the next convergence check and defeat early
+        # termination whenever empty clusters recur.
+        prev_labels = labels.clone()
 
     labels = _rescue_empty_clusters(X, labels, k)
     inertia = float(_squared_distances_to_own(X, labels, k).sum().item())
