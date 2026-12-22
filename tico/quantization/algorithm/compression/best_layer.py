@@ -120,7 +120,7 @@ def select_best_layer(
     seed: int = 0,
     projection: ProjectionMode = "none",
     n_components: int = 64,
-    representative: RepresentativeMode = "medoid",
+    representative: RepresentativeMode = "centroid",
     device: torch.device | None = None,
     max_iter: int = 300,
     n_init: int = 10,

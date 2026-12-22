@@ -25,6 +25,7 @@ from tico.quantization.algorithm.compression.best_layer import (
 from tico.quantization.algorithm.compression.selection import (
     _cluster_and_select,
     _project,
+    select_representatives,
 )
 
 
@@ -247,14 +248,26 @@ class TestSelectBestLayer(unittest.TestCase):
         selection = result.selections["only"]
         self.assertEqual(selection.selected_indices.numel(), 3)
         self.assertEqual(selection.weights.sum().item(), 45.0)
-        # Reusing the selection matches a direct call with the same seed.
-        direct = select_best_layer(features, k=3, seed=4)
+        # Reusing the selection matches a direct select_representatives
+        # call with the same seed and options.
+        direct = select_representatives(good, k=3, seed=4)
         self.assertTrue(
-            torch.equal(
-                selection.selected_indices,
-                direct.selections["only"].selected_indices,
-            )
+            torch.equal(selection.selected_indices, direct.selected_indices)
         )
+        # On an input where the medoid and centroid rules disagree (medoid
+        # picks value 2, centroid picks value 3), both public APIs must still
+        # agree: their default representative modes are shared. This catches a
+        # future default drift between select_representatives and
+        # select_best_layer.
+        divergent = torch.tensor([[0.0], [1.0], [2.0], [3.0], [14.0], [100.0]])
+        best_div = select_best_layer({"a": divergent}, k=2, seed=0)
+        direct_div = select_representatives(divergent, k=2, seed=0)
+        self.assertEqual(
+            best_div.selections["a"].selected_indices.tolist(),
+            direct_div.selected_indices.tolist(),
+        )
+        # The shared default is the centroid rule: index 3, not the medoid 2.
+        self.assertEqual(direct_div.selected_indices.tolist(), [3, 5])
 
     def test_rejects_empty_features(self):
         with self.assertRaisesRegex(ValueError, "at least one layer"):
