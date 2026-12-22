@@ -92,6 +92,22 @@ class TestSelectBestLayer(unittest.TestCase):
         self.assertEqual(again.scores, result.scores)
         self.assertEqual(again.chosen_layer, result.chosen_layer)
 
+    def test_rejects_inconsistent_row_counts(self):
+        """All layers describe the same calibration set: rows must agree.
+
+        Feature matrices with differing row counts would make the silhouette
+        scores non-comparable across layers, and the chosen layer's
+        cluster-size weights (which sum to its N) would silently define a
+        different total sample count than the other layers represent.
+        """
+        good = _separated()
+        mismatched = torch.randn(good.shape[0] + 7, 5)
+        with self.assertRaisesRegex(ValueError, "same number of rows"):
+            select_best_layer({"a": good, "b": mismatched}, k=3, seed=0)
+        # The mismatch is detected regardless of iteration order.
+        with self.assertRaisesRegex(ValueError, "same number of rows"):
+            select_best_layer({"a": mismatched, "b": good}, k=3, seed=0)
+
     def test_selections_are_reusable(self):
         good = _separated()
         features = {"only": good}

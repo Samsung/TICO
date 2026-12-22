@@ -149,7 +149,8 @@ def select_best_layer(
         selections.
 
     Raises:
-        ValueError: If ``features`` is empty or ``k`` is outside ``[2, N)``.
+        ValueError: If ``features`` is empty, ``k`` is outside ``[2, N)``, or
+            the layer feature matrices disagree on the number of rows.
     """
     if not features:
         raise ValueError("features must contain at least one layer")
@@ -158,9 +159,24 @@ def select_best_layer(
             "Best-layer selection requires k >= 2 (silhouette criterion), " f"got {k}"
         )
 
+    # Every layer's row i is calibration sample i (the collector already
+    # enforces this); matrices with differing row counts would make the
+    # silhouette scores non-comparable across layers and let the chosen
+    # layer's cluster-size weights silently define a different total sample
+    # count. Reject them up front, as concatenate_layer_features does.
+    names = sorted(features)
+    n_rows = features[names[0]].shape[0]
+    for name in names:
+        if features[name].shape[0] != n_rows:
+            raise ValueError(
+                "All layer feature matrices must have the same number of "
+                f"rows: {names[0]} has {n_rows}, {name} has "
+                f"{features[name].shape[0]}"
+            )
+
     scores: dict[str, float] = {}
     selections: dict[str, SelectionResult] = {}
-    for name in sorted(features):
+    for name in names:
         X = features[name]
         if k >= X.shape[0]:
             raise ValueError(
