@@ -121,6 +121,39 @@ class TestSelectBestLayer(unittest.TestCase):
         self.assertEqual(again.scores, result.scores)
         self.assertEqual(again.chosen_layer, result.chosen_layer)
 
+    def test_rejects_invalid_inputs_like_select_representatives(self):
+        """Best-layer validation must match select_representatives.
+
+        Delegating to ``_cluster_and_select`` bypassed the public kernel's
+        checks: integer/complex features, NaNs, 3-D matrices, and
+        ``max_iter=0`` / ``n_init=0`` were accepted (or crashed with
+        unrelated errors) instead of raising ValueError; ``max_iter=0``
+        silently returned a selection without any Lloyd iteration (reviewer
+        regression).
+        """
+        good = _separated()
+        with self.assertRaisesRegex(ValueError, "floating-point dtype"):
+            select_best_layer({"a": good.to(torch.int64)}, k=3, seed=0)
+        with self.assertRaisesRegex(ValueError, "floating-point dtype"):
+            select_best_layer({"a": good.to(torch.complex128)}, k=3, seed=0)
+        with self.assertRaisesRegex(ValueError, "2-D"):
+            select_best_layer({"a": good.unsqueeze(0)}, k=3, seed=0)
+        with_nan = good.clone()
+        with_nan[0, 0] = float("nan")
+        with self.assertRaisesRegex(ValueError, "NaN or infinity"):
+            select_best_layer({"a": with_nan}, k=3, seed=0)
+        with self.assertRaisesRegex(ValueError, "max_iter must be >= 1"):
+            select_best_layer({"a": good}, k=3, seed=0, max_iter=0)
+        with self.assertRaisesRegex(ValueError, "n_init must be >= 1"):
+            select_best_layer({"a": good}, k=3, seed=0, n_init=0)
+        # Validation runs before the projection: no SVD for invalid input.
+        with mock.patch("torch.linalg.svd", side_effect=torch.linalg.svd) as spy:
+            with self.assertRaisesRegex(ValueError, "max_iter must be >= 1"):
+                select_best_layer(
+                    {"a": good}, k=3, seed=0, max_iter=0, projection="pca"
+                )
+        self.assertEqual(spy.call_count, 0)
+
     def test_rejects_inconsistent_row_counts(self):
         """All layers describe the same calibration set: rows must agree.
 

@@ -132,6 +132,25 @@ def _validate_finite(X: torch.Tensor) -> None:
         raise ValueError("X contains NaN or infinity; features must be finite")
 
 
+def _validate_selection_inputs(
+    X: torch.Tensor, k: int, *, n_init: int, max_iter: int
+) -> None:
+    """Shared input/parameter validation for the public selection APIs.
+
+    Kept in one place so that ``select_best_layer`` -- which projects once per
+    layer and calls ``_cluster_and_select`` directly -- enforces exactly the
+    same checks, messages and ordering as ``select_representatives``.
+    """
+    _validate_feature_matrix(X)
+    if k <= 0:
+        raise ValueError(f"k must be a positive integer, got {k}")
+    _validate_finite(X)
+    if n_init < 1:
+        raise ValueError(f"n_init must be >= 1, got {n_init}")
+    if max_iter < 1:
+        raise ValueError(f"max_iter must be >= 1, got {max_iter}")
+
+
 def _project(
     X: torch.Tensor, projection: ProjectionMode, n_components: int
 ) -> torch.Tensor:
@@ -381,6 +400,9 @@ def _cluster_and_select(
     best-layer silhouette scoring -- can project once and reuse the exact
     same tensor, instead of paying a second SVD per layer and re-deriving a
     possibly different projection.
+
+    Assumes the input was already validated (see
+    ``_validate_selection_inputs``) and projected to float64.
     """
     labels, centers, inertia = _cluster(
         projected, k, seed=seed, max_iter=max_iter, n_init=n_init
@@ -470,14 +492,7 @@ def select_representatives(
         TypeError: If ``X`` is not a ``torch.Tensor``.
         ValueError: On invalid shapes/dtypes, non-finite values, or ``k <= 0``.
     """
-    _validate_feature_matrix(X)
-    if k <= 0:
-        raise ValueError(f"k must be a positive integer, got {k}")
-    _validate_finite(X)
-    if n_init < 1:
-        raise ValueError(f"n_init must be >= 1, got {n_init}")
-    if max_iter < 1:
-        raise ValueError(f"max_iter must be >= 1, got {max_iter}")
+    _validate_selection_inputs(X, k, n_init=n_init, max_iter=max_iter)
 
     n = X.shape[0]
     if k >= n:

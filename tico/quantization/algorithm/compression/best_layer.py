@@ -36,6 +36,7 @@ import torch
 from tico.quantization.algorithm.compression.selection import (
     _cluster_and_select,
     _project,
+    _validate_selection_inputs,
     ProjectionMode,
     RepresentativeMode,
     SelectionResult,
@@ -158,8 +159,11 @@ def select_best_layer(
         selections.
 
     Raises:
-        ValueError: If ``features`` is empty, ``k`` is outside ``[2, N)``, or
-            the layer feature matrices disagree on the number of rows.
+        ValueError: If ``features`` is empty, ``k`` is outside ``[2, N)``, the
+            layer feature matrices disagree on the number of rows, or any
+            layer fails the shared validation applied by
+            :func:`select_representatives` (2-D finite floating-point
+            features, ``n_init >= 1``, ``max_iter >= 1``).
     """
     if not features:
         raise ValueError("features must contain at least one layer")
@@ -187,6 +191,10 @@ def select_best_layer(
     selections: dict[str, SelectionResult] = {}
     for name in names:
         X = features[name]
+        # The direct _cluster_and_select call bypasses select_representatives,
+        # so enforce its input and parameter validation here, before the
+        # projection, with the same messages and ordering.
+        _validate_selection_inputs(X, k, n_init=n_init, max_iter=max_iter)
         if k >= X.shape[0]:
             raise ValueError(
                 f"Best-layer selection requires k < N; layer {name!r} has "
