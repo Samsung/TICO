@@ -137,11 +137,22 @@ def _project(
 
 
 def _squared_distances(X: torch.Tensor, centers: torch.Tensor) -> torch.Tensor:
-    """Pairwise squared Euclidean distances, shape (N, k)."""
-    x_sq = (X * X).sum(dim=1, keepdim=True)
-    c_sq = (centers * centers).sum(dim=1).unsqueeze(0)
-    d2 = x_sq + c_sq - 2.0 * (X @ centers.T)
-    return d2.clamp_min_(0.0)
+    """Pairwise squared Euclidean distances, shape (N, k).
+
+    Computed with the direct form ``sum_d (x_d - c_d)^2`` rather than the
+    expanded ``x^2 + c^2 - 2xc``: the expansion subtracts two large
+    nearly-equal quantities and loses precision (catastrophic cancellation)
+    when features share a large common offset, which can change the
+    clustering under a common translation of the input. The direct form is
+    translation-invariant up to rounding. The per-center loop keeps the
+    intermediate at O(N * D) memory; ``k`` is small at calibration-set
+    scale (same direct form already used by the centroid rule in
+    ``_select_in_cluster``).
+    """
+    return torch.stack(
+        [((X - centers[c : c + 1]) ** 2).sum(dim=1) for c in range(centers.shape[0])],
+        dim=1,
+    )
 
 
 def _kmeans_pp_init(

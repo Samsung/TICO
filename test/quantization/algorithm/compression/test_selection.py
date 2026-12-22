@@ -172,6 +172,24 @@ class TestSelectRepresentatives(unittest.TestCase):
                 f"cluster {c}: centroid rep not nearest to final mean",
             )
 
+    def test_translation_invariance_of_clustering(self):
+        """A common offset must not change the clustering result.
+
+        The expanded squared-distance form ``x^2 + c^2 - 2xc`` subtracts two
+        large nearly-equal quantities and flipped the clustering of
+        ``[0, 0, 1, 1]`` shifted by ``1e9`` (sizes ``[3, 1]``, inertia
+        ``0.667`` instead of ``[2, 2]`` and ``0``); the direct form is
+        translation-invariant up to rounding.
+        """
+        X = torch.tensor([[0.0], [0.0], [1.0], [1.0]], dtype=torch.float64)
+        a = select_representatives(X, 2)
+        b = select_representatives(X + 1e9, 2)
+        self.assertEqual(a.cluster_sizes.tolist(), [2, 2])
+        self.assertEqual(b.cluster_sizes.tolist(), a.cluster_sizes.tolist())
+        self.assertAlmostEqual(a.inertia, 0.0, places=6)
+        self.assertAlmostEqual(b.inertia, a.inertia, places=6)
+        self.assertEqual(b.selected_indices.tolist(), a.selected_indices.tolist())
+
     def test_lloyd_terminates_early_on_identical_rows(self):
         """Regression: prev_labels aliasing defeated the convergence check.
 
