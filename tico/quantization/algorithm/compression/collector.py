@@ -363,7 +363,14 @@ class ActivationFeatureCollector:
         self._step_batch.clear()
         self._step_chunks = {}
         moved = _move_sample_to_device(sample, self._device)
-        self._step_expected_rows = _expected_batch_size(moved)
+        # A custom forward owns the sample structure: it may reshape, unbatch
+        # or rebatch the sample, so the original sample's shape says nothing
+        # about the captured batch size. Skip the sample-batch inference for
+        # it (as documented); the cross-layer batch and execution-count
+        # checks still apply.
+        self._step_expected_rows = (
+            None if self._forward is not None else _expected_batch_size(moved)
+        )
         if self._forward is not None:
             self._forward(self._model, moved)
         elif isinstance(moved, Mapping):

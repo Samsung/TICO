@@ -589,6 +589,26 @@ class TestActivationFeatureCollector(unittest.TestCase):
         self.assertEqual(len(collector), 2)
         self.assertEqual(collector.features()["a"].shape, (2, 4))
 
+    def test_custom_forward_skips_sample_batch_check(self):
+        """Custom forwards own the sample structure (reviewer regression).
+
+        The custom forward here adds a batch dimension to an unbatched
+        ``(5, 2)`` sample, so the captured layer sees ``(1, 5, 2)`` and
+        correctly produces one pooled feature row. Inferring the batch size
+        from the original sample (5) wrongly rejected this with a
+        ``ValueError``; as documented, the sample-batch check is skipped
+        when a custom forward callable is provided, while the cross-layer
+        batch and execution-count checks still apply.
+        """
+        model = nn.Sequential(nn.Linear(2, 2)).eval()
+        features = collect_activation_features(
+            model,
+            [torch.ones(5, 2)],
+            forward=lambda m, x: m(x.unsqueeze(0)),
+            device=torch.device("cpu"),
+        )
+        self.assertEqual(features["0"].shape, (1, 2))
+
     def test_hooks_removed_after_success(self):
         model = _two_layer_model()
         collect_activation_features(model, self._samples())
