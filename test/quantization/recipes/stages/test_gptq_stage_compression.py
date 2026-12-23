@@ -556,6 +556,35 @@ class TestGPTQStageCompression(unittest.TestCase):
         self.assertIn("sample_weights", str(cm.exception))
         self.assertIsNone(adapter.forwarded)
 
+    def test_dropper_config_skips_feature_collection_replay(self):
+        # A doomed config must fail before paying the N-forward
+        # feature-collection replay, the clustering and the silhouette
+        # scan: resolve_compressed_replay is never invoked.
+        torch.manual_seed(123)
+        adapter = _ReplayAdapter()
+        ctx = RecipeContext(
+            cfg={},
+            adapter=adapter,
+            model=_TwoLinearModel().eval(),
+            calibration_inputs=_clustered_inputs([4, 4]),
+        )
+        with mock.patch.object(
+            gptq_mod, "resolve_compressed_replay"
+        ) as resolve_mock:
+            with self.assertRaises(ValueError) as cm:
+                GPTQStage().run(
+                    ctx,
+                    {
+                        "name": "gptq",
+                        "variant": "universal",
+                        "show_progress": False,
+                        "compression": {"n_clusters": 2, "seed": 0},
+                    },
+                )
+        resolve_mock.assert_not_called()
+        self.assertIn("sample_weights", str(cm.exception))
+        self.assertIsNone(adapter.forwarded)
+
     def test_universal_variant_rejects_compression_loudly(self):
         # The universal quantizer drops sample_weights; the stage must fail
         # before the replays instead of silently ignoring the knob.

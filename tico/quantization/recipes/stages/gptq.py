@@ -366,28 +366,29 @@ class GPTQStage(Stage):
         replay_inputs = ctx.calibration_inputs
         if compression_cfg is not None:
             spec = parse_compression_config(compression_cfg)
+            # Reject configs whose quantizer cannot apply sample_weights
+            # (capability flag; every built-in config subclasses GPTQConfig,
+            # so validate() alone cannot be relied on — e.g. the FPI
+            # quantizer inherits GPTQConfig.validate() but drops the weight
+            # in add_batch) BEFORE the feature-collection replay: the
+            # doomed configs must not pay N collection forwards, clustering
+            # and the silhouette scan just to fail afterwards. Configs that
+            # carry the knob but drop it in the quantizer are still
+            # rejected by validate() below.
+            if (
+                not isinstance(gptq_config, GPTQConfig)
+                or not gptq_config.supports_sample_weights
+            ):
+                raise ValueError(
+                    "gptq.compression requires a GPTQ config that "
+                    f"supports sample_weights; {gptq_config.name} does "
+                    "not apply them."
+                )
             compressed = resolve_compressed_replay(
                 ctx.require_model(), ctx.calibration_inputs, spec
             )
             if compressed is not None:
                 replay_inputs = compressed.inputs
-                # Only configs whose quantizer applies sample_weights
-                # (capability flag; every built-in config subclasses
-                # GPTQConfig, so validate() alone cannot be relied on —
-                # e.g. the FPI quantizer inherits GPTQConfig.validate()
-                # but drops the weight in add_batch). A flagged-False or
-                # non-GPTQConfig class fails loudly before the replays are
-                # paid for; configs that carry the knob but drop it in the
-                # quantizer are still rejected by validate() below.
-                if (
-                    not isinstance(gptq_config, GPTQConfig)
-                    or not gptq_config.supports_sample_weights
-                ):
-                    raise ValueError(
-                        "gptq.compression requires a GPTQ config that "
-                        f"supports sample_weights; {gptq_config.name} does "
-                        "not apply them."
-                    )
                 gptq_config.sample_weights = compressed.sample_weights
                 gptq_config.validate()
 
