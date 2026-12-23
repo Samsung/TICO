@@ -402,6 +402,43 @@ class QuantizationSaturationTest(unittest.TestCase):
                     ):
                         runtime.run([codes])
 
+    def test_native_maximum_rejects_blockwise_quantization_on_any_operand(self):
+        # A block scale of 0.1 makes input code 10 smaller than affine code 2,
+        # despite the matching scale and zero point on all three tensors.
+        codes = np.array([10], dtype=np.int16)
+        for name in ("x", "bound", "out"):
+            with self.subTest(blockwise=name):
+                builder = CircleModelBuilder()
+                x = builder.input("x", codes.shape, dtype=np.int16)
+                bound = builder.constant("bound", [2], dtype=np.int16)
+                out = builder.activation("out", codes.shape, dtype=np.int16)
+                for index in (x, bound, out):
+                    builder.subgraph.tensors[index].quantization = builder.quantization(
+                        [1.0], [0]
+                    )
+                target = builder.tensor_index(name)
+                grid = builder.subgraph.tensors[target].quantization
+                assert grid is not None
+                grid.detailsType = (
+                    circle.QuantizationDetails.QuantizationDetails.BlockwiseQuantization
+                )
+                grid.details = _options(
+                    "BlockwiseQuantization",
+                    scales=builder.const_f32("scales", [0.1]),
+                    zeroPoints=-1,
+                    blockSize=1,
+                )
+                builder.operator(
+                    "MAXIMUM",
+                    [x, bound],
+                    [out],
+                    options=_options("MaximumMinimumOptions"),
+                )
+                builder.set_outputs(out)
+                runtime = self._runtime(builder)
+                with self.assertRaisesRegex(UnsupportedCircleOperatorError, "MAXIMUM"):
+                    runtime.run([codes], mode=ExecutionMode.NATIVE)
+
     def test_quantized_pad_uses_wide_zero_codes_and_keeps_input_codes(self):
         for name, dtype, minimum, maximum in self._types[6:]:
             with self.subTest(dtype=name):

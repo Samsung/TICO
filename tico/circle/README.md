@@ -840,6 +840,8 @@ execution mode instead of by guessing backend arithmetic:
   `PADV2` retains its explicit padding constant.
   `MAXIMUM` can select integer codes directly when both inputs and the output
   share a storage type, a positive finite per-tensor scale and a zero point.
+  All three tensors must use plain affine quantization because
+  `QuantizationDetails` overrides the scale and zero point.
   This supports the lower bound on narrow INT16 quantization.
   Arithmetic operators on quantized integer tensors (`FULLY_CONNECTED`, `CONV_2D`,
   `ADD`, ...) are rejected, because their integer requantization arithmetic is defined

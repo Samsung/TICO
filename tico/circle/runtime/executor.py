@@ -415,7 +415,8 @@ class CircleReferenceRuntime:
             and self.program.tensor(index).is_quantized_integer
         ]
         # A same-grid MAXIMUM selects an existing code exactly. Narrow INT16
-        # Quantize uses this to exclude the lowest storage code.
+        # Quantize uses this to exclude the lowest storage code. Circle
+        # quantization details override the affine fields on any operand.
         if len(quantized) == 3 and operator.name == "MAXIMUM":
             grid = quantized[0].quantization
             if (
@@ -425,9 +426,10 @@ class CircleReferenceRuntime:
                 and all(
                     t.tensor_type == quantized[0].tensor_type
                     and t.quantization is not None
+                    and t.quantization.details_type == 0
                     and t.quantization.scale == grid.scale
                     and t.quantization.zero_point == grid.zero_point
-                    for t in quantized[1:]
+                    for t in quantized
                 )
             ):
                 return
