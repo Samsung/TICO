@@ -65,6 +65,7 @@ from tico.passes.remove_redundant_permute import passes as RemoveRedundantPermut
 from tico.passes.remove_redundant_reshape import passes as RemoveRedundantViewPasses
 from tico.passes.remove_redundant_slice import RemoveRedundantSlice
 from tico.passes.remove_redundant_to_copy import RemoveRedundantToCopy
+from tico.passes.remove_scatter_readback import RemoveScatterReadback
 from tico.passes.remove_unused_placeholder import RemoveUnusedPlaceholder
 from tico.passes.restore_linear import RestoreLinear
 from tico.passes.segment_index_select import SegmentIndexSelectConst
@@ -159,8 +160,18 @@ def traced_run_decompositions(exported_program: ExportedProgram):
             if op in _decomp_table:
                 del _decomp_table[op]
 
+        # Functionalization introduces select_scatter, whose default lowering
+        # to where would obscure the relationship with the following select.
+        select_scatter = torch.ops.aten.select_scatter.default
+        select_rule = _decomp_table.pop(select_scatter, None)
         with SuppressWarning(FutureWarning, ".*LeafSpec"):
             ep = ep.run_decompositions(decomp_table=_decomp_table)
+            PassManager([RemoveScatterReadback()]).run(ep)
+            if select_rule is not None and any(
+                node.target == select_scatter for node in ep.graph.nodes
+            ):
+                _decomp_table[select_scatter] = select_rule
+                ep = ep.run_decompositions(decomp_table=_decomp_table)
         return ep
 
     if torch.__version__.startswith("2.5"):

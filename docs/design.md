@@ -217,6 +217,15 @@ specific legalization or serializer handling for them. The preserved set include
 convolution variants, selected activations and normalizations, linear, nearest-neighbor
 upsampling, and RMS normalization.
 
+On the decomposition-table path, TICO defers `select_scatter` lowering until
+`RemoveScatterReadback` can inspect the functional graph. An in-place view
+update can produce a scatter followed by a read of exactly the written slice
+or selection. For a directly returned view with matching static shape, dtype
+and normalized indices, the pass returns the scatter source, including any
+copy conversion. It leaves intermediate reads and other uses of the updated
+base intact. Remaining selections use PyTorch's usual scatter decomposition.
+A strided slice write that still needs the updated base remains unsupported.
+
 When `TICO_GRAPH_DUMP` is set, the first graph snapshot is written after this stage.
 
 ### 5.4 Main legalization and optimization bundle
@@ -752,6 +761,11 @@ FX `meta["val"]` dtypes are not the final runtime ABI: quantization passes may
 briefly contain float value metadata on an edge whose serialized tensor will be
 quantized. Passes must not reconstruct floating-point execution solely to make
 those intermediate edges executable under final runtime dtype semantics.
+
+A slice without an inherited grid is an exception. Circle `STRIDED_SLICE`
+copies values and cannot round floating-point input to integer codes.
+The slice retains its input type and the following `QUANTIZE` performs the
+conversion explicitly.
 
 An existing domain changes the meaning of a subsequent quantization point. If a
 tensor already belongs to domain A and Q-DQ requests a different domain B, the

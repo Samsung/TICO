@@ -87,6 +87,39 @@ class MXEmbedding(torch.nn.Module):
 
 
 class FoldQuantOpsTest(unittest.TestCase):
+    def test_slice_keeps_quantize_only_without_a_matching_source_grid(self):
+        class Slice(torch.nn.Module):
+            def __init__(self, quantized):
+                super().__init__()
+                self.quantized = quantized
+
+            def forward(self, x):
+                fq = torch.fake_quantize_per_tensor_affine
+                if self.quantized:
+                    x = fq(x, 0.25, 4, 0, 255)
+                return fq(x[..., ::2], 0.25, 4, 0, 255)
+
+        for quantized in (False, True):
+            with self.subTest(quantized=quantized):
+                ep = torch.export.export(Slice(quantized), (torch.ones(2, 6),))
+                DecomposeFakeQuantize().call(ep)
+                FoldQuantOps().call(ep)
+                view = next(
+                    n for n in ep.graph.nodes if n.target == torch.ops.aten.slice.Tensor
+                )
+                output = list(ep.graph.nodes)[-1].args[0][0]
+                self.assertEqual(QPARAM_KEY in view.meta, quantized)
+                self.assertEqual(output.meta[QPARAM_KEY].scale, [0.25])
+                self.assertEqual(output.meta[QPARAM_KEY].zero_point, [4])
+                if quantized:
+                    self.assertIs(output, view)
+                else:
+                    self.assertEqual(
+                        output.target,
+                        torch.ops.quantized_decomposed.quantize_per_tensor.default,
+                    )
+                    self.assertIs(output.args[0], view)
+
     def test_pass(self):
         m = torch.nn.SiLU().eval()
 

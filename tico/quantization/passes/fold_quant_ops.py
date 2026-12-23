@@ -275,6 +275,8 @@ class FoldQuantOps(PassBase):
 
     Discover an existing source domain through slices, views, and same-domain
     concatenations before deciding whether a trailing Q is a requantization.
+    A slice of a floating input cannot itself quantize its values. Keep
+    the explicit Q after a slice without an inherited domain.
     MX keeps an explicit Q after a layout without a proven source domain,
     since shared-exponent grouping must be validated before propagation.
     """
@@ -335,6 +337,11 @@ class FoldQuantOps(PassBase):
             # checked independently before rewiring its consumers.
             if QPARAM_KEY not in q.meta:
                 q.meta[QPARAM_KEY] = qparam
+            if op.target == torch.ops.aten.slice.Tensor and QPARAM_KEY not in op.meta:
+                # STRIDED_SLICE only copies values. It cannot perform the
+                # first conversion from float to the requested integer grid.
+                dq.replace_all_uses_with(q, propagate_meta=False)
+                continue
 
             # ───────────────────────────────────────────
             # Case 1: op not yet quantized

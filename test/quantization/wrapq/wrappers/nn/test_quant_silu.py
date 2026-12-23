@@ -20,7 +20,7 @@ import torch
 import torch.nn as nn
 from tico.circle import CircleDocument
 from tico.circle.runtime import CircleReferenceRuntime, ExecutionMode
-from tico.circle.runtime.quantization import fake_quantize_array
+from tico.circle.runtime.quantization import fake_quantize_array, quantize_array
 from tico.quantization import convert, prepare
 from tico.quantization.config import no_quant, PTQConfig
 from tico.quantization.wrapq.dtypes import DType
@@ -100,7 +100,94 @@ class _ReadAfterSiLU(nn.Module):
         return hidden
 
 
+class _ViewSiLU(nn.Module):
+    def __init__(self, kind, inplace):
+        super().__init__()
+        self.kind = kind
+        self.act = nn.SiLU(inplace=inplace)
+        if kind != "clone":
+            self.proj = nn.Linear(6, 6, bias=False)
+            with torch.no_grad():
+                self.proj.weight.copy_(torch.eye(6))
+
+    def forward(self, x):
+        if self.kind == "clone":
+            return self.act(x.clone()[..., ::2])
+        y = self.proj(x)
+        if self.kind == "slice":
+            return self.act(y[..., 1:4])
+        if self.kind == "select":
+            return self.act(y[:, 1])
+        if self.kind == "step":
+            return self.act(y[..., ::2])
+        return self.act(y)
+
+
 class TestInplaceSiLU(unittest.TestCase):
+    @torch.no_grad()
+    def _export_view(self, kind, sample, optimize, *, inplace, bypass=False):
+        with torch.random.fork_rng(devices=[]):
+            model = _ViewSiLU(kind, inplace).eval()
+        cfg = (
+            PTQConfig(strict_wrap=False, activation=no_quant())
+            if bypass
+            else PTQConfig(strict_wrap=False)
+        )
+        prepared = prepare(model, cfg)
+        prepared(sample.clone())
+        frozen = convert(prepared).eval()
+        expected = frozen(sample.clone()).numpy()
+        circle = tico.convert(
+            frozen,
+            (sample.clone(),),
+            config=tico.CompileConfigV1(circle_optimize=optimize),
+        )
+        doc = CircleDocument.from_bytes(circle.circle_binary)
+        doc.verify()
+        runtime = CircleReferenceRuntime(doc)
+        (output,) = runtime.output_tensors
+        self.assertEqual(output.shape, expected.shape)
+        inputs = sample.clone().numpy()
+        if runtime.input_tensors[0].is_quantized_integer:
+            inputs = fake_quantize_array(inputs, runtime.input_tensors[0])
+        (actual,) = runtime.run([inputs], mode=ExecutionMode.FAKE_QUANTIZE).outputs
+        if bypass:
+            self.assertEqual(output.dtype, np.dtype("float32"))
+            self.assertFalse(output.is_quantized)
+            # NumPy's float32 exp and reciprocal round separately from torch.sigmoid.
+            np.testing.assert_array_max_ulp(actual, expected, maxulp=2)
+        else:
+            self.assertEqual(output.dtype, np.dtype("uint8"))
+            self.assertTrue(output.is_quantized_integer)
+            grid = frozen.act.wrapped.obs_mul.require_frozen()
+            assert output.quantization is not None
+            self.assertEqual(output.quantization.scale, (grid.scale.item(),))
+            self.assertEqual(output.quantization.zero_point, (grid.zero_point.item(),))
+            np.testing.assert_array_equal(actual, expected)
+        operators = [op.name for op in runtime.program.operators]
+        self.assertEqual(operators[-2:], ["LOGISTIC", "MUL"])
+        if kind == "clone":
+            self.assertEqual(runtime.input_tensors[0].dtype, np.dtype("float32"))
+            prefix = ["STRIDED_SLICE"] if bypass else ["STRIDED_SLICE", "QUANTIZE"]
+            self.assertEqual(operators[:-2], prefix)
+        return actual if bypass else quantize_array(actual, output)
+
+    def test_views_preserve_output_grid(self):
+        sample = torch.tensor(
+            [[-30.0, -1.0, -2.0, 0.0, 1.0, 0.5], [4.0, 0.0, -4.0, 5.0, 2.0, -1.0]]
+        )
+        for kind in ("full", "slice", "select", "step", "clone"):
+            for optimize in (False, True):
+                with self.subTest(kind=kind, optimize=optimize):
+                    control = self._export_view(kind, sample, optimize, inplace=False)
+                    codes = self._export_view(kind, sample, optimize, inplace=True)
+                    # Native and decomposed calibration may differ by one scale ULP.
+                    np.testing.assert_array_equal(codes, control)
+
+        for optimize in (False, True):
+            with self.subTest(kind="clone", bypass=True, optimize=optimize):
+                self._export_view("clone", sample, optimize, inplace=True, bypass=True)
+
     def test_preserves_views_and_input_observation_before_writeback(self):
         sample = torch.tensor([[-3.0, -1.0, 0.0], [1.0, 2.0, 3.0]])
         wrapped = QuantSiLU(nn.SiLU(inplace=True))
