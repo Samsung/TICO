@@ -831,7 +831,13 @@ Behavior and scope:
 
 - Feature collection replays the full calibration set once on the
   floating-point model before GPTQ wraps it; the total cost is N feature
-  forwards plus `k` GPTQ replays instead of N GPTQ replays.
+  forwards plus `k` GPTQ replays instead of N GPTQ replays. Accepted
+  approximation: the clustering features come from the pristine
+  floating-point model, while GPTQ Hessians accumulate on the partially
+  quantized wrapped model, so layer-input distributions drift block by
+  block during GPTQ; the selected representatives (and their weights) are
+  not re-derived from the drifted distributions. This is inherent to
+  collecting any statistics up front (classic GPTQ does the same).
 - The default `features: best` scores every candidate layer with an O(N^2)
   float64 pairwise-distance matrix: about 0.5 GB at N=8 000, 0.8 GB at
   N=10 000, and 3.2 GB at N=20 000. Set `scan_samples` to cap the scan:

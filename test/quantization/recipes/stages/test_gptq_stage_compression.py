@@ -355,6 +355,11 @@ class TestResolveCompressedReplay(unittest.TestCase):
         with self.assertRaises(ValueError) as cm:
             resolve_compressed_replay(_KwargModel(), batched, spec)
         self.assertIn("align", str(cm.exception))
+        # The message must diagnose both known mismatches: batched
+        # mapping-style entries and unbatched 1-D token-id entries (a (T,)
+        # entry produces T pooled feature rows, not one).
+        self.assertIn("mapping-style", str(cm.exception))
+        self.assertIn("1-D", str(cm.exception))
 
     def test_scan_samples_caps_scan_and_keeps_full_set_selection(self):
         # The scan runs on the evenly spaced subsample; the winner's
