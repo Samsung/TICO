@@ -371,11 +371,18 @@ class GPTQStage(Stage):
             )
             if compressed is not None:
                 replay_inputs = compressed.inputs
-                # Only the classic GPTQ config family applies the weights;
-                # subclasses whose quantizer drops the knob (e.g. the
-                # universal quantizer) reject it in validate(). Either way,
-                # fail loudly before the replays are paid for.
-                if not isinstance(gptq_config, GPTQConfig):
+                # Only configs whose quantizer applies sample_weights
+                # (capability flag; every built-in config subclasses
+                # GPTQConfig, so validate() alone cannot be relied on —
+                # e.g. the FPI quantizer inherits GPTQConfig.validate()
+                # but drops the weight in add_batch). A flagged-False or
+                # non-GPTQConfig class fails loudly before the replays are
+                # paid for; configs that carry the knob but drop it in the
+                # quantizer are still rejected by validate() below.
+                if (
+                    not isinstance(gptq_config, GPTQConfig)
+                    or not gptq_config.supports_sample_weights
+                ):
                     raise ValueError(
                         "gptq.compression requires a GPTQ config that "
                         f"supports sample_weights; {gptq_config.name} does "

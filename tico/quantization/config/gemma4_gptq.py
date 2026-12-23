@@ -14,6 +14,8 @@
 
 from dataclasses import dataclass
 
+from typing import ClassVar
+
 import torch
 
 from tico.quantization.config.gptq import GPTQConfig
@@ -58,6 +60,10 @@ class Gemma4GPTQConfig(GPTQConfig):
     # ------------------------------------------------------------------
     # Model identity
     # ------------------------------------------------------------------
+    # The Gemma4 quantizer drops sample_weights (rejected in validate());
+    # see the base-class flag.
+    supports_sample_weights: ClassVar[bool] = False
+
     model_type: str = "gemma4"
 
     # ------------------------------------------------------------------
