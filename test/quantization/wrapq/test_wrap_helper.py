@@ -323,6 +323,37 @@ class TestPTQWrapDiagnosticScope(unittest.TestCase):
                     [type(first.wrapped.obs_act_in), type(second.wrapped.obs_act_in)],
                 )
 
+    def test_named_sequential_preserves_every_registration_path(self):
+        """Repeated uses of one Linear can have distinct activation policies."""
+        shared = nn.Linear(2, 2, bias=False)
+        sequence = nn.Sequential()
+        sequence.add_module("proj", shared)
+        sequence.add_module("refine", shared)
+        model = nn.ModuleDict({"block": sequence})
+        config = PTQConfig(
+            strict_wrap=False,
+            overrides={"block.refine.act_in": affine(DType.uint(4))},
+        )
+        prepared = prepare(model, config, inplace=False)
+        first, second = prepared["block"]
+        self.assertEqual(first.wrapped.obs_act_in.dtype, DType.uint(8))
+        self.assertEqual(second.wrapped.obs_act_in.dtype, DType.uint(4))
+        self.assertIs(first.wrapped.module, second.wrapped.module)
+        for name, child in (("proj", first), ("refine", second)):
+            self.assertIs(prepared.get_submodule(f"block.{name}"), child)
+            self.assertEqual(child.wrapped.fp_name, f"block.{name}")
+            self.assertEqual(
+                child.wrapped.obs_act_in.config_path, f"block.{name}.act_in"
+            )
+
+    def test_container_child_named_lm_head_is_wrapped_once(self):
+        """A registered container key does not imply a transformer model."""
+        model = nn.Sequential()
+        model.add_module("lm_head", nn.Linear(2, 2))
+        prepared = prepare(model, PTQConfig())
+        self.assertEqual(prepared[0].wrapped.fp_name, "lm_head")
+        self.assertEqual(prepared[0].wrapped.obs_weight.config_path, "lm_head.weight")
+
     def test_selected_subtree_rebases_diagnostics_and_preserves_effective_overrides(
         self,
     ):

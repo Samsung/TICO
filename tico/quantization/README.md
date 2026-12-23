@@ -339,8 +339,13 @@ establish that the whole model can be exported or executed on a target backend.
 
 Override paths follow the wrapped model's child scopes and end in a logical
 observer name. They do not use internal `wrapped`/`module` attribute prefixes.
-For an `nn.Sequential` whose first child is an `nn.Linear`, these two forms
-select the same weight observer:
+Use the registered child names for `nn.Sequential`, `nn.ModuleList`, and
+`nn.ModuleDict`. For example, a linear layer registered as `proj` in a named
+`nn.Sequential` uses `proj.weight` even when it is first. If you used positional
+overrides for explicitly named layers, switch to their registered names.
+
+For a positional `nn.Sequential(nn.Linear(2, 2))`, both forms below select the
+same weight observer:
 
 ```python
 from tico.quantization.config import PTQConfig, affine, no_quant

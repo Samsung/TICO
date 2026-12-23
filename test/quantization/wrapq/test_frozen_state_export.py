@@ -100,6 +100,40 @@ class TestFrozenStateCircleExport(unittest.TestCase):
                     convert(prepared, inplace=inplace)
                 self.assertTrue(hasattr(prepared, "tico_quantizer"))
 
+    def test_named_sequential_override_reaches_circle_output(self):
+        """Named activation overrides reach both boundaries without changing weights."""
+        layer = torch.nn.Linear(2, 2, bias=False)
+        with torch.no_grad():
+            layer.weight.copy_(torch.eye(2))
+        model = torch.nn.Sequential()
+        model.add_module("proj", layer)
+        config = PTQConfig(
+            overrides={
+                "proj.act_in": affine(DType.int(16)),
+                "proj.act_out": affine(DType.int(16)),
+            }
+        )
+        sample = torch.tensor([[-1.0, 1.0], [0.5, -0.25]])
+        prepared = prepare(model.eval(), config)
+        prepared(sample)
+        quantized = convert(prepared).eval()
+
+        runtime = _export(quantized, (sample,))
+        for tensor in (runtime.input_tensors[0], runtime.output_tensors[0]):
+            self.assertEqual(tensor.dtype, np.dtype("int16"))
+            self.assertEqual(tensor.quantization.scale, (np.float32(1 / 32767),))
+            self.assertEqual(tensor.quantization.zero_point, (0,))
+        operators = runtime.program.operators
+        self.assertEqual([op.name for op in operators], ["FULLY_CONNECTED"])
+        weight = runtime.program.tensors[operators[0].inputs[1]]
+        self.assertTrue(weight.is_constant)
+        self.assertEqual(weight.dtype, np.dtype("uint8"))
+        encoded = fake_quantize_array(sample.numpy(), runtime.input_tensors[0])
+        result = runtime.run([encoded], mode=ExecutionMode.FAKE_QUANTIZE)
+        np.testing.assert_array_equal(
+            result.outputs[0], quantized(sample).detach().numpy()
+        )
+
     def test_linear_state_restore_preserves_grid_constants_and_reference_output(self):
         sample = torch.tensor([[0.125, 0.375]])
         # These are the serialized baseline grids for the deterministic calibration

@@ -63,7 +63,27 @@ class PTQWrapHelper:
         if lookup(type(root)) is not None:
             return PTQWrapper(root, qcfg=qcfg, fp_name=fp_name)
 
-        # Case A: HuggingFace-style transformers: model.model.layers
+        # Handle containers before interpreting names like "lm_head" as model
+        # attributes. Sequential keys can be explicit names, and named_children()
+        # would drop repeated registrations of the same module.
+        if isinstance(root, (nn.Sequential, nn.ModuleList, nn.ModuleDict)):
+            for child_scope, child in list(root._modules.items()):
+                child_cfg = qcfg.child(child_scope)
+                child_fp_name = join_name(fp_name, child_scope)
+                wrapped = self.try_wrap(
+                    child,
+                    child_cfg,
+                    fp_name=child_fp_name,
+                    raise_on_fail=self.strict_wrap,
+                )
+                if wrapped is child:
+                    wrapped = self._wrap_supported(
+                        child, child_cfg, fp_name=child_fp_name
+                    )
+                root.add_module(child_scope, wrapped)
+            return root
+
+        # HuggingFace-style transformers: model.model.layers
         lm = getattr(root, "model", None)
         lm_cfg = qcfg.child("model")
         lm_fp_name = join_name(fp_name, "model")
@@ -135,51 +155,7 @@ class PTQWrapHelper:
             lm.layers = new_list  # type: ignore[union-attr]
             return root
 
-        # Case B: Containers
-        if isinstance(root, (nn.Sequential, nn.ModuleList)):
-            for i, child in enumerate(list(root)):
-                child_scope = str(i)
-                child_cfg = qcfg.child(child_scope)
-                child_fp_name = join_name(fp_name, child_scope)
-
-                wrapped = self.try_wrap(
-                    child,
-                    child_cfg,
-                    fp_name=child_fp_name,
-                    raise_on_fail=self.strict_wrap,
-                )
-                if wrapped is child:
-                    assert not self.strict_wrap
-                    wrapped = self._wrap_supported(
-                        wrapped,
-                        child_cfg,
-                        fp_name=child_fp_name,
-                    )
-                root[i] = wrapped  # type: ignore[index]
-            return root
-
-        if isinstance(root, nn.ModuleDict):
-            for child_scope, child in list(root.items()):
-                child_cfg = qcfg.child(child_scope)
-                child_fp_name = join_name(fp_name, child_scope)
-
-                wrapped = self.try_wrap(
-                    child,
-                    child_cfg,
-                    fp_name=child_fp_name,
-                    raise_on_fail=self.strict_wrap,
-                )
-                if wrapped is child:
-                    assert not self.strict_wrap
-                    wrapped = self._wrap_supported(
-                        wrapped,
-                        child_cfg,
-                        fp_name=child_fp_name,
-                    )
-                root[child_scope] = wrapped  # type: ignore[index]
-            return root
-
-        # Case C: Leaf node
+        # Leaf node
         wrapped = self.try_wrap(
             root,
             qcfg,
@@ -191,7 +167,7 @@ class PTQWrapHelper:
 
         assert not self.strict_wrap
 
-        # Case D: Generic named children
+        # Generic named children
         for child_scope, child in list(root.named_children()):
             child_cfg = qcfg.child(child_scope)
             child_fp_name = join_name(fp_name, child_scope)
