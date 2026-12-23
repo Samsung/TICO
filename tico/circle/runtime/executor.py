@@ -414,6 +414,23 @@ class CircleReferenceRuntime:
             if index != OPTIONAL_INDEX
             and self.program.tensor(index).is_quantized_integer
         ]
+        # A same-grid MAXIMUM selects an existing code exactly. Narrow INT16
+        # Quantize uses this to exclude the lowest storage code.
+        if len(quantized) == 3 and operator.name == "MAXIMUM":
+            grid = quantized[0].quantization
+            if (
+                grid is not None
+                and len(grid.scale) == 1
+                and 0 < grid.scale[0] < float("inf")
+                and all(
+                    t.tensor_type == quantized[0].tensor_type
+                    and t.quantization is not None
+                    and t.quantization.scale == grid.scale
+                    and t.quantization.zero_point == grid.zero_point
+                    for t in quantized[1:]
+                )
+            ):
+                return
         if quantized:
             raise UnsupportedCircleOperatorError(
                 f"{operator.name} on integer quantized tensors has backend-defined "

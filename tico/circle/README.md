@@ -838,6 +838,9 @@ execution mode instead of by guessing backend arithmetic:
   `PAD` inserts the output tensor's integer encoding of real zero, including
   per-channel zero points, while retaining the input's raw integer values.
   `PADV2` retains its explicit padding constant.
+  `MAXIMUM` can select integer codes directly when both inputs and the output
+  share a storage type, a positive finite per-tensor scale and a zero point.
+  This supports the lower bound on narrow INT16 quantization.
   Arithmetic operators on quantized integer tensors (`FULLY_CONNECTED`, `CONV_2D`,
   `ADD`, ...) are rejected, because their integer requantization arithmetic is defined
   per backend and no bit-exact reference is claimed.

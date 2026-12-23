@@ -345,10 +345,6 @@ class LegalizeMxAffineDomainsTest(unittest.TestCase):
                         self.assertEqual(_grid(node), grid)
                         if source is not mul:
                             self.assertIs(node.args[0], source)
-                    if affine_source:
-                        self.assertTrue(
-                            original_source.args[0].meta["_preserve_affine_clipping"]
-                        )
                     left = (
                         _affine_qdq(x, 0.13, 7, -32767, 32767)
                         if affine_source
@@ -368,7 +364,10 @@ class LegalizeMxAffineDomainsTest(unittest.TestCase):
                     self.assertTrue(torch.equal(actual_source, left))
                     self._assert_idempotent(ep)
                     PassManager([FoldQuantOps(), PropagateQParamForward()]).run(ep)
-                    if not affine_source:
+                    if affine_source:
+                        self.assertEqual(sliced.args[0].target, _Q)
+                        self.assertEqual(_grid(sliced.args[0])[2:4], (-32767, 32767))
+                    else:
                         self.assertEqual(sliced.meta[QPARAM_KEY].dtype, "mxint8")
                         self.assertEqual(sliced.meta[QPARAM_KEY].quantized_dimension, 1)
 
@@ -780,12 +779,10 @@ class LegalizeMxAffineDomainsTest(unittest.TestCase):
             node for node, (_, source) in original_affine.items() if source is not mul
         ]
         self.assertEqual(len(original_inputs), 2)
-        for node in original_inputs:
-            self.assertTrue(node.meta.get("_preserve_affine_clipping"))
         PassManager([FoldQuantOps()]).run(ep)
         for node in original_inputs:
             self.assertIn(node, ep.graph.nodes)
-            self.assertTrue(node.meta.get("_preserve_affine_clipping"))
+            self.assertEqual(_grid(node)[2:4], (-32767, 32767))
         self.assertEqual(list(cat.args[0]), original_inputs)
         ep.graph.lint()
         ep.validate()
@@ -1300,7 +1297,7 @@ class LegalizeMxAffineDomainsTest(unittest.TestCase):
         original = _nodes(ep, _Q)[0]
         grid = _grid(original)
         self.assertTrue(_legalize(ep).modified)
-        self.assertTrue(original.meta.get("_preserve_affine_clipping"))
+        self.assertEqual(_grid(original)[2:4], (-32767, 32767))
         PassManager([FoldQuantOps()]).run(ep)
         self.assertIn(original, ep.graph.nodes)
         self.assertEqual(_grid(original), grid)
@@ -1370,7 +1367,7 @@ class LegalizeMxAffineDomainsTest(unittest.TestCase):
         sigmoid = _nodes(ep, torch.ops.aten.sigmoid.default)[0]
         self.assertEqual(original.args[0].target, _MDQ)
         self.assertIs(original.args[0].args[0].args[0], sigmoid)
-        self.assertTrue(original.meta.get("_preserve_affine_clipping"))
+        self.assertEqual(_grid(original)[2:4], (-32767, 32767))
         expected = _affine(
             quantize_mx(quantize_mx(x, "int8", -1).sigmoid(), "int8", -1),
             0.01,

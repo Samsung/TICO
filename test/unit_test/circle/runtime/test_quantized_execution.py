@@ -367,6 +367,41 @@ class QuantizationSaturationTest(unittest.TestCase):
                     runtime, real_input, expected_fake, ExecutionMode.FAKE_QUANTIZE
                 )
 
+    def test_native_maximum_requires_one_shared_per_tensor_grid(self):
+        codes = np.array([-32768, -32767, 0, 32767], dtype=np.int16)
+        for scale, zero in ((0.25, 7), (0.5, 7), (0.25, 8)):
+            with self.subTest(scale=scale, zero=zero):
+                builder = CircleModelBuilder()
+                grid = builder.quantization([0.25], [7])
+                x = builder.input("x", codes.shape, dtype=np.int16)
+                builder.subgraph.tensors[x].quantization = grid
+                bound = builder.quantized_constant(
+                    "bound", -32767, tensor_type=INT16, scale=[scale], zero_point=[zero]
+                )
+                out = builder.activation(
+                    "y", codes.shape, dtype=np.int16, quantization=grid
+                )
+                builder.operator(
+                    "MAXIMUM",
+                    [x, bound],
+                    [out],
+                    options=_options("MaximumMinimumOptions"),
+                )
+                builder.set_outputs(out)
+                runtime = self._runtime(builder)
+                if (scale, zero) == (0.25, 7):
+                    self._assert_output(
+                        runtime,
+                        codes,
+                        np.array([-32767, -32767, 0, 32767], dtype=np.int16),
+                        ExecutionMode.NATIVE,
+                    )
+                else:
+                    with self.assertRaisesRegex(
+                        UnsupportedCircleOperatorError, "MAXIMUM"
+                    ):
+                        runtime.run([codes])
+
     def test_quantized_pad_uses_wide_zero_codes_and_keeps_input_codes(self):
         for name, dtype, minimum, maximum in self._types[6:]:
             with self.subTest(dtype=name):

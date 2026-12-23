@@ -761,6 +761,14 @@ tensor already belongs to domain A and Q-DQ requests a different domain B, the
 op [QPARAM=A] -> Q(B) -> DQ(B)    =>    op [QPARAM=A] -> Quantize [QPARAM=B]
 ```
 
+Per-tensor INT16 quantization with range `[-32767, 32767]` excludes one
+storage code. Circle tensor metadata and `QUANTIZE` cannot encode this limit.
+Folding therefore keeps the narrow quantizer even at the first boundary
+or when the source grid matches. Serialization follows `QUANTIZE` with
+`MAXIMUM` against code `-32767` on the same grid. This preserves saturation
+on that branch without changing other consumers. Explicit CPU embedding
+paths that already clamp the floating input need no second clamp.
+
 Scale, zero-point, dtype, and MX element format or axis can distinguish domains.
 Supported view chains, per-tensor split/getitem outputs, zero padding in a
 per-tensor affine domain, and same-domain concatenations retain proven source
@@ -836,13 +844,8 @@ role-dependent reblocking is chained after them. Native output uses the requeste
 MX axis when already provided, otherwise its last axis (BMM always axis 2).
 MX export remains block32, `int8`, `shared_exp_method="max"`, `round="nearest"`.
 Full UINT8/INT16 and narrow INT16 [-32767,32767] output adapters retain
-exact quantizer arguments. Narrow INT16 adapters carry a clipping marker through
-folding and serialize as QUANTIZE followed by same-grid MAXIMUM(code=-32767),
-since the Circle QUANTIZE options do not encode quant_min. The same marker preserves original narrow input boundaries before an MX adapter:
-full-storage native rounding followed by a same-grid clamp equals the original
-narrow rounding. Existing embedding float clamps retain their own handling
-without a second clamp. Arbitrary narrower
-activation ranges are diagnosed rather than widened.
+exact quantizer arguments. The common affine clipping rule applies to both
+original inputs and inserted adapters. Unsupported ranges are diagnosed.
 Other MX formats, dynamic qparams and per-channel activation adapters are outside
 this policy. Already legal affine/float graphs and same-domain MX graphs remain
 unchanged. Same-family copy operations still require grid/group preservation.

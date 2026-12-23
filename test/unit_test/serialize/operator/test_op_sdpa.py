@@ -336,16 +336,24 @@ class SDPAExportTest(unittest.TestCase):
         ).eval()
         inputs = _inputs()
         circle_model = tico.convert(module, inputs)
-        _, graph = _load(circle_model)
-
-        self.assertEqual(len(graph.operators), 1)
-        operator = graph.operators[0]
-        for index in (0, 1, 2, int(operator.outputs[0])):
+        model, graph = _load(circle_model)
+        codes = [
+            model.operatorCodes[op.opcodeIndex].builtinCode for op in graph.operators
+        ]
+        self.assertEqual(codes.count(CUSTOM), 1)
+        self.assertEqual(codes.count(circle.BuiltinOperator.BuiltinOperator.MAXIMUM), 4)
+        operator = graph.operators[codes.index(CUSTOM)]
+        for index in (
+            *operator.inputs[:3],
+            operator.outputs[0],
+            *graph.inputs[:3],
+            graph.outputs[0],
+        ):
             tensor = graph.tensors[index]
             self.assertEqual(tensor.type, INT16)
             np.testing.assert_allclose(tensor.quantization.scale, [Q_SCALE], rtol=1e-6)
             self.assertEqual([int(z) for z in tensor.quantization.zeroPoint], [0])
-        key_valid = graph.tensors[3]
+        key_valid = graph.tensors[operator.inputs[3]]
         self.assertEqual(key_valid.type, UINT8)
         self.assertTrue(
             key_valid.quantization is None or key_valid.quantization.scale is None
