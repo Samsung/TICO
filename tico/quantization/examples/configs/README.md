@@ -839,8 +839,9 @@ Behavior and scope:
   GPTQ damping keeps the full-set Hessian scale.
 - `n_clusters >= N` prints a warning and runs the unchanged full-set path
   without sample weights. `n_clusters <= 0`, unknown keys, or missing
-  required keys raise before any replay. Configs whose quantizer drops
-  `sample_weights` (for example `variant: universal`) fail loudly.
+  required keys raise before any replay. Configs whose quantizer does not
+  apply `sample_weights` (flagged via the config's `supports_sample_weights`
+  capability; for example `variant: universal`) fail loudly.
 - Scope is the GPTQ replay only. `ctx.calibration_inputs` are never
   modified: PTQ dataset-wide activation observers and GPTQ SMSE sensitivity
   collection keep the full set, so activation quantization grids do not

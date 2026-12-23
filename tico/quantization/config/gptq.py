@@ -15,7 +15,7 @@
 import inspect
 import math
 from dataclasses import dataclass, field, fields
-from typing import Any, Callable, Sequence, TYPE_CHECKING, Union
+from typing import Any, Callable, ClassVar, Sequence, TYPE_CHECKING, Union
 
 import torch
 import torch.nn as nn
@@ -150,6 +150,17 @@ class GPTQConfig(BaseConfig):
     # cannot know the batch count). None (the default) keeps the exact
     # unweighted behavior.
     sample_weights: Sequence[float | int | torch.Tensor] | torch.Tensor | None = None
+
+    # Capability flag, not a config knob (ClassVar: excluded from the
+    # dataclass field surface, not accepted by __init__). Declares whether
+    # the quantizer resolved for this config class actually applies
+    # `sample_weights` (GPTQ.add_batch weighting). Quantizer-specific config
+    # subclasses whose implementation drops the knob (universal, Qwen3-VL,
+    # Gemma4, FPI GPTQ) override it to False so that opt-in features built
+    # on sample_weights (e.g. the GPTQ stage's calibration-set compression)
+    # can fail loudly instead of silently replaying the calibration set
+    # unweighted and biasing the Hessian.
+    supports_sample_weights: ClassVar[bool] = True
 
     # use this option to stabilize GPTQ for deep models
     use_orig_model_inference: bool = False
@@ -335,6 +346,10 @@ class UniversalGPTQConfig(GPTQConfig):
 
     # Disable GPTQ quantization of modules that are called multiple times in a single batch
     ignore_multi_call_modules: bool = True
+
+    # The universal quantizer does not forward sample_weights to
+    # GPTQ.add_batch (rejected in validate()); see the base-class flag.
+    supports_sample_weights: ClassVar[bool] = False
 
     # Regex patterns specifying full hierarchical module names of modules
     # that should cache their outputs for performance optimization during model replay.

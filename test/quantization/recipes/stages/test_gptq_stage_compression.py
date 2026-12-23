@@ -38,6 +38,7 @@ import io
 import sys
 import types
 import unittest
+from dataclasses import fields
 from typing import Any
 from unittest import mock
 
@@ -46,6 +47,10 @@ import tico.quantization.recipes.stages.gptq as gptq_mod
 import torch
 
 from tico.quantization.algorithm.gptq.gptq import GPTQ
+from tico.quantization.config.fpi_gptq import FPIGPTQConfig
+from tico.quantization.config.gemma4_gptq import Gemma4GPTQConfig
+from tico.quantization.config.gptq import GPTQConfig, UniversalGPTQConfig
+from tico.quantization.config.qwen3_vl_gptq import Qwen3VLGPTQConfig
 from tico.quantization.recipes.context import RecipeContext
 from tico.quantization.recipes.stages.gptq import GPTQStage
 from tico.quantization.recipes.stages.gptq_compression import (
@@ -110,16 +115,19 @@ class _ReplayAdapter:
 _ADAPTERS_MODULE = "tico.quantization.recipes.adapters"
 
 
-def _stub_adapters_module():
+def _stub_adapters_module(resolve=None):
     """Stub the built-in adapters package for default-variant stage runs.
 
     The real package pulls in ``transformers`` through the model-family
     adapters, which unit tests must not require; the stage only needs
-    ``resolve_gptq_config_class``. The patch restores the previous
-    ``sys.modules`` entry (real or absent) afterwards.
+    ``resolve_gptq_config_class``. ``resolve`` optionally replaces the
+    resolver (returning a config class instead of ``None``). The patch
+    restores the previous ``sys.modules`` entry (real or absent) afterwards.
     """
-    stub = types.ModuleType(_ADAPTERS_MODULE)
-    stub.resolve_gptq_config_class = lambda adapter: None
+    stub: Any = types.ModuleType(_ADAPTERS_MODULE)
+    stub.resolve_gptq_config_class = (
+        resolve if resolve is not None else lambda adapter: None
+    )
     return mock.patch.dict(sys.modules, {_ADAPTERS_MODULE: stub})
 
 
@@ -495,6 +503,58 @@ class TestGPTQStageCompression(unittest.TestCase):
         self.assertEqual(len(first_adapter.forwarded[2]), 3)
         for got, want in zip(first_adapter.forwarded[2], second_adapter.forwarded[2]):
             self.assertTrue(torch.equal(got, want))
+
+    def test_sample_weights_capability_flag_matches_quantizer_support(self):
+        # The stage gate must be an explicit capability, not an
+        # allow-by-default isinstance check: every built-in config
+        # subclasses GPTQConfig, so only the flag can distinguish quantizers
+        # that apply sample_weights (classic GPTQ) from those that silently
+        # drop it (universal, Qwen3-VL, Gemma4 — rejected in validate() —
+        # and FPI, which inherits GPTQConfig.validate() but calls
+        # add_batch(inp, out) without a weight).
+        self.assertTrue(GPTQConfig().supports_sample_weights)
+        self.assertFalse(UniversalGPTQConfig().supports_sample_weights)
+        self.assertFalse(Qwen3VLGPTQConfig().supports_sample_weights)
+        self.assertFalse(Gemma4GPTQConfig().supports_sample_weights)
+        self.assertFalse(FPIGPTQConfig().supports_sample_weights)
+
+    def test_capability_flag_is_not_a_config_field(self):
+        # ClassVar: the flag must stay out of the dataclass field surface so
+        # it is not a config knob, not accepted by __init__, and not
+        # forwarded by filter_dataclass_kwargs.
+        names = {f.name for f in fields(GPTQConfig)}
+        self.assertNotIn("supports_sample_weights", names)
+        with self.assertRaises(TypeError):
+            GPTQConfig(supports_sample_weights=False)  # type: ignore[call-arg]
+
+    def test_flagged_false_config_rejects_compression_before_replay(self):
+        # Exercise the flag branch directly (not through the universal
+        # variant) by resolving a config whose quantizer drops
+        # sample_weights: FPI inherits GPTQConfig.validate(), which accepts
+        # the knob, so only the capability flag can catch it.
+        torch.manual_seed(123)
+        adapter = _ReplayAdapter()
+        ctx = RecipeContext(
+            cfg={},
+            adapter=adapter,
+            model=_TwoLinearModel().eval(),
+            calibration_inputs=_clustered_inputs([4, 4]),
+        )
+        with self.assertRaises(ValueError) as cm:
+            with (
+                contextlib.redirect_stdout(io.StringIO()),
+                _stub_adapters_module(lambda adapter: FPIGPTQConfig),
+            ):
+                GPTQStage().run(
+                    ctx,
+                    {
+                        "name": "gptq",
+                        "show_progress": False,
+                        "compression": {"n_clusters": 2, "seed": 0},
+                    },
+                )
+        self.assertIn("sample_weights", str(cm.exception))
+        self.assertIsNone(adapter.forwarded)
 
     def test_universal_variant_rejects_compression_loudly(self):
         # The universal quantizer drops sample_weights; the stage must fail
