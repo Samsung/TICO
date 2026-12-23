@@ -221,12 +221,17 @@ upsampling, and RMS normalization.
 
 On the decomposition-table path, TICO defers `select_scatter` lowering to
 recognize a scatter followed by a read of exactly the written slice or selection.
-For graphs with scatters, `LowerCopy` first exposes any cast and broadcast.
+An early `LowerCopy` exposes casts and broadcasts feeding a scatter and
+unwraps copies of the scatter itself. Other writes wait until forwarding
+has resolved their sources.
 `RemoveScatterReadback` forwards the resulting source when static shape,
 dtype and normalized indices match and every use depends only on values.
-It checks the whole path through supported layout operations, ReLU, linear
-and per-tensor Q/DQ. A `view` may add or remove singleton dimensions, but
-flattening can require strides the source does not have.
+It follows every use through supported layout operations, functional
+pointwise operators, linear and per-tensor Q/DQ. Pointwise results and
+preserve-format clones can carry input strides into a later `view`. Adding
+or removing singleton dimensions is safe, but flattening can require strides
+the source does not have. A clone that explicitly materializes contiguous
+storage fixes the strides for all subsequent uses.
 
 Circle exposes only user outputs. After forwarding, a scatter used solely for
 its own input's `USER_INPUT_MUTATION` is removed from the conversion graph
@@ -301,6 +306,11 @@ shape is not a valid size argument.
 `LowerCopy` preserves `aten.copy`'s destination dtype by casting the source when
 needed before either reusing it for equal shapes or expanding it to the destination
 shape. The cast does not change other users of the source tensor.
+Mutation outputs are keyed by node name. When two writes would share that
+key, or a destination tensor is needed as a preserved submodule argument,
+`LowerCopy` keeps a distinct copy after casting and expanding. It inherits
+the source grid and serializes as an identity transpose only when the shape,
+dtype and quantization domain agree.
 
 `ConvertToReLU6` preserves the exported result dtype when replacing HardTanh,
 Clamp, or two nested Clamps with the equivalent `[0, 6]` activation. Scalar Clamp
@@ -529,6 +539,9 @@ replacement must still preserve these invariants:
 
 - Placeholder node order matches `graph_signature.input_specs`.
 - User inputs, parameters, buffers, constants, and outputs retain valid bindings.
+- Preserved submodule calls also reference nodes by name. The graph-signature
+  hook does not update these references. Copy and scatter rewrites update the
+  call signatures and keep referenced arguments live during dead code removal.
 - New tensor nodes carry correct shape/dtype metadata.
 - Dead nodes are removed when the rewrite makes them unreachable.
 - Graph linting and recompilation follow structural changes where required.
@@ -771,10 +784,12 @@ briefly contain float value metadata on an edge whose serialized tensor will be
 quantized. Passes must not reconstruct floating-point execution solely to make
 those intermediate edges executable under final runtime dtype semantics.
 
-A slice without an inherited grid is an exception. Circle `STRIDED_SLICE`
-copies values and cannot round floating-point input to integer codes.
-The slice retains its input type and the following `QUANTIZE` performs the
-conversion explicitly.
+A slice or identity copy without an inherited grid is an exception. Neither
+operation can round floating-point input to integer codes. The following
+`QUANTIZE` performs the conversion explicitly. When `RemoveScatterReadback`
+forwards the written value, it marks the first quantization on that branch,
+including across layout operations and copies. `FoldQuantOps` keeps this conversion
+explicit for a floating-point source so other uses retain the original values.
 
 An existing domain changes the meaning of a subsequent quantization point. If a
 tensor already belongs to domain A and Q-DQ requests a different domain B, the

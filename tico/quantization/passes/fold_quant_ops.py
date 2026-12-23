@@ -23,6 +23,7 @@ import operator
 import torch
 from torch.export import ExportedProgram
 
+from tico.passes.remove_scatter_readback import READBACK_QUANTIZE
 from tico.quantization.passes.mx_qparam import remap_mx_qparam
 from tico.quantization.passes.preserve_embedding_quantization import (
     EXPLICIT_EMBEDDING,
@@ -337,9 +338,13 @@ class FoldQuantOps(PassBase):
             # checked independently before rewiring its consumers.
             if QPARAM_KEY not in q.meta:
                 q.meta[QPARAM_KEY] = qparam
-            if op.target == torch.ops.aten.slice.Tensor and QPARAM_KEY not in op.meta:
-                # STRIDED_SLICE only copies values. It cannot perform the
-                # first conversion from float to the requested integer grid.
+            if QPARAM_KEY not in op.meta and (
+                op.target in (torch.ops.aten.slice.Tensor, torch.ops.aten.copy.default)
+                or q.meta.get("custom", {}).get(READBACK_QUANTIZE)
+            ):
+                # Slices and identity copies cannot quantize. After forwarding,
+                # folding its first Q into the source would also round other
+                # branches that consume the original float values.
                 dq.replace_all_uses_with(q, propagate_meta=False)
                 continue
 

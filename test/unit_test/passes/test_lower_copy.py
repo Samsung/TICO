@@ -14,8 +14,11 @@
 
 import unittest
 
+import numpy as np
 import tico
 import torch
+from tico.circle import CircleDocument
+from tico.circle.runtime import CircleReferenceRuntime, ExecutionMode
 from tico.passes.lower_copy import LowerCopy
 from tico.serialize.quant_param import QPARAM_KEY, QuantParam
 
@@ -31,6 +34,42 @@ class _CopyAndReuse(torch.nn.Module):
 
 
 class LowerCopyTest(unittest.TestCase):
+    def test_preserved_view_input_keeps_quantized_copy_grid(self):
+        class Write(torch.nn.Module):
+            def forward(self, view, src):
+                return view.copy_(
+                    torch.fake_quantize_per_tensor_affine(src, 0.5, 5, 0, 255)
+                )
+
+        class Parent(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.child = Write()
+
+            def forward(self, x, src):
+                return self.child(x[..., 1:4], src)
+
+        model = Parent().eval()
+        x = torch.arange(12.0).reshape(2, 6)
+        src = torch.tensor([[0.2, -0.3, 1.2], [-2.9, 5.8, 1.1]])
+        expected = model(x.clone(), src.clone()).clone()
+        ep = torch.export.export(
+            model, (x.clone(), src.clone()), preserve_module_call_signature=("child",)
+        )
+        artifact = tico.convert_from_exported_program(ep)
+        doc = CircleDocument.from_bytes(artifact.circle_binary)
+        doc.verify()
+        runtime = CircleReferenceRuntime(doc)
+        (out,) = runtime.output_tensors
+        self.assertEqual(out.dtype, np.uint8)
+        grid = out.quantization
+        assert grid is not None
+        self.assertEqual((grid.scale, grid.zero_point), ((0.5,), (5,)))
+        (actual,) = runtime.run(
+            [x.numpy().copy(), src.numpy().copy()], mode=ExecutionMode.FAKE_QUANTIZE
+        ).outputs
+        np.testing.assert_array_equal(actual, expected.numpy())
+
     def _lower(self, model, inputs, copy_metadata=None):
         ep = torch.export.export(model.eval(), inputs).run_decompositions({})
         self.assertEqual(

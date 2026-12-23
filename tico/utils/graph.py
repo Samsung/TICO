@@ -33,6 +33,34 @@ from torch.fx.passes.graph_drawer import FxGraphDrawer
 from tico.utils.utils import get_fake_mode
 
 
+def replace_node_uses(
+    ep: ExportedProgram, old: torch.fx.Node, new: torch.fx.Node
+) -> None:
+    """Update preserved module calls in addition to the FX graph and its output hook."""
+    old.replace_all_uses_with(new, propagate_meta=False)
+    for entry in ep.module_call_graph:
+        if entry.signature is not None:
+            entry.signature.replace_all_uses_with(old, new)
+
+
+def module_call_references(ep: ExportedProgram) -> set[str]:
+    """Preserved submodule inputs and outputs are not counted by FX Node.users."""
+    return {
+        arg.name
+        for entry in ep.module_call_graph
+        if entry.signature is not None
+        for arg in (*entry.signature.inputs, *entry.signature.outputs)
+    }
+
+
+def eliminate_dead_code_preserving_calls(ep: ExportedProgram) -> None:
+    """Treat arguments in the exported call graph as additional liveness roots."""
+    referenced = module_call_references(ep)
+    ep.graph.eliminate_dead_code(
+        is_impure_node=lambda n: n.is_impure() or n.name in referenced
+    )
+
+
 def is_torch_param(node: torch.fx.Node, ep: ExportedProgram):
     assert node.op == "placeholder"
 

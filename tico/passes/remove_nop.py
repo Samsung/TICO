@@ -21,6 +21,7 @@ from torch.export import ExportedProgram
 
 from tico.passes import ops
 from tico.utils import logging
+from tico.utils.graph import eliminate_dead_code_preserving_calls, replace_node_uses
 from tico.utils.passes import PassBase, PassResult
 from tico.utils.trace_decorators import trace_graph_diff_on_pass
 from tico.utils.utils import is_target_node
@@ -71,13 +72,12 @@ class RemoveNop(PassBase):
             src = node.args[0]
             assert isinstance(src, torch.fx.Node)
 
-            with graph.inserting_after(node):
-                node.replace_all_uses_with(src, propagate_meta=False)
+            replace_node_uses(exported_program, node, src)
 
             modified = True
             logger.debug(f"{node.name} is replaced with {src}")
 
-        graph.eliminate_dead_code()
+        eliminate_dead_code_preserving_calls(exported_program)
         graph.lint()
         graph_module.recompile()
 

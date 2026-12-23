@@ -20,22 +20,28 @@ from torch.export.graph_signature import OutputKind
 from torch.fx import Node
 
 from tico.serialize.quant_param import QPARAM_KEY
+from tico.utils.graph import eliminate_dead_code_preserving_calls, replace_node_uses
 from tico.utils.passes import PassBase, PassResult
 from tico.utils.trace_decorators import trace_graph_diff_on_pass
 from tico.utils.utils import set_new_meta_val
+from tico.utils.validate_args_kwargs import CopyArgs
 
 _ATEN = torch.ops.aten
 _READS = {
     _ATEN.slice_scatter.default: _ATEN.slice.Tensor,
     _ATEN.select_scatter.default: _ATEN.select.int,
 }
-_VALUE_OPS = {
+# A second decomposition for select_scatter preserves FX's custom metadata.
+READBACK_QUANTIZE = "tico.readback_quantize"
+
+_LAYOUT_OPS = {
     _ATEN.permute.default,
     _ATEN.transpose.int,
     _ATEN.unsqueeze.default,
     _ATEN.reshape.default,
-    _ATEN.relu.default,
-    _ATEN.linear.default,
+    _ATEN.view.default,
+    _ATEN.clone.default,
+    _ATEN.contiguous.default,
 }
 
 
@@ -86,14 +92,54 @@ def _value_users(read: Node) -> set[Node] | None:
             source = _static_tensor(node.all_input_nodes[0])
             if source is None or source.squeeze().shape != value.squeeze().shape:
                 return None
-        elif node.target not in _VALUE_OPS and node.target not in (
+        elif node.target not in _LAYOUT_OPS and node.target not in (
+            _ATEN.copy.default,
+            _ATEN.linear.default,
             torch.ops.quantized_decomposed.quantize_per_tensor.default,
             torch.ops.quantized_decomposed.dequantize_per_tensor.default,
         ):
-            return None
+            op = node.target
+            if not (
+                isinstance(op, torch._ops.OpOverload)
+                and op.namespace == "aten"
+                and torch.Tag.pointwise in op.tags
+                and not op._schema.is_mutable
+                and not op.is_view
+            ):
+                return None
         users.add(node)
+        # A forced contiguous clone has fresh storage and fixed strides.
+        # Pointwise results and preserve-format clones can retain the input
+        # strides, so a later view still matters on those paths.
+        if (
+            node.target == _ATEN.clone.default
+            and node.kwargs.get("memory_format") == torch.contiguous_format
+        ):
+            continue
         pending.extend(node.users)
     return users
+
+
+def _preserve_readback_quantizers(read: Node) -> None:
+    """Follow the written value through layouts and copies that can disappear."""
+    pending = [read]
+    while pending:
+        value = pending.pop()
+        for node in value.users:
+            if node.target in _LAYOUT_OPS:
+                pending.append(node)
+            elif node.target == _ATEN.copy.default:
+                args = CopyArgs(*node.args, **node.kwargs)  # type: ignore[arg-type]
+                if args.src is value:
+                    pending.append(node)
+            elif (
+                node.target
+                == torch.ops.quantized_decomposed.quantize_per_tensor.default
+            ):
+                node.meta["custom"] = {
+                    **node.meta.get("custom", {}),
+                    READBACK_QUANTIZE: True,
+                }
 
 
 def _drop_unused_writebacks(ep: ExportedProgram, forwarded: dict[Node, Node]) -> bool:
@@ -178,14 +224,15 @@ class RemoveScatterReadback(PassBase):
                 users = _value_users(user)
                 if users is None:
                     continue
-                user.replace_all_uses_with(src, propagate_meta=False)
+                _preserve_readback_quantizers(user)
+                replace_node_uses(exported_program, user, src)
                 gm.graph.erase_node(user)
                 refresh.update(users)
                 forwarded[scatter] = base
 
         if forwarded:
             pruned = _drop_unused_writebacks(exported_program, forwarded)
-            gm.graph.eliminate_dead_code()
+            eliminate_dead_code_preserving_calls(exported_program)
             for node in gm.graph.nodes:
                 if node in refresh:
                     node.meta.pop("tensor_meta", None)

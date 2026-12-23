@@ -173,7 +173,9 @@ def traced_run_decompositions(exported_program: ExportedProgram):
             ):
                 # Expose the final cast/broadcast layout before forwarding
                 # reads. Re-export can also wrap an input update in copy.
-                PassManager([LowerCopy(), RemoveScatterReadback()]).run(ep)
+                PassManager(
+                    [LowerCopy(scatter_only=True), RemoveScatterReadback()]
+                ).run(ep)
             if select_rule is not None and any(
                 node.target == select_scatter for node in ep.graph.nodes
             ):

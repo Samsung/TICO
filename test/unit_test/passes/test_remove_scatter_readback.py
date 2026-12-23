@@ -18,7 +18,7 @@ import numpy as np
 import tico
 import torch
 from tico.circle import CircleDocument
-from tico.circle.runtime import CircleReferenceRuntime
+from tico.circle.runtime import CircleReferenceRuntime, ExecutionMode
 from tico.passes.remove_scatter_readback import RemoveScatterReadback
 from tico.serialize.quant_param import QPARAM_KEY, QuantParam
 from tico.utils.convert import traced_run_decompositions
@@ -196,6 +196,84 @@ class RemoveScatterReadbackTest(unittest.TestCase):
         self._rewrite(ep, False)
         torch.testing.assert_close(
             ep.module()(*inputs), Flatten()(*inputs), atol=0, rtol=0
+        )
+
+    def test_pointwise_or_preserve_format_can_retain_transposed_strides(self):
+        class Flatten(nn.Module):
+            def forward(self, x, src):
+                view = torch.slice_scatter(x, src, dim=0, end=2)[:2]
+                value = (
+                    view.clone(memory_format=torch.preserve_format)
+                    if clone
+                    else view + 1
+                )
+                return value.view(-1)
+
+        inputs = self.x.reshape(4, 3), torch.arange(6.0).reshape(3, 2).t()
+        for clone in (False, True):
+            with self.subTest(clone=clone):
+                ep = torch.export.export(Flatten(), inputs).run_decompositions({})
+                self._rewrite(ep, False)
+                torch.testing.assert_close(
+                    ep.module()(*inputs), Flatten()(*inputs), atol=0, rtol=0
+                )
+
+    def test_quantization_stays_on_written_branch(self):
+        class SharedProducer(nn.Module):
+            def forward(self, x, src):
+                s = src.relu()
+                if variant == "direct":
+                    written = x.clone()[..., ::2].copy_(s).transpose(0, 1)
+                else:
+                    written = x.clone()[..., 1:4].copy_(s)
+                    if variant == "copy":
+                        written = src.clone().copy_(written)
+                q = torch.fake_quantize_per_tensor_affine(written, 0.5, 5, 0, 255)
+                return (s if variant == "direct" else s + 10.0), q
+
+        src = torch.tensor([[0.2, -0.3, 1.2], [-2.9, 5.8, 1.1]])
+        for variant in ("add", "direct", "copy"):
+            model = SharedProducer().eval()
+            expected = tuple(t.clone() for t in model(self.x.clone(), src.clone()))
+            for optimize in (False, True):
+                with self.subTest(variant=variant, optimize=optimize):
+                    artifact = tico.convert(
+                        model,
+                        (self.x.clone(), src.clone()),
+                        config=tico.CompileConfigV1(circle_optimize=optimize),
+                    )
+                    doc = CircleDocument.from_bytes(artifact.circle_binary)
+                    doc.verify()
+                    rt = CircleReferenceRuntime(doc)
+                    self.assertEqual(
+                        [t.dtype for t in rt.input_tensors], [np.float32, np.float32]
+                    )
+                    plain, quantized = rt.output_tensors
+                    self.assertEqual(plain.dtype, np.float32)
+                    self.assertFalse(plain.is_quantized)
+                    self.assertEqual(quantized.dtype, np.uint8)
+                    grid = quantized.quantization
+                    assert grid is not None
+                    self.assertEqual((grid.scale, grid.zero_point), ((0.5,), (5,)))
+                    self.assertIn("QUANTIZE", [op.name for op in rt.program.operators])
+                    result = rt.run(
+                        [self.x.numpy().copy(), src.numpy().copy()],
+                        mode=ExecutionMode.FAKE_QUANTIZE,
+                    )
+                    for actual, target in zip(result.outputs, expected, strict=True):
+                        np.testing.assert_array_equal(actual, target.numpy())
+
+    def test_contiguous_clone_materializes_before_flatten(self):
+        class Flatten(nn.Module):
+            def forward(self, x, src):
+                view = torch.slice_scatter(x, src, dim=0, end=2)[:2]
+                return view.clone(memory_format=torch.contiguous_format).view(-1)
+
+        inputs = self.x.reshape(4, 3), torch.arange(6.0).reshape(3, 2).t()
+        ep = torch.export.export(Flatten(), inputs).run_decompositions({})
+        self._rewrite(ep, True)
+        torch.testing.assert_close(
+            ep.module()(*inputs), inputs[1].flatten(), atol=0, rtol=0
         )
 
     def test_visible_input_update_and_overlapping_read(self):

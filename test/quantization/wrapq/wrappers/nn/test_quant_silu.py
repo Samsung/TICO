@@ -130,6 +130,14 @@ class _ViewSiLU(nn.Module):
             return self.act(y[:, 1]).unsqueeze(1)
         if self.kind == "relu":
             return self.act(y[..., ::2]).relu()
+        if self.kind == "add":
+            return self.act(y[..., ::2]) + 1.0
+        if self.kind == "relu_add":
+            return self.act(y[..., ::2]).relu() + 1
+        if self.kind == "mul":
+            return self.act(y[..., ::2]) * 2
+        if self.kind == "contiguous":
+            return self.act(y[..., 1:4]).contiguous()
         if self.kind == "linear":
             return self.tail(self.act(y[..., ::2]))
         if self.kind == "slice":
@@ -183,7 +191,7 @@ class TestInplaceSiLU(unittest.TestCase):
         self._assert_grid(
             input_tensor, None if unprojected else frozen.proj.wrapped.obs_act_in
         )
-        if bypass or kind == "relu":
+        if bypass or kind in ("relu", "add", "relu_add", "mul"):
             self._assert_grid(output, None)
         elif kind == "linear":
             self._assert_grid(output, frozen.tail.wrapped.obs_act_out)
@@ -202,39 +210,28 @@ class TestInplaceSiLU(unittest.TestCase):
             np.testing.assert_array_equal(actual, expected)
 
         operators = [op.name for op in runtime.program.operators]
-        consumer = {
-            "transpose": "TRANSPOSE",
-            "reshape": "RESHAPE",
-            "unsqueeze": "RESHAPE",
-            "relu": "RELU",
-            "linear": "FULLY_CONNECTED",
-        }.get(kind)
-        suffix = ["LOGISTIC", "MUL"]
-        if consumer:
-            suffix.append(consumer)
+        consumers = {
+            "transpose": ["TRANSPOSE"],
+            "reshape": ["RESHAPE"],
+            "unsqueeze": ["RESHAPE"],
+            "relu": ["RELU"],
+            "linear": ["FULLY_CONNECTED"],
+            "add": ["ADD"],
+            "relu_add": ["RELU", "ADD"],
+            "mul": ["MUL"],
+        }.get(kind, [])
+        suffix = ["LOGISTIC", "MUL", *consumers]
         self.assertEqual(operators[-len(suffix) :], suffix)
         if unprojected:
             prefix = ["STRIDED_SLICE"] if bypass else ["STRIDED_SLICE", "QUANTIZE"]
             self.assertEqual(operators[:-2], prefix)
         return quantize_array(actual, output) if output.is_quantized_integer else actual
 
-    def test_views_preserve_output_grid(self):
+    def _check_views(self, *kinds):
         sample = torch.tensor(
             [[-30.0, -1.0, -2.0, 0.0, 1.0, 0.5], [4.0, 0.0, -4.0, 5.0, 2.0, -1.0]]
         )
-        for kind in (
-            "full",
-            "slice",
-            "select",
-            "step",
-            "clone",
-            "transpose",
-            "reshape",
-            "unsqueeze",
-            "relu",
-            "linear",
-            "raw",
-        ):
+        for kind in kinds:
             bypass_modes = (False, True) if kind in ("clone", "raw") else (False,)
             for bypass, optimize in product(bypass_modes, (False, True)):
                 with self.subTest(kind=kind, optimize=optimize, bypass=bypass):
@@ -246,6 +243,27 @@ class TestInplaceSiLU(unittest.TestCase):
                     )
                     # Native and decomposed calibration may differ by one scale ULP.
                     np.testing.assert_array_equal(actual, control)
+
+    def test_views_preserve_output_grid(self):
+        self._check_views(
+            "full",
+            "slice",
+            "select",
+            "step",
+            "clone",
+            "transpose",
+            "reshape",
+            "unsqueeze",
+            "relu",
+            "linear",
+            "raw",
+        )
+
+    def test_strided_view_followed_by_arithmetic(self):
+        self._check_views("add", "relu_add", "mul")
+
+    def test_contiguous_preserves_output_grid(self):
+        self._check_views("contiguous")
 
     def test_preserves_views_and_input_observation_before_writeback(self):
         sample = torch.tensor([[-3.0, -1.0, 0.0], [1.0, 2.0, 3.0]])

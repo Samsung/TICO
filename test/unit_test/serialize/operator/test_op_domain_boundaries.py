@@ -42,6 +42,28 @@ class _Split(torch.nn.Module):
 
 
 class DomainBoundarySerializerTest(unittest.TestCase):
+    def test_copy_requires_same_shape_dtype_and_quantization_domain(self):
+        class Copy(torch.nn.Module):
+            def forward(self, dst, src):
+                return torch.ops.aten.copy.default(dst, src)
+
+        src = torch.ones(2)
+        for dst in (torch.zeros(2, 2), torch.zeros(2, dtype=torch.int32)):
+            with self.subTest(shape=dst.shape, dtype=dst.dtype):
+                ep = torch.export.export(Copy(), (dst, src))
+                with self.assertRaisesRegex(RuntimeError, "requires LowerCopy"):
+                    build_circle_bytes(ep)
+
+        ep = torch.export.export(Copy(), (torch.zeros_like(src), src))
+        copy = next(
+            n for n in ep.graph.nodes if n.target == torch.ops.aten.copy.default
+        )
+        copy.args[1].meta[QPARAM_KEY] = QuantParam(
+            dtype="uint8", scale=[0.5], zero_point=[5]
+        )
+        with self.assertRaisesRegex(RuntimeError, "matching quantization parameters"):
+            build_circle_bytes(ep)
+
     def test_explicit_unit_alpha_has_native_add_sub_contract(self):
         for target in (torch.add, torch.sub):
             ep = torch.export.export(_Binary(target, 1), (torch.ones(2), torch.ones(2)))

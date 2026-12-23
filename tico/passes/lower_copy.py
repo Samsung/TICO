@@ -19,14 +19,23 @@ if TYPE_CHECKING:
 import torch
 from torch.export import ExportedProgram
 
-from tico.passes import ops
 from tico.serialize.circle_mapping import extract_shape, extract_torch_dtype
 from tico.utils import logging
-from tico.utils.graph import create_node
+from tico.utils.graph import (
+    create_node,
+    eliminate_dead_code_preserving_calls,
+    module_call_references,
+    replace_node_uses,
+)
 from tico.utils.passes import PassBase, PassResult
 from tico.utils.trace_decorators import trace_graph_diff_on_pass
 from tico.utils.utils import set_new_meta_val
 from tico.utils.validate_args_kwargs import CopyArgs
+
+_SCATTERS = {
+    torch.ops.aten.slice_scatter.default,
+    torch.ops.aten.select_scatter.default,
+}
 
 
 @trace_graph_diff_on_pass
@@ -38,11 +47,13 @@ class LowerCopy(PassBase):
     - If src and dst shapes are the same, use the dtype-correct source directly.
     - If src and dst shapes differ, expand the dtype-correct source (broadcast).
 
-    This simplifies serialization by handling copy logic at the pass level.
+    Retain a shape- and dtype-normalized copy if its destination is a preserved
+    call argument or if replacing it would merge independent mutation outputs.
     """
 
-    def __init__(self):
+    def __init__(self, *, scatter_only: bool = False):
         super().__init__()
+        self.scatter_only = scatter_only
 
     def call(self, exported_program: ExportedProgram) -> PassResult:
         logger = logging.getLogger(__name__)
@@ -50,6 +61,11 @@ class LowerCopy(PassBase):
         graph_module = exported_program.graph_module
         graph = graph_module.graph
         modified = False
+        signature = exported_program.graph_signature
+        mutations = set(signature.user_inputs_to_mutate) | set(
+            signature.buffers_to_mutate
+        )
+        referenced = module_call_references(exported_program)
 
         for node in graph.nodes:
             if not node.op == "call_function":
@@ -61,6 +77,15 @@ class LowerCopy(PassBase):
             args = CopyArgs(*node.args, **node.kwargs)  # type: ignore[arg-type]
             dst = args.dst
             src = args.src
+
+            # Before readback forwarding, expose only the update value and
+            # re-exported copy of the scatter itself. Other mutation sources
+            # can still become identical when a read is forwarded.
+            if self.scatter_only and src.target not in _SCATTERS:
+                if node.name in mutations or not any(
+                    u.target in _SCATTERS for u in node.users
+                ):
+                    continue
 
             dst_shape = list(extract_shape(dst))
             src_shape = list(extract_shape(src))
@@ -77,34 +102,32 @@ class LowerCopy(PassBase):
                     )
                     set_new_meta_val(src)
 
-            # Case 1: Same shape - copy is redundant, just use src
-            if dst_shape == src_shape:
-                logger.debug(
-                    f"{node.name}: Same shape {dst_shape}, replacing with src directly"
-                )
-                node.replace_all_uses_with(src, propagate_meta=False)
-                modified = True
+            if dst_shape != src_shape:
+                with graph.inserting_before(node):
+                    src = create_node(
+                        graph, torch.ops.aten.expand.default, args=(src, dst_shape)
+                    )
+                    src.meta.update(node.meta)
+                    src.meta.pop("tensor_meta", None)
+                    set_new_meta_val(src)
+
+            # FX cannot see uses by preserved calls. Mutation targets are
+            # keyed by output name, so a second write needs its own result.
+            if (dst.op != "placeholder" and dst.name in referenced) or (
+                node.name in mutations and src.name in mutations
+            ):
+                if src is not args.src:
+                    node.replace_input_with(args.src, src)
+                    modified = True
                 continue
 
-            # Case 2: Different shapes - need expand
-            logger.debug(
-                f"{node.name}: Different shapes src={src_shape} dst={dst_shape}, "
-                f"inserting expand"
-            )
-
-            with graph.inserting_before(node):
-                expand_node = create_node(
-                    graph,
-                    torch.ops.aten.expand.default,
-                    args=(src, dst_shape),
-                )
-
-            node.replace_all_uses_with(expand_node, propagate_meta=True)
-            expand_node.meta.pop("tensor_meta", None)
-            set_new_meta_val(expand_node)
+            if node.name in mutations:
+                mutations.add(src.name)
+            logger.debug(f"{node.name}: replacing copy with {src.name}")
+            replace_node_uses(exported_program, node, src)
             modified = True
 
-        graph.eliminate_dead_code()
+        eliminate_dead_code_preserving_calls(exported_program)
         graph.lint()
         graph_module.recompile()
 

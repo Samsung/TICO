@@ -32,6 +32,7 @@ from tico.utils.passes import PassBase, PassResult
 from tico.utils.trace_decorators import trace_graph_diff_on_pass
 from tico.utils.validate_args_kwargs import (
     CatArgs,
+    CopyArgs,
     ExpandArgs,
     NegArgs,
     PermuteArgs,
@@ -120,6 +121,12 @@ class PropagateQParamForward(PassBase):
             if node.target == torch.ops.aten.permute.default:
                 permute_args = PermuteArgs(*node.args, **node.kwargs)
                 _propagate_qparam_if_possible(permute_args.input, node)
+            elif node.target == torch.ops.aten.copy.default:
+                # LowerCopy has already cast and expanded the source. A
+                # retained output binding preserves its entire grid and axis.
+                src = CopyArgs(*node.args, **node.kwargs).src
+                if QPARAM_KEY in src.meta and QPARAM_KEY not in node.meta:
+                    node.meta[QPARAM_KEY] = copy.deepcopy(src.meta[QPARAM_KEY])
             elif node.target in _QPARAM_PRESERVING_UNARY_TARGETS:
                 input_ = node.args[0]
                 if isinstance(input_, torch.fx.Node):
