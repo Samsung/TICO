@@ -19,8 +19,9 @@ per selected layer, one pooled feature vector of the layer *inputs* (the
 space the GPTQ Hessian is computed in; ``capture="output"`` switches to layer
 outputs). Layer selection uses the generic
 :func:`tico.quantization.algorithm.gptq.utils.find_layers` matcher, so
-the collector contains no model-family names or branches; family-specific
-layer lists arrive later via configuration (T11b).
+the collector contains no model-family names or branches; the GPTQ recipe
+stage passes family-specific layer lists through the ``gptq.compression.layers``
+config key (T11b).
 
 Memory discipline (ported from the reference draft's "saving resources" /
 "batching" commits): raw activation tensors are never stored. Each forward

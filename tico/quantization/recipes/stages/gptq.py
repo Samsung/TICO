@@ -31,6 +31,10 @@ from tico.quantization.recipes.data.dataset_config import (
     validate_text_calibration_format,
 )
 from tico.quantization.recipes.stages.base import Stage
+from tico.quantization.recipes.stages.gptq_compression import (
+    parse_compression_config,
+    resolve_compressed_replay,
+)
 from tico.quantization.recipes.utils import filter_dataclass_kwargs, stage_payload
 
 
@@ -297,6 +301,13 @@ class GPTQStage(Stage):
         if self._is_smse_mode(payload):
             payload["sensitivity"] = self._resolve_sensitivity(ctx, payload)
 
+        # Opt-in calibration-set compression (T11b): replace the GPTQ replay
+        # set with weighted K-Means representatives. Parsed up front so an
+        # invalid section fails before any expensive work; the compressed
+        # replay is resolved after the config is built (it must run on the
+        # floating-point model, before prepare()).
+        compression_cfg = payload.pop("compression", None)
+
         # Select the GPTQ variant. `variant: universal` selects the
         # model-agnostic frontier-based quantizer; the default variant uses
         # the model-family-specific quantizer.
@@ -352,13 +363,34 @@ class GPTQStage(Stage):
             config_cls = resolve_gptq_config_class(ctx.adapter) or GPTQConfig
         gptq_config = config_cls(**filter_dataclass_kwargs(config_cls, payload))
 
+        replay_inputs = ctx.calibration_inputs
+        if compression_cfg is not None:
+            spec = parse_compression_config(compression_cfg)
+            compressed = resolve_compressed_replay(
+                ctx.require_model(), ctx.calibration_inputs, spec
+            )
+            if compressed is not None:
+                replay_inputs = compressed.inputs
+                # Only the classic GPTQ config family applies the weights;
+                # subclasses whose quantizer drops the knob (e.g. the
+                # universal quantizer) reject it in validate(). Either way,
+                # fail loudly before the replays are paid for.
+                if not isinstance(gptq_config, GPTQConfig):
+                    raise ValueError(
+                        "gptq.compression requires a GPTQ config that "
+                        f"supports sample_weights; {gptq_config.name} does "
+                        "not apply them."
+                    )
+                gptq_config.sample_weights = compressed.sample_weights
+                gptq_config.validate()
+
         print(f"Applying {gptq_config.name} …")
         q_model = prepare(ctx.require_model(), gptq_config, inplace=True)
 
         ctx.adapter.forward_calibration(
             ctx,
             q_model,
-            ctx.calibration_inputs,
+            replay_inputs,
             desc="GPTQ calibration",
         )
 

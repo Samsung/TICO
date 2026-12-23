@@ -803,6 +803,50 @@ Gemma4 also saves a `<path>.manifest.json` file describing calibration inputs.
 Both `load` and a `cache` hit require a matching manifest. If it is missing or
 incompatible, recompute with `save` or choose a new cache path.
 
+### GPTQ calibration-set compression
+
+The GPTQ stage can run over a compressed calibration set: K-Means
+representatives selected from pooled activation features replace the GPTQ
+replay set, and each representative carries its raw cluster size through
+`GPTQConfig.sample_weights`, so the weighted Hessian of the compressed set
+approximates the Hessian of the full set. Add a `compression` section to the
+existing GPTQ stage entry:
+
+```yaml
+# Inside the existing pipeline entry with name: gptq
+compression:
+  n_clusters: 32   # required: number of representatives (k)
+  seed: 0          # required: no hidden default; the selection depends on it
+  layers:          # optional: layer names to capture; default: every nn.Linear
+    - model.layers.5.mlp.down_proj
+  features: best   # best | concat (default: best, silhouette layer choice)
+  mode: centroid   # centroid | medoid (default: centroid)
+  pooling: mean    # mean | rms (default: mean)
+  projection: none # none | pca (default: none)
+  n_components: 64 # used by projection: pca
+```
+
+Behavior and scope:
+
+- Feature collection replays the full calibration set once on the
+  floating-point model before GPTQ wraps it; the total cost is N feature
+  forwards plus `k` GPTQ replays instead of N GPTQ replays.
+- Replay uses one forward per representative (ascending calibration order)
+  with one scalar weight per forward. Batched calibration entries are
+  deterministically split per row; entries whose structure cannot be split
+  (e.g. batched mapping-style VLM samples) raise an error.
+- Weights are raw cluster sizes (`sum == N`), never normalized, so the
+  GPTQ damping keeps the full-set Hessian scale.
+- `n_clusters >= N` prints a warning and runs the unchanged full-set path
+  without sample weights. `n_clusters <= 0`, unknown keys, or missing
+  required keys raise before any replay. Configs whose quantizer drops
+  `sample_weights` (for example `variant: universal`) fail loudly.
+- Scope is the GPTQ replay only. `ctx.calibration_inputs` are never
+  modified: PTQ dataset-wide activation observers and GPTQ SMSE sensitivity
+  collection keep the full set, so activation quantization grids do not
+  depend on this section. Note that dataset composition (the selected
+  representatives) now determines the GPTQ Hessian estimate by design.
+
 ### Qwen3-VL GPTQv2 and FP input caching
 
 For the built-in Qwen3-VL adapter, the default GPTQ stage variant selects
