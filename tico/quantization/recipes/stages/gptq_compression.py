@@ -140,9 +140,9 @@ class CompressedReplay:
 def _int_field(raw: Mapping[str, Any], key: str, *, positive: bool) -> int:
     value = raw[key]
     if isinstance(value, bool) or not isinstance(value, int):
-        raise TypeError(f"gptq.compression.{key} must be an integer. got {value!r}")
+        raise TypeError(f"gptq.compression.{key} must be an integer: got {value!r}")
     if positive and value <= 0:
-        raise ValueError(f"gptq.compression.{key} must be positive. got {value}")
+        raise ValueError(f"gptq.compression.{key} must be positive: got {value}")
     return value
 
 
@@ -380,8 +380,10 @@ def resolve_compressed_replay(
         raise ValueError(
             "Cannot align feature rows with calibration entries: features "
             f"have {n_rows} rows but the entries carry {n_samples} samples. "
-            "Batched mapping-style calibration entries are not supported; "
-            "provide one sample per entry to use compression."
+            "Unsupported entry shapes: batched mapping-style entries, and "
+            "unbatched 1-D entries (a (T,) token-id entry produces T pooled "
+            "feature rows); provide one (1, T) tensor sample per entry to "
+            "use compression."
         )
 
     if spec.features == "concat":
