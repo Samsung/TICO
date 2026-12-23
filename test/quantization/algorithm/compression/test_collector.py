@@ -497,7 +497,7 @@ class TestActivationFeatureCollector(unittest.TestCase):
             # Singleton pooling dim: per-channel absolute values.
             "rms": torch.tensor([[1.0, 3.0, 5.0], [2.0, 4.0, 6.0]]),
         }
-        feats = None
+        feats: dict[str, torch.Tensor] = {}
         for pooling in ("mean", "rms"):
             feats = collect_activation_features(
                 model, samples, pooling=pooling, device=torch.device("cpu")
