@@ -43,6 +43,7 @@ from typing import Any
 from unittest import mock
 
 import tico.quantization.recipes.stages.gptq as gptq_mod
+import tico.quantization.recipes.stages.gptq_compression as gptq_compression_mod
 
 import torch
 
@@ -221,6 +222,45 @@ class TestParseCompressionConfig(unittest.TestCase):
         self.assertEqual(spec.projection, "pca")
         self.assertEqual(spec.n_components, 8)
 
+    def test_scan_samples_parses_with_default_none(self):
+        spec = parse_compression_config({"n_clusters": 8, "seed": 3})
+        self.assertIsNone(spec.scan_samples)
+        spec = parse_compression_config(
+            {"n_clusters": 8, "seed": 3, "scan_samples": 1000}
+        )
+        self.assertEqual(spec.scan_samples, 1000)
+
+    def test_invalid_scan_samples_fails(self):
+        for bad in (0, -1, 1.5, True):
+            with self.subTest(bad=bad):
+                with self.assertRaises((TypeError, ValueError)):
+                    parse_compression_config(
+                        {"n_clusters": 8, "seed": 3, "scan_samples": bad}
+                    )
+
+    def test_scan_samples_must_exceed_n_clusters(self):
+        # The scan clusters and scores the subsample, so it needs strictly
+        # more rows than clusters for the silhouette criterion to exist.
+        with self.assertRaises(ValueError) as cm:
+            parse_compression_config(
+                {"n_clusters": 8, "seed": 3, "scan_samples": 8}
+            )
+        self.assertIn("n_clusters", str(cm.exception))
+
+    def test_scan_samples_with_concat_fails(self):
+        # concat mode has no O(N^2) silhouette scan; accepting the key there
+        # would suggest a bound that does not exist.
+        with self.assertRaises(ValueError) as cm:
+            parse_compression_config(
+                {
+                    "n_clusters": 8,
+                    "seed": 3,
+                    "features": "concat",
+                    "scan_samples": 1000,
+                }
+            )
+        self.assertIn("best", str(cm.exception))
+
 
 class TestResolveCompressedReplay(unittest.TestCase):
     def test_batch1_replay_selects_weighted_representatives(self):
@@ -266,6 +306,23 @@ class TestResolveCompressedReplay(unittest.TestCase):
             self.assertEqual(tuple(entry.shape), (1, 16))
         self.assertEqual(sum(replay.sample_weights), 12)
 
+    def test_batched_sequence_entries_are_split_per_row(self):
+        # A tuple/list entry whose tensors carry the batch on dim 0 splits
+        # into per-row entries of the same kind (tuples stay tuples).
+        centers = torch.randn(2, 16) * 10.0
+        stacked = [
+            (torch.cat([centers[c].reshape(1, -1)] * 2),) for c in range(2)
+        ]
+        spec = parse_compression_config({"n_clusters": 2, "seed": 0})
+        replay = resolve_compressed_replay(torch.nn.Linear(16, 8), stacked, spec)
+        assert replay is not None
+        self.assertEqual(len(replay.inputs), 2)
+        for entry in replay.inputs:
+            self.assertIsInstance(entry, tuple)
+            self.assertEqual(len(entry), 1)
+            self.assertEqual(tuple(entry[0].shape), (1, 16))
+        self.assertEqual(sum(replay.sample_weights), 4)
+
     def test_k_at_or_above_n_is_a_noop_with_warning(self):
         inputs = _clustered_inputs([4, 4])
         spec = parse_compression_config({"n_clusters": 8, "seed": 0})
@@ -298,6 +355,60 @@ class TestResolveCompressedReplay(unittest.TestCase):
         with self.assertRaises(ValueError) as cm:
             resolve_compressed_replay(_KwargModel(), batched, spec)
         self.assertIn("align", str(cm.exception))
+
+    def test_scan_samples_caps_scan_and_keeps_full_set_selection(self):
+        # The scan runs on the evenly spaced subsample; the winner's
+        # selection is recomputed on the full matrix, so the returned
+        # weights are full-set cluster sizes, not scan-set sizes.
+        inputs = _clustered_inputs([5, 3, 4])
+        spec = parse_compression_config(
+            {"n_clusters": 3, "seed": 0, "scan_samples": 5}
+        )
+        seen_rows: list[int] = []
+        real = gptq_compression_mod.select_best_layer
+
+        def spy(features, *args, **kwargs):
+            for matrix in features.values():
+                seen_rows.append(int(matrix.shape[0]))
+            return real(features, *args, **kwargs)
+
+        with mock.patch.object(
+            gptq_compression_mod, "select_best_layer", spy
+        ):
+            with contextlib.redirect_stdout(io.StringIO()) as stdout:
+                replay = resolve_compressed_replay(
+                    torch.nn.Linear(16, 8), inputs, spec
+                )
+        assert replay is not None
+        # The scan saw only the subsample.
+        self.assertEqual(seen_rows, [5])
+        # Full-set selection: raw cluster sizes keep the full-set scale.
+        self.assertEqual(replay.sample_weights, [5.0, 3.0, 4.0])
+        self.assertEqual(sum(replay.sample_weights), 12)
+        self.assertIn("subsampled", stdout.getvalue())
+
+    def test_scan_samples_at_or_above_n_scans_full_set(self):
+        # A cap at or above the row count is a no-op: identical output to
+        # the uncapped config.
+        inputs = _clustered_inputs([5, 3, 4])
+        uncapped = resolve_compressed_replay(
+            torch.nn.Linear(16, 8),
+            inputs,
+            parse_compression_config({"n_clusters": 3, "seed": 0}),
+        )
+        capped = resolve_compressed_replay(
+            torch.nn.Linear(16, 8),
+            inputs,
+            parse_compression_config(
+                {"n_clusters": 3, "seed": 0, "scan_samples": 12}
+            ),
+        )
+        assert uncapped is not None and capped is not None
+        self.assertEqual(
+            capped.result.selected_indices.tolist(),
+            uncapped.result.selected_indices.tolist(),
+        )
+        self.assertEqual(capped.sample_weights, uncapped.sample_weights)
 
     def test_same_seed_reproduces_selection(self):
         inputs = _clustered_inputs([5, 3, 4])
