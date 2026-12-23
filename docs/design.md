@@ -135,7 +135,9 @@ Behavior:
 ### `convert_from_exported_program`
 
 Accepts an existing `ExportedProgram`, skips `torch.export.export()`, and runs the same
-legalization, validation, and serializer pipeline.
+legalization, validation, and serializer pipeline. The bytes and file entry points
+copy the caller's graph, signature and state bindings for conversion. They borrow
+the tensor storage. The original program retains its PyTorch input mutations.
 
 ### `convert_from_pt2`
 
@@ -217,14 +219,21 @@ specific legalization or serializer handling for them. The preserved set include
 convolution variants, selected activations and normalizations, linear, nearest-neighbor
 upsampling, and RMS normalization.
 
-On the decomposition-table path, TICO defers `select_scatter` lowering until
-`RemoveScatterReadback` can inspect the functional graph. An in-place view
-update can produce a scatter followed by a read of exactly the written slice
-or selection. For a directly returned view with matching static shape, dtype
-and normalized indices, the pass returns the scatter source, including any
-copy conversion. It leaves intermediate reads and other uses of the updated
-base intact. Remaining selections use PyTorch's usual scatter decomposition.
-A strided slice write that still needs the updated base remains unsupported.
+On the decomposition-table path, TICO defers `select_scatter` lowering to
+recognize a scatter followed by a read of exactly the written slice or selection.
+For graphs with scatters, `LowerCopy` first exposes any cast and broadcast.
+`RemoveScatterReadback` forwards the resulting source when static shape,
+dtype and normalized indices match and every use depends only on values.
+It checks the whole path through supported layout operations, ReLU, linear
+and per-tensor Q/DQ. A `view` may add or remove singleton dimensions, but
+flattening can require strides the source does not have.
+
+Circle exposes only user outputs. After forwarding, a scatter used solely for
+its own input's `USER_INPUT_MUTATION` is removed from the conversion graph
+and its output signature together. Buffer updates, overlapping reads and
+user outputs of the updated base retain their writes. Remaining selections
+use PyTorch's usual scatter decomposition. A strided slice write that still
+needs the updated base remains unsupported.
 
 When `TICO_GRAPH_DUMP` is set, the first graph snapshot is written after this stage.
 

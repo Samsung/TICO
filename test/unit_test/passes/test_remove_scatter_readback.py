@@ -21,7 +21,9 @@ from tico.circle import CircleDocument
 from tico.circle.runtime import CircleReferenceRuntime
 from tico.passes.remove_scatter_readback import RemoveScatterReadback
 from tico.serialize.quant_param import QPARAM_KEY, QuantParam
+from tico.utils.convert import traced_run_decompositions
 from torch import nn
+from torch.export.graph_signature import OutputKind
 
 _ATEN = torch.ops.aten
 
@@ -153,6 +155,129 @@ class RemoveScatterReadbackTest(unittest.TestCase):
         self.assertIn(_ATEN.copy.default, [n.target for n in ep.graph.nodes])
         actual = ep.module()(x, src)
         torch.testing.assert_close(actual, src.int().expand(2, 3), rtol=0, atol=0)
+
+    def test_value_users_preserve_copy_cast_and_broadcast(self):
+        class Write(nn.Module):
+            def forward(self, x, src):
+                view = x.clone()[..., ::2].copy_(src)
+                return view.transpose(0, 1), view.relu()
+
+        inputs = self.x.int(), torch.tensor([1.75, 2.25, -3.5])
+        model = Write().eval()
+        ep = torch.export.export(model, inputs).run_decompositions({})
+        self._rewrite(ep, True)
+        self.assertNotIn(
+            _ATEN.slice_scatter.default, [n.target for n in ep.graph.nodes]
+        )
+        expected = model(*inputs)
+        torch.testing.assert_close(ep.module()(*inputs), expected, atol=0, rtol=0)
+        lowered = traced_run_decompositions(torch.export.export(model, inputs))
+        lowered.validate()
+        values = list(lowered.graph.nodes)[-1].args[0]
+        actual = lowered.module()(*inputs)
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+        for node, result in zip(values, actual):
+            self.assertEqual(node.meta["val"].stride(), result.stride())
+        doc = CircleDocument.from_bytes(tico.convert(model, inputs).circle_binary)
+        doc.verify()
+        outputs = CircleReferenceRuntime(doc).run([a.numpy() for a in inputs]).outputs
+        self.assertEqual(len(outputs), 2)
+        for output, target in zip(outputs, expected):
+            np.testing.assert_array_equal(output, target.numpy())
+
+    def test_layout_sensitive_use_after_unsqueeze(self):
+        class Flatten(nn.Module):
+            def forward(self, x, src):
+                view = torch.slice_scatter(x, src, dim=0, end=2)[:2]
+                return view.relu(), view.unsqueeze(0).view(-1)
+
+        inputs = self.x.reshape(4, 3), torch.arange(6.0).reshape(3, 2).t()
+        ep = torch.export.export(Flatten(), inputs).run_decompositions({})
+        self._rewrite(ep, False)
+        torch.testing.assert_close(
+            ep.module()(*inputs), Flatten()(*inputs), atol=0, rtol=0
+        )
+
+    def test_visible_input_update_and_overlapping_read(self):
+        class Update(nn.Module):
+            def forward(self, x, src):
+                view = x[..., 1:4].copy_(src)
+                return view.transpose(0, 1), x, x[..., 2:5]
+
+        model = Update().eval()
+        ep = torch.export.export(model, (self.x, self.src)).run_decompositions({})
+        self._rewrite(ep, True)
+        self.assertEqual(len(ep.graph_signature.user_inputs_to_mutate), 1)
+        self.assertIn(_ATEN.slice_scatter.default, [n.target for n in ep.graph.nodes])
+        expected = model(self.x.clone(), self.src)
+        doc = CircleDocument.from_bytes(
+            tico.convert(model, (self.x.clone(), self.src)).circle_binary
+        )
+        doc.verify()
+        runtime = CircleReferenceRuntime(doc)
+        outputs = runtime.run([self.x.numpy().copy(), self.src.numpy().copy()]).outputs
+        self.assertEqual(len(outputs), 3)
+        for output, target in zip(outputs, expected):
+            np.testing.assert_array_equal(output, target.numpy())
+
+    def test_strided_writeback_required_by_user_output_or_alias(self):
+        class Update(nn.Module):
+            def forward(self, x, src):
+                view = x[..., ::2].copy_(src)
+                return view, x if return_base else x[..., 1:4]
+
+        for return_base in (True, False):
+            with self.subTest(return_base=return_base):
+                with self.assertRaisesRegex(
+                    RuntimeError, "slice_scatter with step > 1"
+                ):
+                    tico.convert(Update().eval(), (self.x.clone(), self.src))
+
+    def test_only_private_input_writeback_is_removed(self):
+        class Mixed(nn.Module):
+            count: torch.Tensor
+
+            def __init__(self):
+                super().__init__()
+                self.register_buffer("count", torch.zeros(2, 6))
+
+            def forward(self, x, y):
+                self.count.add_(y)
+                view = x[..., ::2].copy_(x[..., ::2] + 1)
+                other = y[..., 1:4].copy_(self.count[..., 1:4] + 2)
+                return self.count + 1, view, y, other
+
+        y = torch.ones_like(self.x)
+        expected = Mixed()(self.x.clone(), y.clone())
+        ep = torch.export.export(Mixed(), (self.x, y)).run_decompositions({})
+        signature = ep.graph_signature
+        bindings = tuple(signature.input_specs)
+        self._rewrite(ep, True)
+        self.assertEqual(tuple(signature.input_specs), bindings)
+        self.assertEqual(
+            [(s.kind, s.target) for s in signature.output_specs],
+            [
+                (OutputKind.BUFFER_MUTATION, "count"),
+                (OutputKind.USER_INPUT_MUTATION, "y"),
+            ]
+            + [(OutputKind.USER_OUTPUT, None)] * 4,
+        )
+        x_arg, y_arg = self.x.clone(), y.clone()
+        torch.testing.assert_close(ep.module()(x_arg, y_arg), expected, rtol=0, atol=0)
+        torch.testing.assert_close(x_arg, self.x, rtol=0, atol=0)
+        torch.testing.assert_close(y_arg, expected[2], rtol=0, atol=0)
+        torch.testing.assert_close(ep.state_dict["count"], y, rtol=0, atol=0)
+
+        doc = CircleDocument.from_bytes(
+            tico.convert(Mixed().eval(), (self.x.clone(), y.clone())).circle_binary
+        )
+        doc.verify()
+        runtime = CircleReferenceRuntime(doc)
+        self.assertEqual(len(runtime.input_tensors), 2)
+        outputs = runtime.run([self.x.numpy().copy(), y.numpy().copy()]).outputs
+        self.assertEqual(len(outputs), len(expected))
+        for output, target in zip(outputs, expected):
+            np.testing.assert_array_equal(output, target.numpy())
 
     def test_skip_dtype_change_or_established_quantization(self):
         inputs = (self.x, self.src.int())

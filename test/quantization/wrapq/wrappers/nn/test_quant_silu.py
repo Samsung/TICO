@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import unittest
+from itertools import product
 
 import numpy as np
 import tico
@@ -105,15 +106,32 @@ class _ViewSiLU(nn.Module):
         super().__init__()
         self.kind = kind
         self.act = nn.SiLU(inplace=inplace)
-        if kind != "clone":
+        if kind not in ("clone", "raw"):
             self.proj = nn.Linear(6, 6, bias=False)
             with torch.no_grad():
                 self.proj.weight.copy_(torch.eye(6))
+        if kind == "linear":
+            self.tail = nn.Linear(3, 3, bias=False)
+            with torch.no_grad():
+                # Keep the tail's output grid distinct from the SiLU grid.
+                self.tail.weight.copy_(2 * torch.eye(3))
 
     def forward(self, x):
         if self.kind == "clone":
             return self.act(x.clone()[..., ::2])
+        if self.kind == "raw":
+            return self.act(x[..., ::2])
         y = self.proj(x)
+        if self.kind == "transpose":
+            return self.act(y[..., 1:4]).transpose(0, 1)
+        if self.kind == "reshape":
+            return self.act(y[..., 1:4]).reshape(2, 1, 3)
+        if self.kind == "unsqueeze":
+            return self.act(y[:, 1]).unsqueeze(1)
+        if self.kind == "relu":
+            return self.act(y[..., ::2]).relu()
+        if self.kind == "linear":
+            return self.tail(self.act(y[..., ::2]))
         if self.kind == "slice":
             return self.act(y[..., 1:4])
         if self.kind == "select":
@@ -124,8 +142,20 @@ class _ViewSiLU(nn.Module):
 
 
 class TestInplaceSiLU(unittest.TestCase):
+    def _assert_grid(self, tensor, observer):
+        if observer is None:
+            self.assertEqual(tensor.dtype, np.dtype("float32"))
+            self.assertFalse(tensor.is_quantized)
+            return
+        self.assertEqual(tensor.dtype, np.dtype("uint8"))
+        self.assertTrue(tensor.is_quantized_integer)
+        grid = observer.require_frozen()
+        assert tensor.quantization is not None
+        self.assertEqual(tensor.quantization.scale, (grid.scale.item(),))
+        self.assertEqual(tensor.quantization.zero_point, (grid.zero_point.item(),))
+
     @torch.no_grad()
-    def _export_view(self, kind, sample, optimize, *, inplace, bypass=False):
+    def _export_view(self, kind, sample, optimize, *, inplace, bypass):
         with torch.random.fork_rng(devices=[]):
             model = _ViewSiLU(kind, inplace).eval()
         cfg = (
@@ -136,7 +166,7 @@ class TestInplaceSiLU(unittest.TestCase):
         prepared = prepare(model, cfg)
         prepared(sample.clone())
         frozen = convert(prepared).eval()
-        expected = frozen(sample.clone()).numpy()
+        expected = frozen(sample.clone()).detach().clone().numpy()
         circle = tico.convert(
             frozen,
             (sample.clone(),),
@@ -145,48 +175,77 @@ class TestInplaceSiLU(unittest.TestCase):
         doc = CircleDocument.from_bytes(circle.circle_binary)
         doc.verify()
         runtime = CircleReferenceRuntime(doc)
+        (input_tensor,) = runtime.input_tensors
         (output,) = runtime.output_tensors
+        self.assertEqual(input_tensor.shape, sample.shape)
         self.assertEqual(output.shape, expected.shape)
+        unprojected = kind in ("clone", "raw")
+        self._assert_grid(
+            input_tensor, None if unprojected else frozen.proj.wrapped.obs_act_in
+        )
+        if bypass or kind == "relu":
+            self._assert_grid(output, None)
+        elif kind == "linear":
+            self._assert_grid(output, frozen.tail.wrapped.obs_act_out)
+        else:
+            self._assert_grid(output, frozen.act.wrapped.obs_mul)
+
         inputs = sample.clone().numpy()
-        if runtime.input_tensors[0].is_quantized_integer:
-            inputs = fake_quantize_array(inputs, runtime.input_tensors[0])
+        if input_tensor.is_quantized_integer:
+            inputs = fake_quantize_array(inputs, input_tensor)
         (actual,) = runtime.run([inputs], mode=ExecutionMode.FAKE_QUANTIZE).outputs
+        actual = actual.copy()
         if bypass:
-            self.assertEqual(output.dtype, np.dtype("float32"))
-            self.assertFalse(output.is_quantized)
             # NumPy's float32 exp and reciprocal round separately from torch.sigmoid.
             np.testing.assert_array_max_ulp(actual, expected, maxulp=2)
         else:
-            self.assertEqual(output.dtype, np.dtype("uint8"))
-            self.assertTrue(output.is_quantized_integer)
-            grid = frozen.act.wrapped.obs_mul.require_frozen()
-            assert output.quantization is not None
-            self.assertEqual(output.quantization.scale, (grid.scale.item(),))
-            self.assertEqual(output.quantization.zero_point, (grid.zero_point.item(),))
             np.testing.assert_array_equal(actual, expected)
+
         operators = [op.name for op in runtime.program.operators]
-        self.assertEqual(operators[-2:], ["LOGISTIC", "MUL"])
-        if kind == "clone":
-            self.assertEqual(runtime.input_tensors[0].dtype, np.dtype("float32"))
+        consumer = {
+            "transpose": "TRANSPOSE",
+            "reshape": "RESHAPE",
+            "unsqueeze": "RESHAPE",
+            "relu": "RELU",
+            "linear": "FULLY_CONNECTED",
+        }.get(kind)
+        suffix = ["LOGISTIC", "MUL"]
+        if consumer:
+            suffix.append(consumer)
+        self.assertEqual(operators[-len(suffix) :], suffix)
+        if unprojected:
             prefix = ["STRIDED_SLICE"] if bypass else ["STRIDED_SLICE", "QUANTIZE"]
             self.assertEqual(operators[:-2], prefix)
-        return actual if bypass else quantize_array(actual, output)
+        return quantize_array(actual, output) if output.is_quantized_integer else actual
 
     def test_views_preserve_output_grid(self):
         sample = torch.tensor(
             [[-30.0, -1.0, -2.0, 0.0, 1.0, 0.5], [4.0, 0.0, -4.0, 5.0, 2.0, -1.0]]
         )
-        for kind in ("full", "slice", "select", "step", "clone"):
-            for optimize in (False, True):
-                with self.subTest(kind=kind, optimize=optimize):
-                    control = self._export_view(kind, sample, optimize, inplace=False)
-                    codes = self._export_view(kind, sample, optimize, inplace=True)
+        for kind in (
+            "full",
+            "slice",
+            "select",
+            "step",
+            "clone",
+            "transpose",
+            "reshape",
+            "unsqueeze",
+            "relu",
+            "linear",
+            "raw",
+        ):
+            bypass_modes = (False, True) if kind in ("clone", "raw") else (False,)
+            for bypass, optimize in product(bypass_modes, (False, True)):
+                with self.subTest(kind=kind, optimize=optimize, bypass=bypass):
+                    control = self._export_view(
+                        kind, sample, optimize, inplace=False, bypass=bypass
+                    )
+                    actual = self._export_view(
+                        kind, sample, optimize, inplace=True, bypass=bypass
+                    )
                     # Native and decomposed calibration may differ by one scale ULP.
-                    np.testing.assert_array_equal(codes, control)
-
-        for optimize in (False, True):
-            with self.subTest(kind="clone", bypass=True, optimize=optimize):
-                self._export_view("clone", sample, optimize, inplace=True, bypass=True)
+                    np.testing.assert_array_equal(actual, control)
 
     def test_preserves_views_and_input_observation_before_writeback(self):
         sample = torch.tensor([[-3.0, -1.0, 0.0], [1.0, 2.0, 3.0]])

@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import copy
 import operator
 import os
 from typing import Any, Dict, Optional, Tuple
@@ -166,7 +167,13 @@ def traced_run_decompositions(exported_program: ExportedProgram):
         select_rule = _decomp_table.pop(select_scatter, None)
         with SuppressWarning(FutureWarning, ".*LeafSpec"):
             ep = ep.run_decompositions(decomp_table=_decomp_table)
-            PassManager([RemoveScatterReadback()]).run(ep)
+            if any(
+                n.target in (torch.ops.aten.slice_scatter.default, select_scatter)
+                for n in ep.graph.nodes
+            ):
+                # Expose the final cast/broadcast layout before forwarding
+                # reads. Re-export can also wrap an input update in copy.
+                PassManager([LowerCopy(), RemoveScatterReadback()]).run(ep)
             if select_rule is not None and any(
                 node.target == select_scatter for node in ep.graph.nodes
             ):
@@ -445,11 +452,28 @@ def convert(
     return CircleModel(circle_binary)
 
 
+def _copy_for_conversion(ep: ExportedProgram) -> ExportedProgram:
+    # Fake-quant lowering edits the graph before run_decompositions, which
+    # can also share constant bindings with later passes. Isolate both while
+    # borrowing tensor storage and the (potentially large) example inputs.
+    with SuppressWarning(FutureWarning, ".*LeafSpec"):
+        return copy.deepcopy(
+            ep,
+            memo={
+                id(ep.state_dict): ep.state_dict.copy(),
+                id(ep.constants): ep.constants.copy(),
+                id(ep.example_inputs): ep.example_inputs,
+            },
+        )
+
+
 def convert_from_exported_program(
     exported_program: ExportedProgram,
     config: CompileConfigBase = get_default_config(),
 ) -> CircleModel:
-    circle_binary = convert_exported_module_to_circle(exported_program, config=config)
+    circle_binary = convert_exported_module_to_circle(
+        _copy_for_conversion(exported_program), config=config
+    )
 
     return CircleModel(circle_binary)
 
@@ -489,7 +513,7 @@ def convert_to_file(
             mod, args, kwargs, dynamic_shapes=dynamic_shapes, strict=strict
         )
     with SuppressWarning(FutureWarning, ".*LeafSpec"):
-        convert_from_exported_program_to_file(exported_program, output_path, config)
+        _convert_exported_module_to_file(exported_program, output_path, config)
 
 
 def convert_from_exported_program_to_file(
@@ -502,6 +526,16 @@ def convert_from_exported_program_to_file(
     Constants are borrowed during this call; do not mutate the program or its
     tensor storage concurrently. Failures propagate and preserve existing output.
     """
+    _convert_exported_module_to_file(
+        _copy_for_conversion(exported_program), output_path, config
+    )
+
+
+def _convert_exported_module_to_file(
+    exported_program: ExportedProgram,
+    output_path: str | os.PathLike[str],
+    config: Optional[CompileConfigBase],
+) -> None:
     from tico.circle.document import CircleDocument
     from tico.circle.export import optimize_document_for_export
     from tico.circle.io import save_model
@@ -527,4 +561,4 @@ def convert_from_pt2_to_file(
 ) -> None:
     """Load a saved ExportedProgram and convert directly to an atomic file."""
     exported_program = torch.export.load(pt2_path)
-    convert_from_exported_program_to_file(exported_program, output_path, config)
+    _convert_exported_module_to_file(exported_program, output_path, config)

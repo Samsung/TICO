@@ -18,6 +18,7 @@ from pathlib import Path
 
 import tico
 import torch
+from tico.circle import CircleDocument
 from torch.export import export, save
 
 from test.modules.op.add import SimpleAdd
@@ -43,6 +44,35 @@ class ConvertTest(unittest.TestCase):
 
 
 class ConvertFromExportedProgramTest(unittest.TestCase):
+    def test_input_writeback_survives_circle_conversion(self):
+        class Write(torch.nn.Module):
+            def forward(self, x):
+                view = x[..., ::2]
+                return view.copy_(
+                    torch.fake_quantize_per_tensor_affine(view + 1.0, 0.5, 0, 0, 255)
+                )
+
+        sample = torch.arange(12.0).reshape(2, 6)
+        expected_input = sample.clone()
+        expected = Write()(expected_input).clone()
+        for decomposed in (False, True):
+            with self.subTest(decomposed=decomposed):
+                ep = export(Write().eval(), (sample.clone(),))
+                if decomposed:
+                    ep = ep.run_decompositions({})
+                graph = str(ep.graph)
+                circle = tico.convert_from_exported_program(ep)
+                CircleDocument.from_bytes(circle.circle_binary).verify()
+                with tempfile.TemporaryDirectory() as tmp:
+                    path = Path(tmp) / "write.circle"
+                    tico.convert_from_exported_program_to_file(ep, path)
+                    CircleDocument.load(path).verify()
+                ep.validate()
+                self.assertEqual(str(ep.graph), graph)
+                x = sample.clone()
+                torch.testing.assert_close(ep.module()(x), expected, rtol=0, atol=0)
+                torch.testing.assert_close(x, expected_input, rtol=0, atol=0)
+
     def test_args(self):
         m = SimpleAdd()
         args, kwargs = m.get_example_inputs()

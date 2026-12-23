@@ -16,16 +16,26 @@ from typing import Any
 
 import torch
 from torch.export import ExportedProgram
+from torch.export.graph_signature import OutputKind
 from torch.fx import Node
 
 from tico.serialize.quant_param import QPARAM_KEY
 from tico.utils.passes import PassBase, PassResult
 from tico.utils.trace_decorators import trace_graph_diff_on_pass
+from tico.utils.utils import set_new_meta_val
 
 _ATEN = torch.ops.aten
 _READS = {
     _ATEN.slice_scatter.default: _ATEN.slice.Tensor,
     _ATEN.select_scatter.default: _ATEN.select.int,
+}
+_VALUE_OPS = {
+    _ATEN.permute.default,
+    _ATEN.transpose.int,
+    _ATEN.unsqueeze.default,
+    _ATEN.reshape.default,
+    _ATEN.relu.default,
+    _ATEN.linear.default,
 }
 
 
@@ -59,19 +69,78 @@ def _static_tensor(node: Node) -> torch.Tensor | None:
     return val
 
 
+def _value_users(read: Node) -> set[Node] | None:
+    """Prove that no path to a result observes the readback's storage layout."""
+    pending = list(read.users)
+    users: set[Node] = set()
+    while pending:
+        node = pending.pop()
+        if node.op == "output" or node in users:
+            continue
+        value = _static_tensor(node)
+        if node.op != "call_function" or value is None:
+            return None
+        if node.target == _ATEN.view.default:
+            # Adding/removing singleton axes works with arbitrary strides.
+            # Flattening a transposed or broadcast source may not.
+            source = _static_tensor(node.all_input_nodes[0])
+            if source is None or source.squeeze().shape != value.squeeze().shape:
+                return None
+        elif node.target not in _VALUE_OPS and node.target not in (
+            torch.ops.quantized_decomposed.quantize_per_tensor.default,
+            torch.ops.quantized_decomposed.dequantize_per_tensor.default,
+        ):
+            return None
+        users.add(node)
+        pending.extend(node.users)
+    return users
+
+
+def _drop_unused_writebacks(ep: ExportedProgram, forwarded: dict[Node, Node]) -> bool:
+    """Remove only the private input updates made redundant by forwarding."""
+    signature = ep.graph_signature
+    if not signature.user_inputs_to_mutate:
+        return False
+    output = next(n for n in ep.graph.nodes if n.op == "output")
+    values = output.args[0]
+    assert isinstance(values, (tuple, list))
+    # FX counts users, not occurrences. The same scatter may also be
+    # returned as a user output in another slot of this output node.
+    keep = [
+        (value, spec)
+        for value, spec in zip(values, signature.output_specs, strict=True)
+        if not (
+            spec.kind == OutputKind.USER_INPUT_MUTATION
+            and isinstance(value, Node)
+            and value in forwarded
+            and forwarded[value].op == "placeholder"
+            and forwarded[value].name == spec.target
+            and len(value.users) == 1
+            and values.count(value) == 1
+        )
+    ]
+    if len(keep) == len(values):
+        return False
+    output.args = (tuple(value for value, _ in keep),)
+    signature.output_specs = [spec for _, spec in keep]
+    return True
+
+
 @trace_graph_diff_on_pass
 class RemoveScatterReadback(PassBase):
-    """Forward an exact slice/select output of a functional scatter to its source.
+    """Forward exact, value-only slice/select reads of a scatter to its source.
 
-    Run before scatter decomposition and quantization annotation. The scatter
-    source includes any copy conversion or expansion. Require equal static
+    Run after LowerCopy and before scatter decomposition and quantization
+    annotation. The source includes any cast or expansion. Require equal static
     shapes and dtypes for the source and returned view. Other users of the
-    updated base retain the write.
+    updated base retain the write. Circle exposes only user outputs, so on
+    this conversion graph a private input writeback can then be discarded.
     """
 
     def call(self, exported_program: ExportedProgram) -> PassResult:
         gm = exported_program.graph_module
-        modified = False
+        forwarded: dict[Node, Node] = {}
+        refresh: set[Node] = set()
         for scatter in gm.graph.nodes:
             if scatter.op != "call_function" or scatter.target not in _READS:
                 continue
@@ -94,10 +163,6 @@ class RemoveScatterReadback(PassBase):
             for user in list(scatter.users):
                 if user.op != "call_function" or user.target != _READS[scatter.target]:
                     continue
-                # Circle outputs expose values, but intermediate consumers
-                # such as view can depend on the scattered tensor's strides.
-                if any(consumer.op != "output" for consumer in user.users):
-                    continue
                 read = user.normalized_arguments(gm, normalize_to_only_use_kwargs=True)
                 if read is None or read.kwargs["input"] is not scatter:
                     continue
@@ -110,11 +175,23 @@ class RemoveScatterReadback(PassBase):
                     or value.dtype != update.dtype
                 ):
                     continue
+                users = _value_users(user)
+                if users is None:
+                    continue
                 user.replace_all_uses_with(src, propagate_meta=False)
-                modified = True
+                gm.graph.erase_node(user)
+                refresh.update(users)
+                forwarded[scatter] = base
 
-        if modified:
+        if forwarded:
+            pruned = _drop_unused_writebacks(exported_program, forwarded)
             gm.graph.eliminate_dead_code()
+            for node in gm.graph.nodes:
+                if node in refresh:
+                    node.meta.pop("tensor_meta", None)
+                    set_new_meta_val(node)
             gm.graph.lint()
             gm.recompile()
-        return PassResult(modified)
+            if pruned:
+                exported_program.validate()
+        return PassResult(bool(forwarded))
