@@ -18,13 +18,15 @@ import inspect
 import unittest
 from dataclasses import replace
 from typing import cast
+from unittest.mock import patch
 
 import torch
 
-from tico.quantization.recipes.debug.wrapper_smoke import get_case
+from tico.quantization.recipes.debug.wrapper_smoke import get_case, runner
 from tico.quantization.recipes.debug.wrapper_smoke.cases.gemma4 import (
     _has_gemma4,
     Gemma4TextAttentionBaseCase,
+    Gemma4TextAttentionSharedKVDecodeCase,
     Gemma4TextDecoderLayerBaseCase,
 )
 from tico.quantization.wrapq.utils.static_export import require_static_decoder_inputs
@@ -65,11 +67,8 @@ class TestGemma4WrapperSmokeExportContracts(unittest.TestCase):
                 case.after_prepare(prepared, {})
                 calibration = case.calibration_inputs(prepared, {})[0]
                 case.forward(prepared, calibration)
-                sample = case.eval_input(prepared, {})
-                reference_output = (
-                    case.forward(prepared, sample)
-                    if case.compare_reference_source == "prepared"
-                    else case.reference_forward(reference, sample)
+                sample, reference_output = runner._evaluate_reference(
+                    case, prepared, reference, {}
                 )
                 self.assertEqual(
                     case.output_tensor(reference_output).shape,
@@ -151,6 +150,35 @@ class TestGemma4WrapperSmokeExportContracts(unittest.TestCase):
                     *invocation.inputs.args, **invocation.inputs.kwargs
                 )
                 self.assertEqual(case.output_tensor(output).shape, hidden.shape)
+
+    def test_evaluation_does_not_expand_shared_kv_storage_grids(self):
+        """External producer observers freeze only the calibration cache range."""
+
+        class HeldOutKVCase(Gemma4TextAttentionSharedKVDecodeCase):
+            inplace_convert = True
+
+            def eval_input(self, prepared, cfg):
+                self.storage = prepared.wrapped.cache_storage_observers()
+                self.expected = [obs.derive_candidate() for obs in self.storage]
+                sample = super().eval_input(prepared, cfg)
+                for tensor in sample.kwargs["shared_key_value"]:
+                    tensor[0, 0, 0, 0] = 10.0
+                return sample
+
+        case = HeldOutKVCase()
+        with (
+            torch.random.fork_rng(devices=[]),
+            patch.object(runner, "get_case", return_value=case),
+        ):
+            runner.run_wrapper_smoke(
+                case.name, calibration_limit=1, strict=True, emit_plot=False
+            )
+        for observer, expected in zip(case.storage, case.expected):
+            frozen = observer.require_frozen()
+            torch.testing.assert_close(frozen.scale, expected.scale, atol=0, rtol=0)
+            torch.testing.assert_close(
+                frozen.zero_point, expected.zero_point, atol=0, rtol=0
+            )
 
     def test_prefill_adapter_keeps_negative_input_guards(self):
         """Missing or malformed host inputs fail directly before attention runs."""

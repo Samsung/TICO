@@ -68,10 +68,7 @@ def _prepare_case(case):
     with torch.no_grad():
         calibration = case.calibration_inputs(prepared, cfg)
         case.forward(prepared, calibration[0])
-        sample = case.eval_input(prepared, cfg)
-        if case.compare_reference_source == "reference":
-            case.reference_forward(reference, sample)
-        case.forward(prepared, sample)
+        sample, _ = runner._evaluate_reference(case, prepared, reference, cfg)
         quantized = case.convert_model(prepared, cfg)
         case.forward(quantized, sample)
     return quantized, sample, calibration

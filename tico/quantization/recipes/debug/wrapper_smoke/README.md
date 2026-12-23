@@ -3,9 +3,13 @@
 Wrapper smoke check is a lightweight developer workflow for validating
 quantization wrappers, export paths, and numerical parity at module level. It
 calibrates the prepared module by calling `case.forward(prepared, sample)`
-for each calibration input under `torch.no_grad()`. After conversion, it
-compares FP and quantized outputs and can plot differences or export the
-wrapped module to Circle.
+for each selected calibration input under `torch.no_grad()`. The runner pauses
+collection while building the evaluation input and computing the floating-point
+reference, including decode cases that use the prepared wrapper as their
+reference. Only the calibration samples selected by `--calibration-iters` or
+the configuration contribute to activation and KV ranges. After conversion,
+the runner compares floating-point and quantized outputs and can plot differences
+or export the wrapped module to Circle.
 
 Each case uses a deterministic synthetic module and representative inputs. This
 supports local debugging and CI smoke checks; it does not replace full-model
