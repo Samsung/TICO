@@ -226,12 +226,14 @@ class TestSelectRepresentatives(unittest.TestCase):
         (reviewer regression). The direct distance formula is
         translation-invariant up to rounding.
         """
-        # 25 evenly spaced samples around a 1e10 offset plus one outlier
-        # (last row); the true medoid is a central blob member.
+        # 25 evenly spaced samples (spacing 1e-4) around a 1e10 offset plus
+        # one genuinely distinct outlier (last row, 1e-2 below the blob
+        # center, far beyond the blob spacing); the true medoid is a
+        # central blob member.
         offset = 1e10
         X = torch.zeros(26, 1, dtype=torch.float64)
         X[:25, 0] = offset + (torch.arange(25, dtype=torch.float64) - 12.0) * 1e-4
-        X[25, 0] = offset - 8e-4
+        X[25, 0] = offset - 1e-2
 
         a = select_representatives(X, 1, seed=0, representative="medoid")
         b = select_representatives(X + 123.0, 1, seed=0, representative="medoid")
@@ -243,6 +245,19 @@ class TestSelectRepresentatives(unittest.TestCase):
             a.selected_indices.tolist(),
             "medoid selection is not translation-invariant",
         )
+
+    def test_medoid_selects_blob_over_lone_outlier(self):
+        """Regression (reviewer): a lone outlier must never be the medoid.
+
+        25 identical samples plus one distinct sample: the medoid is a blob
+        member (bit-identical distance totals; the lowest-index tie-break
+        picks index 1), never the outlier. The expansion-form distance used
+        to pick the outlier because noise-level distance totals rounded
+        lowest.
+        """
+        X = torch.tensor([[1000.0, 0.0]] + [[1000.0, 1e-6]] * 25)
+        result = select_representatives(X, 1, seed=0, representative="medoid")
+        self.assertEqual(result.selected_indices.tolist(), [1])
 
     def test_lloyd_terminates_early_on_identical_rows(self):
         """Regression: prev_labels aliasing defeated the convergence check.
