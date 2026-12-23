@@ -956,6 +956,14 @@ so extending PTQ for a new model family simply requires subclassing and registra
 
 ### Native module semantics and dispatch
 
+`QuantSiLU` preserves `nn.SiLU(inplace=True)` in eager execution. Calibration
+observes the input and its sigmoid before native SiLU updates the input. Frozen
+execution writes the final fake-quantized product back to the input and returns
+that same tensor, so aliases see the result even when the caller ignores the
+return value. Supply fresh samples when replaying calibration with an in-place
+activation on a model input. Circle export preserves the values read by
+downstream operations. Callers should use the Circle outputs for results.
+
 `QuantLayerNorm` validates the wrapped module's current `normalized_shape`, input
 trailing dimensions, and affine parameter shapes before observation or
 normalization in every mode. Broadcastable shape mismatches and an empty

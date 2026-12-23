@@ -18,6 +18,7 @@ import torch
 import torch.nn as nn
 
 from tico.quantization.config.ptq import PTQConfig
+from tico.quantization.wrapq.mode import Mode
 from tico.quantization.wrapq.wrappers.quant_module_base import QuantModuleBase
 from tico.quantization.wrapq.wrappers.registry import try_register
 
@@ -46,15 +47,21 @@ class QuantSiLU(QuantModuleBase):
         self.module = fp
 
     def forward(self, x: torch.Tensor):
+        inplace = isinstance(self.module, nn.SiLU) and self.module.inplace
+        if inplace and self._mode is Mode.NO_QUANT:
+            return self.module(x)
+
         x_q = self._fq(x, self.obs_act_in)
+        s = self._fq(torch.sigmoid(x_q), self.obs_sig)
+        if inplace and self._mode is Mode.CALIB:
+            # Observe both inputs before native SiLU overwrites their source.
+            return self._fq(self.module(x_q), self.obs_mul)
 
-        s = torch.sigmoid(x_q)
-        s = self._fq(s, self.obs_sig)
-
-        y = x_q * s
-        y = self._fq(y, self.obs_mul)
-
-        return y
+        if inplace and x_q is x and x.requires_grad and torch.is_grad_enabled():
+            # A bypassed input still aliases x. MulBackward needs its old value.
+            x_q = x.clone()
+        y = self._fq(x_q * s, self.obs_mul)
+        return x.copy_(y) if inplace else y
 
     def observation_sources(self):
         """Declare local observations delivered by this wrapper during forward."""

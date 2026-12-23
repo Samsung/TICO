@@ -14,11 +14,18 @@
 
 import unittest
 
+import numpy as np
+import tico
 import torch
 import torch.nn as nn
-from tico.quantization.config.ptq import PTQConfig
+from tico.circle import CircleDocument
+from tico.circle.runtime import CircleReferenceRuntime, ExecutionMode
+from tico.circle.runtime.quantization import fake_quantize_array
+from tico.quantization import convert, prepare
+from tico.quantization.config import no_quant, PTQConfig
 from tico.quantization.wrapq.dtypes import DType
 from tico.quantization.wrapq.mode import Mode
+from tico.quantization.wrapq.observers.affine_base import AffineObserverBase
 from tico.quantization.wrapq.wrappers.nn.quant_silu import QuantSiLU
 
 from test.quantization.quant_spec_helpers import make_affine_ptq_config
@@ -40,6 +47,7 @@ class TestQuantSiLU(unittest.TestCase):
         self.assertIs(self.qsilu._mode, Mode.QUANT)
 
     def test_quantised_output(self):
+        original = self.x.clone()
         self.qsilu.enable_calibration()
         _ = self.qsilu(self.x)
         self.qsilu.freeze_qparams()
@@ -48,6 +56,7 @@ class TestQuantSiLU(unittest.TestCase):
             q_out = self.qsilu(self.x)
             fp_out = torch.nn.SiLU()(self.x)
 
+        torch.testing.assert_close(self.x, original, rtol=0, atol=0)
         diff = (q_out - fp_out).abs().mean().item()
         self.assertGreater(diff, 0.0)  # not identical
         self.assertLess(diff, 0.3)  # acceptably close
@@ -78,3 +87,69 @@ class TestQuantSiLU(unittest.TestCase):
         qsilu = QuantSiLU(self.fp_silu, qcfg=cfg)
         self.assertEqual(qsilu.obs_sig.dtype, DType.uint(4))
         self.assertEqual(qsilu.obs_mul.dtype, DType.uint(4))
+
+
+class _ReadAfterSiLU(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.act = nn.SiLU(inplace=True)
+
+    def forward(self, x):
+        hidden = x.clone()
+        self.act(hidden)
+        return hidden
+
+
+class TestInplaceSiLU(unittest.TestCase):
+    def test_preserves_views_and_input_observation_before_writeback(self):
+        sample = torch.tensor([[-3.0, -1.0, 0.0], [1.0, 2.0, 3.0]])
+        wrapped = QuantSiLU(nn.SiLU(inplace=True))
+        expected = nn.SiLU()(sample)
+        for mode in (Mode.NO_QUANT, Mode.CALIB, Mode.QUANT):
+            with self.subTest(mode=mode):
+                if mode is Mode.CALIB:
+                    wrapped.enable_calibration()
+                elif mode is Mode.QUANT:
+                    wrapped.freeze_qparams()
+                    input_q = wrapped.obs_act_in.fake_quant(sample)
+                    sigmoid_q = wrapped.obs_sig.fake_quant(input_q.sigmoid())
+                    expected = wrapped.obs_mul.fake_quant(input_q * sigmoid_q)
+
+                storage = sample.clone()
+                view = storage.t()
+                self.assertIs(wrapped(view), view)
+                torch.testing.assert_close(storage, expected, atol=0, rtol=0)
+                if mode is Mode.CALIB:
+                    assert isinstance(wrapped.obs_act_in, AffineObserverBase)
+                    self.assertEqual(wrapped.obs_act_in.min_val.item(), -3.0)
+                    self.assertEqual(wrapped.obs_act_in.max_val.item(), 3.0)
+
+    def test_bypassed_input_preserves_backward(self):
+        module = prepare(nn.SiLU(inplace=True), PTQConfig(activation=no_quant()))
+        quantized = convert(module)
+        source = torch.tensor([-1.0, 0.0, 2.0], requires_grad=True)
+        expected = torch.autograd.grad((source * source.sigmoid()).sum(), source)[0]
+        hidden = source.clone()
+        quantized(hidden)
+        hidden.sum().backward()
+        torch.testing.assert_close(source.grad, expected, atol=0, rtol=0)
+
+    def test_ignored_return_keeps_quantized_activation_in_circle(self):
+        sample = torch.tensor([[-3.0, -1.0, 0.0, 1.0, 2.0]])
+        prepared = prepare(_ReadAfterSiLU().eval(), PTQConfig(strict_wrap=False))
+        prepared(sample)
+        quantized = convert(prepared).eval()
+
+        circle = tico.convert(quantized, (sample,))
+        doc = CircleDocument.from_bytes(circle.circle_binary)
+        doc.verify()
+        runtime = CircleReferenceRuntime(doc)
+        self.assertEqual(
+            [op.name for op in runtime.program.operators], ["LOGISTIC", "MUL"]
+        )
+        for tensor in (*runtime.input_tensors, *runtime.output_tensors):
+            self.assertEqual(tensor.dtype, np.dtype("uint8"))
+            self.assertTrue(tensor.is_quantized_integer)
+        inputs = fake_quantize_array(sample.numpy(), runtime.input_tensors[0])
+        result = runtime.run([inputs], mode=ExecutionMode.FAKE_QUANTIZE)
+        np.testing.assert_array_equal(result.outputs[0], quantized(sample).numpy())
