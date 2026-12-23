@@ -820,6 +820,7 @@ compression:
   layers:          # optional: layer names to capture; default: every nn.Linear
     - model.layers.5.mlp.down_proj
   features: best   # best | concat (default: best, silhouette layer choice)
+  scan_samples: 4096 # optional: cap for the best-layer silhouette scan
   mode: centroid   # centroid | medoid (default: centroid)
   pooling: mean    # mean | rms (default: mean)
   projection: none # none | pca (default: none)
@@ -831,6 +832,14 @@ Behavior and scope:
 - Feature collection replays the full calibration set once on the
   floating-point model before GPTQ wraps it; the total cost is N feature
   forwards plus `k` GPTQ replays instead of N GPTQ replays.
+- The default `features: best` scores every candidate layer with an O(N^2)
+  float64 pairwise-distance matrix: about 0.5 GB at N=8 000, 0.8 GB at
+  N=10 000, and 3.2 GB at N=20 000. Set `scan_samples` to cap the scan:
+  when the set is larger, the layer choice is made on a deterministic
+  evenly spaced row subsample and the winning layer's representatives are
+  recomputed on the full set, so cluster sizes keep the full-set scale and
+  only the layer choice depends on the subsample. `scan_samples` must
+  exceed `n_clusters` and is rejected for `features: concat` (no scan).
 - Replay uses one forward per representative (ascending calibration order)
   with one scalar weight per forward. Batched calibration entries are
   deterministically split per row; entries whose structure cannot be split

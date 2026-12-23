@@ -92,7 +92,11 @@ sizes in ascending calibration order, and batched calibration entries are
 deterministically split into per-row samples first. This is exactly faithful
 (`GPTQ.add_batch` scales the whole batch input by `sqrt(w)`, so a replay
 batch mixing representatives would misattribute their cluster masses) and
-k ≪ N keeps it cheaper than the full-set replay it replaces. Scope: the
+k ≪ N keeps it cheaper than the full-set replay it replaces. The stage's
+optional `scan_samples` config key caps the `best`-mode silhouette scan:
+the layer choice runs on a deterministic evenly spaced row subsample and the
+winner's selection is recomputed on the full matrix, so the returned
+`SelectionResult` always carries full-set cluster sizes. Scope: the
 compressed set replaces only the GPTQ stage's replay; PTQ dataset-wide
 activation observers and SMSE sensitivity collection keep the full set.
 

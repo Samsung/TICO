@@ -68,6 +68,7 @@ _COMPRESSION_KEYS = (
     "pooling",
     "projection",
     "n_components",
+    "scan_samples",
 )
 _FEATURES_MODES = ("best", "concat")
 _REPRESENTATIVE_MODES = ("centroid", "medoid")
@@ -95,6 +96,14 @@ class CompressionSpec:
         projection: Optional feature pre-projection
             (``"none"``/``"pca"``).
         n_components: Components kept by ``projection="pca"``.
+        scan_samples: Optional cap on the ``features="best"`` silhouette
+            scan: when the set has more rows than this, the layer choice is
+            made on a deterministic evenly spaced row subsample and the
+            winner's selection is recomputed on the full matrix. The
+            silhouette scan materializes an ``N x N`` pairwise-distance
+            matrix (~0.8 GB at N=10 000 in float64), so this bounds the
+            scan memory on large calibration sets. Ignored when the set is
+            smaller than the cap; rejected for ``features="concat"``.
     """
 
     n_clusters: int
@@ -105,6 +114,7 @@ class CompressionSpec:
     pooling: str = "mean"
     projection: str = "none"
     n_components: int = 64
+    scan_samples: int | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -200,15 +210,34 @@ def parse_compression_config(raw: Any) -> CompressionSpec:
                 )
         layers = tuple(raw_layers)
 
+    features = (
+        _mode_field(raw, "features", allowed=_FEATURES_MODES)
+        if "features" in raw
+        else "best"
+    )
+
+    scan_samples: int | None = None
+    if "scan_samples" in raw:
+        scan_samples = _int_field(raw, "scan_samples", positive=True)
+        if features != "best":
+            raise ValueError(
+                "gptq.compression.scan_samples applies to features: best "
+                f"only (the silhouette scan); features: {features} has no "
+                "O(N^2) scan."
+            )
+        if scan_samples <= n_clusters:
+            raise ValueError(
+                f"gptq.compression.scan_samples ({scan_samples}) must "
+                "exceed gptq.compression.n_clusters "
+                f"({n_clusters}): the scan clusters and scores the "
+                "subsampled set, which needs more rows than clusters."
+            )
+
     return CompressionSpec(
         n_clusters=n_clusters,
         seed=seed,
         layers=layers,
-        features=(
-            _mode_field(raw, "features", allowed=_FEATURES_MODES)
-            if "features" in raw
-            else "best"
-        ),
+        features=features,
         mode=(
             _mode_field(raw, "mode", allowed=_REPRESENTATIVE_MODES)
             if "mode" in raw
@@ -229,6 +258,7 @@ def parse_compression_config(raw: Any) -> CompressionSpec:
             if "n_components" in raw
             else 64
         ),
+        scan_samples=scan_samples,
     )
 
 
@@ -256,7 +286,8 @@ def _split_entry_per_row(entry: Any, batch: int, *, index: int) -> list[Any]:
     Only called with ``batch > 1``. Every tensor of the entry must carry the
     entry's batch on dimension 0 (sliced as ``[j : j + 1]`` so a per-row
     entry keeps the same rank as a batch-1 entry); anything else cannot be
-    split unambiguously and fails loudly.
+    split unambiguously and fails loudly. Sequence entries become per-row
+    lists (tuples are re-wrapped as tuples).
     """
     if isinstance(entry, torch.Tensor):
         if entry.shape[0] != batch:
@@ -267,7 +298,7 @@ def _split_entry_per_row(entry: Any, batch: int, *, index: int) -> list[Any]:
             )
         return [entry[j : j + 1] for j in range(batch)]
 
-    def split_tensor(value: Any) -> Any:
+    def split_tensor(value: Any, j: int) -> Any:
         if not (isinstance(value, torch.Tensor) and value.shape[0] == batch):
             raise ValueError(
                 f"Calibration entry {index} has batch size {batch} but "
@@ -277,16 +308,13 @@ def _split_entry_per_row(entry: Any, batch: int, *, index: int) -> list[Any]:
             )
         return value[j : j + 1]
 
-    if isinstance(entry, Mapping):
-        return [
-            {key: split_tensor(value) for key, value in entry.items()}
-            for j in range(batch)
-        ]
     if isinstance(entry, Sequence) and not isinstance(entry, (str, bytes)):
-        return [
-            type(entry)(split_tensor(value) for value in entry)
-            for j in range(batch)
+        rows = [
+            [split_tensor(value, j) for value in entry] for j in range(batch)
         ]
+        if isinstance(entry, tuple):
+            return [tuple(row) for row in rows]
+        return rows
     raise ValueError(
         f"Calibration entry {index} has inferred batch size {batch} but its "
         "structure does not carry per-row tensors; the entry cannot be "
@@ -368,16 +396,54 @@ def resolve_compressed_replay(
         )
         chosen_layer: str | None = None
     else:
-        best = select_best_layer(
-            features,
-            spec.n_clusters,
-            seed=spec.seed,
-            projection=spec.projection,  # type: ignore[arg-type]
-            n_components=spec.n_components,
-            representative=spec.mode,  # type: ignore[arg-type]
-        )
-        result = best.selections[best.chosen_layer]
-        chosen_layer = best.chosen_layer
+        if spec.scan_samples is not None and n_rows > spec.scan_samples:
+            # Cap the O(N^2) silhouette scan on a deterministic evenly
+            # spaced row subsample; only the layer choice is made on the
+            # scan set — the winner's selection is recomputed on the full
+            # matrix below, so cluster sizes keep the full-set scale.
+            scan_indices = (
+                torch.linspace(0, n_rows - 1, spec.scan_samples)
+                .round()
+                .long()
+                .unique()
+            )
+            scan_features = {
+                name: matrix[scan_indices] for name, matrix in features.items()
+            }
+            scan = select_best_layer(
+                scan_features,
+                spec.n_clusters,
+                seed=spec.seed,
+                projection=spec.projection,  # type: ignore[arg-type]
+                n_components=spec.n_components,
+                representative=spec.mode,  # type: ignore[arg-type]
+            )
+            chosen_layer = scan.chosen_layer
+            print(
+                f"[GPTQ] Compression: best-layer scan subsampled to "
+                f"{len(scan_indices)} of {n_rows} rows; layer "
+                f"{chosen_layer!r} won the scan and is re-selected on the "
+                "full set."
+            )
+            result = select_representatives(
+                features[chosen_layer],
+                spec.n_clusters,
+                seed=spec.seed,
+                projection=spec.projection,  # type: ignore[arg-type]
+                n_components=spec.n_components,
+                representative=spec.mode,  # type: ignore[arg-type]
+            )
+        else:
+            best = select_best_layer(
+                features,
+                spec.n_clusters,
+                seed=spec.seed,
+                projection=spec.projection,  # type: ignore[arg-type]
+                n_components=spec.n_components,
+                representative=spec.mode,  # type: ignore[arg-type]
+            )
+            result = best.selections[best.chosen_layer]
+            chosen_layer = best.chosen_layer
 
     # Ascending dataset order; the per-representative weights are permuted
     # in lockstep so each representative keeps its own cluster size.
