@@ -214,8 +214,11 @@ class TestAccelerateGemma4VisionCompaction(unittest.TestCase):
                     old = model.encoder._old_forward
                     model.encoder.forward = lambda *args, **kwargs: old(*args, **kwargs)
                 elif invalid == "copied_wrapper":
+                    # accelerate replaced forward with a functools.partial;
+                    # unwrap the original method for the copied-wrapper case.
                     model.encoder._old_forward = partial(
-                        model.encoder.forward.func, model.encoder
+                        model.encoder.forward.func,
+                        model.encoder,  # pylint: disable=no-member
                     )
                 elif invalid == "recursive":
                     model.encoder._old_forward = model.encoder.forward
@@ -341,7 +344,6 @@ class TestAccelerateGemma4VisionCompaction(unittest.TestCase):
 
     def test_gptq_rejects_offload_and_meta_before_any_mutation(self):
         from accelerate.hooks import CpuOffload
-
         from tico.quantization.algorithm.gemma4_gptq.quantizer import (
             Gemma4GPTQQuantizer,
         )

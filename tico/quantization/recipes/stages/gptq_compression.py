@@ -52,11 +52,11 @@ from typing import Any
 import torch
 
 from tico.quantization.algorithm.compression import (
-    SelectionResult,
     collect_activation_features,
     concatenate_layer_features,
     select_best_layer,
     select_representatives,
+    SelectionResult,
 )
 
 _COMPRESSION_KEYS = (
@@ -309,9 +309,7 @@ def _split_entry_per_row(entry: Any, batch: int, *, index: int) -> list[Any]:
         return value[j : j + 1]
 
     if isinstance(entry, Sequence) and not isinstance(entry, (str, bytes)):
-        rows = [
-            [split_tensor(value, j) for value in entry] for j in range(batch)
-        ]
+        rows = [[split_tensor(value, j) for value in entry] for j in range(batch)]
         if isinstance(entry, tuple):
             return [tuple(row) for row in rows]
         return rows
@@ -404,10 +402,7 @@ def resolve_compressed_replay(
             # scan set — the winner's selection is recomputed on the full
             # matrix below, so cluster sizes keep the full-set scale.
             scan_indices = (
-                torch.linspace(0, n_rows - 1, spec.scan_samples)
-                .round()
-                .long()
-                .unique()
+                torch.linspace(0, n_rows - 1, spec.scan_samples).round().long().unique()
             )
             scan_features = {
                 name: matrix[scan_indices] for name, matrix in features.items()
