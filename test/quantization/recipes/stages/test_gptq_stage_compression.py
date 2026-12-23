@@ -44,9 +44,7 @@ from unittest import mock
 
 import tico.quantization.recipes.stages.gptq as gptq_mod
 import tico.quantization.recipes.stages.gptq_compression as gptq_compression_mod
-
 import torch
-
 from tico.quantization.algorithm.gptq.gptq import GPTQ
 from tico.quantization.config.fpi_gptq import FPIGPTQConfig
 from tico.quantization.config.gemma4_gptq import Gemma4GPTQConfig
@@ -175,9 +173,7 @@ class TestParseCompressionConfig(unittest.TestCase):
         ):
             with self.subTest(key=key):
                 with self.assertRaises(ValueError):
-                    parse_compression_config(
-                        {"n_clusters": 2, "seed": 0, key: bad}
-                    )
+                    parse_compression_config({"n_clusters": 2, "seed": 0, key: bad})
 
     def test_unknown_key_fails(self):
         with self.assertRaises(ValueError) as cm:
@@ -192,15 +188,11 @@ class TestParseCompressionConfig(unittest.TestCase):
         with self.assertRaises(ValueError):
             parse_compression_config({"n_clusters": 2, "seed": 0, "layers": []})
         with self.assertRaises(ValueError):
-            parse_compression_config(
-                {"n_clusters": 2, "seed": 0, "layers": ["fc", ""]}
-            )
+            parse_compression_config({"n_clusters": 2, "seed": 0, "layers": ["fc", ""]})
 
     def test_invalid_n_components_fails(self):
         with self.assertRaises((TypeError, ValueError)):
-            parse_compression_config(
-                {"n_clusters": 2, "seed": 0, "n_components": 0}
-            )
+            parse_compression_config({"n_clusters": 2, "seed": 0, "n_components": 0})
 
     def test_full_section_parses(self):
         spec = parse_compression_config(
@@ -242,9 +234,7 @@ class TestParseCompressionConfig(unittest.TestCase):
         # The scan clusters and scores the subsample, so it needs strictly
         # more rows than clusters for the silhouette criterion to exist.
         with self.assertRaises(ValueError) as cm:
-            parse_compression_config(
-                {"n_clusters": 8, "seed": 3, "scan_samples": 8}
-            )
+            parse_compression_config({"n_clusters": 8, "seed": 3, "scan_samples": 8})
         self.assertIn("n_clusters", str(cm.exception))
 
     def test_scan_samples_with_concat_fails(self):
@@ -310,9 +300,7 @@ class TestResolveCompressedReplay(unittest.TestCase):
         # A tuple/list entry whose tensors carry the batch on dim 0 splits
         # into per-row entries of the same kind (tuples stay tuples).
         centers = torch.randn(2, 16) * 10.0
-        stacked = [
-            (torch.cat([centers[c].reshape(1, -1)] * 2),) for c in range(2)
-        ]
+        stacked = [(torch.cat([centers[c].reshape(1, -1)] * 2),) for c in range(2)]
         spec = parse_compression_config({"n_clusters": 2, "seed": 0})
         replay = resolve_compressed_replay(torch.nn.Linear(16, 8), stacked, spec)
         assert replay is not None
@@ -333,9 +321,9 @@ class TestResolveCompressedReplay(unittest.TestCase):
         self.assertIn("WARNING", stdout.getvalue())
         with contextlib.redirect_stdout(io.StringIO()):
             replay = resolve_compressed_replay(
-                torch.nn.Linear(16, 8), inputs, parse_compression_config(
-                    {"n_clusters": 9, "seed": 0}
-                )
+                torch.nn.Linear(16, 8),
+                inputs,
+                parse_compression_config({"n_clusters": 9, "seed": 0}),
             )
         self.assertIsNone(replay)
 
@@ -348,9 +336,7 @@ class TestResolveCompressedReplay(unittest.TestCase):
         # Mapping entries cannot infer their batch size; if they actually
         # carry more rows than entries, the alignment check must reject.
         centers = torch.randn(3, 16) * 10.0
-        batched = [
-            {"x": torch.cat([centers[c].reshape(1, -1)] * 2)} for c in range(3)
-        ]
+        batched = [{"x": torch.cat([centers[c].reshape(1, -1)] * 2)} for c in range(3)]
         spec = parse_compression_config({"n_clusters": 2, "seed": 0})
         with self.assertRaises(ValueError) as cm:
             resolve_compressed_replay(_KwargModel(), batched, spec)
@@ -366,9 +352,7 @@ class TestResolveCompressedReplay(unittest.TestCase):
         # selection is recomputed on the full matrix, so the returned
         # weights are full-set cluster sizes, not scan-set sizes.
         inputs = _clustered_inputs([5, 3, 4])
-        spec = parse_compression_config(
-            {"n_clusters": 3, "seed": 0, "scan_samples": 5}
-        )
+        spec = parse_compression_config({"n_clusters": 3, "seed": 0, "scan_samples": 5})
         seen_rows: list[int] = []
         real = gptq_compression_mod.select_best_layer
 
@@ -377,13 +361,9 @@ class TestResolveCompressedReplay(unittest.TestCase):
                 seen_rows.append(int(matrix.shape[0]))
             return real(features, *args, **kwargs)
 
-        with mock.patch.object(
-            gptq_compression_mod, "select_best_layer", spy
-        ):
+        with mock.patch.object(gptq_compression_mod, "select_best_layer", spy):
             with contextlib.redirect_stdout(io.StringIO()) as stdout:
-                replay = resolve_compressed_replay(
-                    torch.nn.Linear(16, 8), inputs, spec
-                )
+                replay = resolve_compressed_replay(torch.nn.Linear(16, 8), inputs, spec)
         assert replay is not None
         # The scan saw only the subsample.
         self.assertEqual(seen_rows, [5])
@@ -404,9 +384,7 @@ class TestResolveCompressedReplay(unittest.TestCase):
         capped = resolve_compressed_replay(
             torch.nn.Linear(16, 8),
             inputs,
-            parse_compression_config(
-                {"n_clusters": 3, "seed": 0, "scan_samples": 12}
-            ),
+            parse_compression_config({"n_clusters": 3, "seed": 0, "scan_samples": 12}),
         )
         assert uncapped is not None and capped is not None
         self.assertEqual(
@@ -424,15 +402,14 @@ class TestResolveCompressedReplay(unittest.TestCase):
         self.assertEqual(first.sample_weights, second.sample_weights)
         for a, b in zip(first.inputs, second.inputs):
             self.assertTrue(torch.equal(a, b))
-        self.assertTrue(torch.equal(first.result.selected_indices,
-                                    second.result.selected_indices))
+        self.assertTrue(
+            torch.equal(first.result.selected_indices, second.result.selected_indices)
+        )
 
     def test_explicit_layer_selection_limits_features(self):
         model = _TwoLinearModel()
         inputs = _clustered_inputs([4, 4])
-        spec = parse_compression_config(
-            {"n_clusters": 2, "seed": 0, "layers": ["m.0"]}
-        )
+        spec = parse_compression_config({"n_clusters": 2, "seed": 0, "layers": ["m.0"]})
         replay = resolve_compressed_replay(model, inputs, spec)
         assert replay is not None
         self.assertEqual(replay.chosen_layer, "m.0")
@@ -641,7 +618,9 @@ class TestGPTQStageCompression(unittest.TestCase):
         names = {f.name for f in fields(GPTQConfig)}
         self.assertNotIn("supports_sample_weights", names)
         with self.assertRaises(TypeError):
-            GPTQConfig(supports_sample_weights=False)  # type: ignore[call-arg]
+            GPTQConfig(  # type: ignore[call-arg] # pylint: disable=unexpected-keyword-arg
+                supports_sample_weights=False,
+            )
 
     def test_flagged_false_config_rejects_compression_before_replay(self):
         # Exercise the flag branch directly (not through the universal
@@ -684,9 +663,7 @@ class TestGPTQStageCompression(unittest.TestCase):
             model=_TwoLinearModel().eval(),
             calibration_inputs=_clustered_inputs([4, 4]),
         )
-        with mock.patch.object(
-            gptq_mod, "resolve_compressed_replay"
-        ) as resolve_mock:
+        with mock.patch.object(gptq_mod, "resolve_compressed_replay") as resolve_mock:
             with self.assertRaises(ValueError) as cm:
                 GPTQStage().run(
                     ctx,
