@@ -1,0 +1,546 @@
+# Copyright (c) 2026 Samsung Electronics Co., Ltd. All Rights Reserved
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#    http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Tests for the T11b GPTQ-stage calibration-set compression wiring.
+
+Covers the opt-in ``gptq.compression`` stage-config section: the compressed
+replay set (one representative per forward, ascending calibration order), the
+raw cluster-size weights flowing to ``GPTQConfig.sample_weights`` and reaching
+``GPTQ.add_batch`` per batch index, Hessian fidelity on homogeneous clusters,
+config validation, the no-op-when-absent default, and the GPTQ-only scope
+(``ctx.calibration_inputs`` are never mutated).
+"""
+
+try:
+    from quantization.recipes.optional_dependency_stubs import (
+        install_optional_dependency_stubs,
+    )
+except ModuleNotFoundError:
+    from test.quantization.recipes.optional_dependency_stubs import (
+        install_optional_dependency_stubs,
+    )
+
+install_optional_dependency_stubs()
+
+import contextlib
+import io
+import sys
+import types
+import unittest
+from typing import Any
+from unittest import mock
+
+import tico.quantization.recipes.stages.gptq as gptq_mod
+
+import torch
+
+from tico.quantization.algorithm.gptq.gptq import GPTQ
+from tico.quantization.recipes.context import RecipeContext
+from tico.quantization.recipes.stages.gptq import GPTQStage
+from tico.quantization.recipes.stages.gptq_compression import (
+    parse_compression_config,
+    resolve_compressed_replay,
+)
+
+
+def _clustered_inputs(sizes: list[int], dim: int = 16) -> list[torch.Tensor]:
+    """Well-separated, internally homogeneous clusters of (1, dim) samples."""
+    torch.manual_seed(7)
+    centers = torch.randn(len(sizes), dim) * 10.0
+    inputs: list[torch.Tensor] = []
+    for cluster, size in enumerate(sizes):
+        for _ in range(size):
+            inputs.append(centers[cluster].reshape(1, -1).clone())
+    return inputs
+
+
+class _TwoLinearModel(torch.nn.Module):
+    """Minimal model accepted by the classic GPTQ quantizer (no model.layers)."""
+
+    def __init__(self, dim: int = 16):
+        super().__init__()
+        self.m = torch.nn.ModuleList([torch.nn.Linear(dim, dim) for _ in range(2)])
+
+    def forward(self, x):
+        for layer in self.m:
+            x = layer(x)
+        return x
+
+
+class _KwargModel(torch.nn.Module):
+    """Model taking one keyword tensor, for mapping-style calibration entries."""
+
+    def __init__(self, dim: int = 16):
+        super().__init__()
+        self.fc = torch.nn.Linear(dim, dim, bias=False)
+
+    def forward(self, x):
+        return self.fc(x)
+
+
+class _ReplayAdapter:
+    """Adapter fake that replays calibration inputs like the llama adapter."""
+
+    family = "llama"
+
+    def __init__(self):
+        self.forwarded: tuple[Any, ...] | None = None
+
+    def forward_calibration(self, ctx, model, calibration_inputs, *, desc):
+        """Record the delivered replay set and run one forward per entry."""
+        # Recorded as-is (no copy) so stage tests can assert set identity.
+        self.forwarded = (ctx, model, calibration_inputs, desc)
+        model.eval()
+        with torch.no_grad():
+            for inp in calibration_inputs:
+                model(inp)
+
+
+_ADAPTERS_MODULE = "tico.quantization.recipes.adapters"
+
+
+def _stub_adapters_module():
+    """Stub the built-in adapters package for default-variant stage runs.
+
+    The real package pulls in ``transformers`` through the model-family
+    adapters, which unit tests must not require; the stage only needs
+    ``resolve_gptq_config_class``. The patch restores the previous
+    ``sys.modules`` entry (real or absent) afterwards.
+    """
+    stub = types.ModuleType(_ADAPTERS_MODULE)
+    stub.resolve_gptq_config_class = lambda adapter: None
+    return mock.patch.dict(sys.modules, {_ADAPTERS_MODULE: stub})
+
+
+class TestParseCompressionConfig(unittest.TestCase):
+    def test_minimal_section_gets_documented_defaults(self):
+        spec = parse_compression_config({"n_clusters": 8, "seed": 3})
+        self.assertEqual(spec.n_clusters, 8)
+        self.assertEqual(spec.seed, 3)
+        self.assertIsNone(spec.layers)
+        self.assertEqual(spec.features, "best")
+        self.assertEqual(spec.mode, "centroid")
+        self.assertEqual(spec.pooling, "mean")
+        self.assertEqual(spec.projection, "none")
+        self.assertEqual(spec.n_components, 64)
+
+    def test_missing_required_keys_fail(self):
+        with self.assertRaises(ValueError):
+            parse_compression_config({"seed": 0})
+        with self.assertRaises(ValueError):
+            parse_compression_config({"n_clusters": 8})
+
+    def test_non_mapping_section_fails(self):
+        with self.assertRaises(TypeError):
+            parse_compression_config("n_clusters: 8")  # type: ignore[arg-type]
+
+    def test_invalid_n_clusters_fails(self):
+        for bad in (0, -2, 1.5, True):
+            with self.subTest(bad=bad):
+                with self.assertRaises((TypeError, ValueError)):
+                    parse_compression_config({"n_clusters": bad, "seed": 0})
+
+    def test_invalid_seed_fails(self):
+        for bad in (1.5, True, None):
+            with self.subTest(bad=bad):
+                with self.assertRaises((TypeError, ValueError)):
+                    parse_compression_config({"n_clusters": 2, "seed": bad})
+
+    def test_invalid_enum_fields_fail(self):
+        for key, bad in (
+            ("features", "sum"),
+            ("mode", "kmeans"),
+            ("pooling", "max"),
+            ("projection", "umap"),
+        ):
+            with self.subTest(key=key):
+                with self.assertRaises(ValueError):
+                    parse_compression_config(
+                        {"n_clusters": 2, "seed": 0, key: bad}
+                    )
+
+    def test_unknown_key_fails(self):
+        with self.assertRaises(ValueError) as cm:
+            parse_compression_config({"n_clusters": 2, "seed": 0, "k": 4})
+        self.assertIn("k", str(cm.exception))
+
+    def test_invalid_layers_fail(self):
+        with self.assertRaises(TypeError):
+            parse_compression_config(
+                {"n_clusters": 2, "seed": 0, "layers": "model.layers"}
+            )
+        with self.assertRaises(ValueError):
+            parse_compression_config({"n_clusters": 2, "seed": 0, "layers": []})
+        with self.assertRaises(ValueError):
+            parse_compression_config(
+                {"n_clusters": 2, "seed": 0, "layers": ["fc", ""]}
+            )
+
+    def test_invalid_n_components_fails(self):
+        with self.assertRaises((TypeError, ValueError)):
+            parse_compression_config(
+                {"n_clusters": 2, "seed": 0, "n_components": 0}
+            )
+
+    def test_full_section_parses(self):
+        spec = parse_compression_config(
+            {
+                "n_clusters": 4,
+                "seed": 11,
+                "layers": ["m.0", "m.1"],
+                "features": "concat",
+                "mode": "medoid",
+                "pooling": "rms",
+                "projection": "pca",
+                "n_components": 8,
+            }
+        )
+        self.assertEqual(spec.layers, ("m.0", "m.1"))
+        self.assertEqual(spec.features, "concat")
+        self.assertEqual(spec.mode, "medoid")
+        self.assertEqual(spec.pooling, "rms")
+        self.assertEqual(spec.projection, "pca")
+        self.assertEqual(spec.n_components, 8)
+
+
+class TestResolveCompressedReplay(unittest.TestCase):
+    def test_batch1_replay_selects_weighted_representatives(self):
+        inputs = _clustered_inputs([5, 3, 4])
+        spec = parse_compression_config({"n_clusters": 3, "seed": 0})
+        replay = resolve_compressed_replay(torch.nn.Linear(16, 8), inputs, spec)
+        assert replay is not None
+        self.assertEqual(len(replay.inputs), 3)
+        # Ascending dataset order and lockstep weights: the representatives
+        # of clusters at rows 0-4, 5-7 and 8-11 carry weights 5, 3 and 4 —
+        # the raw kernel order (by cluster id) would read [4, 5, 3].
+        self.assertEqual(replay.sample_weights, [5.0, 3.0, 4.0])
+        indices = sorted(replay.result.selected_indices.tolist())
+        for got, index in zip(replay.inputs, indices):
+            self.assertTrue(torch.equal(got, inputs[index]))
+        # Scale preservation: raw cluster sizes, never normalized.
+        self.assertEqual(sum(replay.sample_weights), len(inputs))
+
+    def test_mapping_entries_pass_through(self):
+        inputs = [{"x": t} for t in _clustered_inputs([4, 4])]
+        spec = parse_compression_config({"n_clusters": 2, "seed": 0})
+        replay = resolve_compressed_replay(_KwargModel(), inputs, spec)
+        assert replay is not None
+        self.assertEqual(replay.sample_weights, [4.0, 4.0])
+        indices = sorted(replay.result.selected_indices.tolist())
+        for got, index in zip(replay.inputs, indices):
+            self.assertIn("x", got)
+            self.assertTrue(torch.equal(got["x"], inputs[index]["x"]))
+
+    def test_batched_entries_are_split_into_per_row_samples(self):
+        # Three batched entries of four rows each: the selected rows can fall
+        # inside a batch, so the replay splits entries per row (batch-1
+        # replay decision).
+        stacked = [
+            torch.cat([t for t in group]) for group in _batched_groups([4, 4, 4])
+        ]
+        spec = parse_compression_config({"n_clusters": 3, "seed": 0})
+        replay = resolve_compressed_replay(torch.nn.Linear(16, 8), stacked, spec)
+        assert replay is not None
+        self.assertEqual(len(replay.inputs), 3)
+        for entry in replay.inputs:
+            self.assertIsInstance(entry, torch.Tensor)
+            self.assertEqual(tuple(entry.shape), (1, 16))
+        self.assertEqual(sum(replay.sample_weights), 12)
+
+    def test_k_at_or_above_n_is_a_noop_with_warning(self):
+        inputs = _clustered_inputs([4, 4])
+        spec = parse_compression_config({"n_clusters": 8, "seed": 0})
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            replay = resolve_compressed_replay(torch.nn.Linear(16, 8), inputs, spec)
+        self.assertIsNone(replay)
+        self.assertIn("WARNING", stdout.getvalue())
+        with contextlib.redirect_stdout(io.StringIO()):
+            replay = resolve_compressed_replay(
+                torch.nn.Linear(16, 8), inputs, parse_compression_config(
+                    {"n_clusters": 9, "seed": 0}
+                )
+            )
+        self.assertIsNone(replay)
+
+    def test_empty_calibration_inputs_fail(self):
+        spec = parse_compression_config({"n_clusters": 2, "seed": 0})
+        with self.assertRaises(ValueError):
+            resolve_compressed_replay(torch.nn.Linear(16, 8), [], spec)
+
+    def test_batched_mapping_entries_fail_loudly(self):
+        # Mapping entries cannot infer their batch size; if they actually
+        # carry more rows than entries, the alignment check must reject.
+        centers = torch.randn(3, 16) * 10.0
+        batched = [
+            {"x": torch.cat([centers[c].reshape(1, -1)] * 2)} for c in range(3)
+        ]
+        spec = parse_compression_config({"n_clusters": 2, "seed": 0})
+        with self.assertRaises(ValueError) as cm:
+            resolve_compressed_replay(_KwargModel(), batched, spec)
+        self.assertIn("align", str(cm.exception))
+
+    def test_same_seed_reproduces_selection(self):
+        inputs = _clustered_inputs([5, 3, 4])
+        spec = parse_compression_config({"n_clusters": 3, "seed": 42})
+        first = resolve_compressed_replay(torch.nn.Linear(16, 8), inputs, spec)
+        second = resolve_compressed_replay(torch.nn.Linear(16, 8), inputs, spec)
+        assert first is not None and second is not None
+        self.assertEqual(first.sample_weights, second.sample_weights)
+        for a, b in zip(first.inputs, second.inputs):
+            self.assertTrue(torch.equal(a, b))
+        self.assertTrue(torch.equal(first.result.selected_indices,
+                                    second.result.selected_indices))
+
+    def test_explicit_layer_selection_limits_features(self):
+        model = _TwoLinearModel()
+        inputs = _clustered_inputs([4, 4])
+        spec = parse_compression_config(
+            {"n_clusters": 2, "seed": 0, "layers": ["m.0"]}
+        )
+        replay = resolve_compressed_replay(model, inputs, spec)
+        assert replay is not None
+        self.assertEqual(replay.chosen_layer, "m.0")
+
+    def test_concat_features_mode(self):
+        model = _TwoLinearModel()
+        inputs = _clustered_inputs([4, 4])
+        spec = parse_compression_config(
+            {"n_clusters": 2, "seed": 0, "features": "concat"}
+        )
+        replay = resolve_compressed_replay(model, inputs, spec)
+        assert replay is not None
+        self.assertIsNone(replay.chosen_layer)
+        self.assertEqual(len(replay.inputs), 2)
+
+
+def _batched_groups(sizes: list[int], dim: int = 16) -> list[list[torch.Tensor]]:
+    """Group the clustered samples into per-entry batches of ``size`` rows."""
+    flat = _clustered_inputs(sizes, dim=dim)
+    groups: list[list[torch.Tensor]] = []
+    offset = 0
+    for size in sizes:
+        groups.append(flat[offset : offset + size])
+        offset += size
+    return groups
+
+
+class TestHessianFidelity(unittest.TestCase):
+    def test_weighted_compressed_hessian_matches_full_set(self):
+        # Unequal, perfectly homogeneous clusters: the raw cluster sizes must
+        # pair with their own representatives — any weight/representative
+        # mismatch breaks the equality. This pins both the scale-preservation
+        # (weights.sum() == N) and the per-representative pairing decisions.
+        inputs = _clustered_inputs([5, 3])
+        linear = torch.nn.Linear(16, 8, bias=False)
+        spec = parse_compression_config({"n_clusters": 2, "seed": 0})
+        replay = resolve_compressed_replay(linear, inputs, spec)
+        assert replay is not None
+        self.assertEqual(replay.sample_weights, [5.0, 3.0])
+
+        g_full = GPTQ(linear)
+        for x in inputs:
+            g_full.add_batch(x, None)
+        g_comp = GPTQ(linear)
+        for x, weight in zip(replay.inputs, replay.sample_weights):
+            g_comp.add_batch(x, None, weight=weight)
+        assert g_full.H is not None and g_comp.H is not None
+        self.assertTrue(torch.allclose(g_full.H, g_comp.H, rtol=1e-5, atol=1e-6))
+
+
+class TestGPTQStageCompression(unittest.TestCase):
+    def _run_stage(self, stage_cfg, calibration_inputs):
+        """Run the GPTQ stage end to end, spying on GPTQ.add_batch weights.
+
+        Returns ``(adapter, ctx, captured_weights, expected_replay)`` where
+        ``expected_replay`` is the independent resolution of the same spec
+        against the same (pre-prepare) model, or ``None`` for the no-op
+        paths.
+        """
+        torch.manual_seed(123)
+        adapter = _ReplayAdapter()
+        model = _TwoLinearModel().eval()
+        ctx = RecipeContext(
+            cfg={},
+            adapter=adapter,
+            model=model,
+            calibration_inputs=calibration_inputs,
+        )
+        expected = None
+        compression = stage_cfg.get("compression")
+        if compression is not None:
+            expected = resolve_compressed_replay(
+                model, calibration_inputs, parse_compression_config(compression)
+            )
+
+        captured: list[Any] = []
+        original_add_batch = GPTQ.add_batch
+
+        def spy(gptq_self, inp, out=None, **kwargs):
+            captured.append(kwargs.get("weight"))
+            return original_add_batch(gptq_self, inp, out, **kwargs)
+
+        with (
+            contextlib.redirect_stdout(io.StringIO()),
+            mock.patch.object(GPTQ, "add_batch", spy),
+            _stub_adapters_module(),
+        ):
+            GPTQStage().run(ctx, stage_cfg)
+        return adapter, ctx, captured, expected
+
+    def test_weights_reach_add_batch_per_representative(self):
+        inputs = _clustered_inputs([5, 3, 4])
+        compression = {"n_clusters": 3, "seed": 0}
+        adapter, ctx, captured, expected = self._run_stage(
+            {"name": "gptq", "show_progress": False, "compression": compression},
+            inputs,
+        )
+        assert expected is not None
+        assert adapter.forwarded is not None
+        # The adapter receives the compressed set, not the full inputs.
+        self.assertIsNot(adapter.forwarded[2], ctx.calibration_inputs)
+        self.assertEqual(len(adapter.forwarded[2]), 3)
+        for got, want in zip(adapter.forwarded[2], expected.inputs):
+            self.assertTrue(torch.equal(got, want))
+        # Both Linear modules are hooked on the same replay forward, so every
+        # cluster-size weight appears once per module, in replay-batch order.
+        self.assertEqual(
+            captured, [w for w in expected.sample_weights for _ in range(2)]
+        )
+
+    def test_batched_calibration_entries_reach_add_batch(self):
+        # Batch-1 replay decision: batched entries are split per row, so the
+        # weights still reach add_batch as one scalar per representative.
+        stacked = [torch.cat(group) for group in _batched_groups([4, 4, 4])]
+        compression = {"n_clusters": 3, "seed": 0}
+        adapter, ctx, captured, expected = self._run_stage(
+            {"name": "gptq", "show_progress": False, "compression": compression},
+            stacked,
+        )
+        assert expected is not None
+        assert adapter.forwarded is not None
+        self.assertEqual(len(adapter.forwarded[2]), 3)
+        self.assertEqual(
+            captured, [w for w in expected.sample_weights for _ in range(2)]
+        )
+
+    def test_without_compression_stage_is_unchanged(self):
+        inputs = _clustered_inputs([4, 4])
+        adapter, ctx, captured, expected = self._run_stage(
+            {"name": "gptq", "show_progress": False}, inputs
+        )
+        self.assertIsNone(expected)
+        assert adapter.forwarded is not None
+        # The full set is replayed and no weights reach the kernel.
+        self.assertIs(adapter.forwarded[2], ctx.calibration_inputs)
+        self.assertTrue(all(w is None for w in captured))
+
+    def test_compression_does_not_mutate_calibration_inputs(self):
+        # Scope guard: the compressed set replaces only the GPTQ stage's
+        # replay; ctx.calibration_inputs (later consumed by the PTQ stage's
+        # dataset-wide observers) keep the full set.
+        inputs = _clustered_inputs([5, 3, 4])
+        snapshot = [t.clone() for t in inputs]
+        _, ctx, _, _ = self._run_stage(
+            {
+                "name": "gptq",
+                "show_progress": False,
+                "compression": {"n_clusters": 3, "seed": 0},
+            },
+            inputs,
+        )
+        self.assertIs(ctx.calibration_inputs, inputs)
+        self.assertEqual(len(ctx.calibration_inputs), len(snapshot))
+        for got, want in zip(ctx.calibration_inputs, snapshot):
+            self.assertTrue(torch.equal(got, want))
+
+    def test_k_at_or_above_n_runs_full_set_without_weights(self):
+        inputs = _clustered_inputs([4, 4])
+        adapter, ctx, captured, expected = self._run_stage(
+            {
+                "name": "gptq",
+                "show_progress": False,
+                "compression": {"n_clusters": 8, "seed": 0},
+            },
+            inputs,
+        )
+        self.assertIsNone(expected)
+        assert adapter.forwarded is not None
+        self.assertIs(adapter.forwarded[2], ctx.calibration_inputs)
+        self.assertTrue(all(w is None for w in captured))
+
+    def test_same_seed_gives_identical_stage_replay(self):
+        inputs = _clustered_inputs([5, 3, 4])
+        stage_cfg = {
+            "name": "gptq",
+            "show_progress": False,
+            "compression": {"n_clusters": 3, "seed": 42},
+        }
+        first_adapter, _, first_captured, _ = self._run_stage(stage_cfg, inputs)
+        second_adapter, _, second_captured, _ = self._run_stage(stage_cfg, inputs)
+        assert first_adapter.forwarded is not None
+        assert second_adapter.forwarded is not None
+        self.assertEqual(first_captured, second_captured)
+        self.assertEqual(len(first_adapter.forwarded[2]), 3)
+        for got, want in zip(first_adapter.forwarded[2], second_adapter.forwarded[2]):
+            self.assertTrue(torch.equal(got, want))
+
+    def test_universal_variant_rejects_compression_loudly(self):
+        # The universal quantizer drops sample_weights; the stage must fail
+        # before the replays instead of silently ignoring the knob.
+        torch.manual_seed(123)
+        adapter = _ReplayAdapter()
+        ctx = RecipeContext(
+            cfg={},
+            adapter=adapter,
+            model=_TwoLinearModel().eval(),
+            calibration_inputs=_clustered_inputs([4, 4]),
+        )
+        with self.assertRaises(ValueError) as cm:
+            with (
+                contextlib.redirect_stdout(io.StringIO()),
+                _stub_adapters_module(),
+            ):
+                GPTQStage().run(
+                    ctx,
+                    {
+                        "name": "gptq",
+                        "variant": "universal",
+                        "show_progress": False,
+                        "compression": {"n_clusters": 2, "seed": 0},
+                    },
+                )
+        self.assertIn("sample_weights", str(cm.exception))
+        self.assertIsNone(adapter.forwarded)
+
+    def test_invalid_compression_section_fails_before_replay(self):
+        torch.manual_seed(123)
+        adapter = _ReplayAdapter()
+        ctx = RecipeContext(
+            cfg={},
+            adapter=adapter,
+            model=_TwoLinearModel().eval(),
+            calibration_inputs=_clustered_inputs([4, 4]),
+        )
+        with self.assertRaises(ValueError):
+            with (
+                contextlib.redirect_stdout(io.StringIO()),
+                _stub_adapters_module(),
+            ):
+                GPTQStage().run(ctx, {"name": "gptq", "compression": {"seed": 0}})
+        self.assertIsNone(adapter.forwarded)
+
+
+if __name__ == "__main__":
+    unittest.main()

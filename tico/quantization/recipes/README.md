@@ -90,6 +90,15 @@ execution paths, including `forward_calibration()`. Debug/trace paths that invok
 may keep their existing `None` return and migrate independently; an optional
 `CalibrationReport` describes execution, not conversion readiness.
 
+**Calibration-set compression (GPTQ stage, opt-in).** The `gptq` stage's
+`compression` section replaces only the GPTQ replay set with K-Means
+representatives (one representative per forward) and feeds their raw cluster
+sizes to `GPTQConfig.sample_weights`. `ctx.calibration_inputs` are never
+mutated: PTQ dataset-wide activation observers and SMSE sensitivity
+collection keep the full set, so dataset-composition-dependent PTQ activation
+grids are unaffected by GPTQ compression. See the
+[configuration reference](../examples/configs/README.md#gptq-calibration-set-compression).
+
 Experimental gradient-requiring observers need a scalar `loss_fn` and audited
 activation delivery. Built-in adapters do not currently provide that loss
 integration; YAML selection alone is insufficient. Use the

@@ -6,11 +6,14 @@ that a weighted Hessian computed over the compressed set approximates the
 weighted Hessian of the full set.
 
 This is a pure algorithm-layer utility: no ``torch.export``, no WrapQ and no
-model-family imports. It changes no existing behavior — nothing in the
-production pipeline calls it yet. The intended consumer is the T11b recipe
-stage, which will run the collector + selector over a calibration set,
-replace the GPTQ replay set with the representatives, and feed the cluster
-sizes through the existing opt-in ``GPTQConfig.sample_weights`` knob.
+model-family imports. It changes no existing behavior by default. The
+production consumer is the **T11b GPTQ recipe stage** wiring
+(``tico/quantization/recipes/stages/gptq_compression.py``): the opt-in
+``compression`` section of the ``gptq`` stage config runs the collector +
+selector over the calibration set, replaces the GPTQ replay set with the
+representatives, and feeds the raw cluster sizes through the existing opt-in
+``GPTQConfig.sample_weights`` knob (see the
+[configuration reference](../../examples/configs/README.md#gptq-calibration-set-compression)).
 
 ## Components
 
@@ -81,8 +84,17 @@ grouped into one replay forward, group the weights in representative order:
 `sample_weights = list(result.weights.split(B))` (or `[result.weights]` when
 all representatives are replayed in a single forward, which applies them per
 row). A flat 1-D tensor with `B > 1` silently applies `weights[0]` to every
-sample of the first batch and drops the rest. T11b adds an integration test
-covering the batched-replay Hessian accumulation.
+sample of the first batch and drops the rest.
+
+The GPTQ recipe stage uses **batch-1 replay**: one representative per
+forward, with `sample_weights` as the per-batch scalar list of raw cluster
+sizes in ascending calibration order, and batched calibration entries are
+deterministically split into per-row samples first. This is exactly faithful
+(`GPTQ.add_batch` scales the whole batch input by `sqrt(w)`, so a replay
+batch mixing representatives would misattribute their cluster masses) and
+k ≪ N keeps it cheaper than the full-set replay it replaces. Scope: the
+compressed set replaces only the GPTQ stage's replay; PTQ dataset-wide
+activation observers and SMSE sensitivity collection keep the full set.
 
 ## Limitations
 
@@ -124,5 +136,5 @@ total sample weight); without this, an unweighted ``k = 32`` of ``N = 128``
 subset shows a spurious 75% relative error even when all samples contribute
 identical Hessians. Mean- and RMS-pooled variants will use the identical
 cluster-size weighting scheme so the comparison isolates the pooling
-strategy. Until then this module is opt-in and nothing in the production
-pipeline consumes it.
+strategy. The recipe-stage wiring (T11b) has landed; these ablation studies
+remain future work.
