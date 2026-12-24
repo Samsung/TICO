@@ -16,6 +16,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
+
 import torch
 from torch import nn
 
@@ -250,6 +253,21 @@ def enable_calibration(root: nn.Module) -> None:
     # An explicit manual reset also abandons any failed runner cycle.
     if hasattr(root, "_tico_calibration_failed"):
         setattr(root, "_tico_calibration_failed", False)
+
+
+@contextmanager
+def pause_calibration(root: nn.Module) -> Iterator[None]:
+    """Run floating forwards without collecting or resetting calibration state."""
+    # A wrapper can also gate observation at a borrowed producer boundary
+    # outside its registered module tree. Pause the wrapper itself.
+    active = [module for module in _modules(root) if module._mode is Mode.CALIB]
+    try:
+        for module in active:
+            module._mode = Mode.NO_QUANT
+        yield
+    finally:
+        for module in active:
+            module._mode = Mode.CALIB
 
 
 def _available(

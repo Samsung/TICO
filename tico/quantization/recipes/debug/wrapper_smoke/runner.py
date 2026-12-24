@@ -36,6 +36,7 @@ from tico.quantization.recipes.debug.wrapper_smoke.utils import (
     smoke_section,
     suppress_tico_warnings,
 )
+from tico.quantization.wrapq.lifecycle import pause_calibration
 
 
 def _limit_inputs(inputs: list[ForwardInput], limit: int) -> list[ForwardInput]:
@@ -43,6 +44,20 @@ def _limit_inputs(inputs: list[ForwardInput], limit: int) -> list[ForwardInput]:
     if limit <= 0:
         return inputs
     return inputs[: max(1, min(len(inputs), limit))]
+
+
+def _evaluate_reference(
+    case: WrapperSmokeCase,
+    prepared: torch.nn.Module,
+    reference: torch.nn.Module,
+    cfg: Mapping[str, Any],
+) -> tuple[ForwardInput, Any]:
+    """Keep evaluation input generation and reference execution out of calibration."""
+    with pause_calibration(prepared):
+        sample = case.eval_input(prepared, cfg)
+        if case.compare_reference_source == "prepared":
+            return sample, case.forward(prepared, sample)
+        return sample, case.reference_forward(reference, sample)
 
 
 def _write_report(result: WrapperSmokeResult, report_json: str | Path | None) -> None:
@@ -186,11 +201,7 @@ def run_wrapper_smoke(
         for sample in cal_inputs:
             case.forward(prepared, sample)
 
-        eval_sample = case.eval_input(prepared, cfg)
-        if case.compare_reference_source == "prepared":
-            fp_output = case.forward(prepared, eval_sample)
-        else:
-            fp_output = case.reference_forward(reference, eval_sample)
+        eval_sample, fp_output = _evaluate_reference(case, prepared, reference, cfg)
 
         quantized = case.convert_model(prepared, cfg)
         quant_output = case.forward(quantized, eval_sample)
