@@ -328,6 +328,38 @@ class TestGemma4GPTQConfigValidation(unittest.TestCase):
         conf = Gemma4GPTQConfig(weight_bits=4)
         self.assertEqual(conf.name, "gemma4_gptq")
 
+    def test_percdamp_mode_is_normalized(self):
+        conf = Gemma4GPTQConfig(percdamp_mode="  AUTO  ")
+        self.assertEqual(conf.percdamp_mode, "auto")
+        conf.validate()
+
+    def test_invalid_percdamp_mode_raises(self):
+        conf = Gemma4GPTQConfig(percdamp_mode="adaptive")
+        with self.assertRaisesRegex(ValueError, "percdamp_mode"):
+            conf.validate()
+
+    def test_auto_percdamp_bounds_are_validated(self):
+        configs = (
+            Gemma4GPTQConfig(auto_percdamp_min=0.0),
+            Gemma4GPTQConfig(auto_percdamp_max=1.1),
+            Gemma4GPTQConfig(auto_percdamp_min=0.1, auto_percdamp_max=0.08),
+            Gemma4GPTQConfig(auto_percdamp_retry_max=0.01),
+        )
+        for conf in configs:
+            with self.subTest(config=conf):
+                with self.assertRaises(ValueError):
+                    conf.validate()
+
+    def test_auto_percdamp_references_are_validated(self):
+        with self.assertRaises(ValueError):
+            Gemma4GPTQConfig(auto_percdamp_ref_batches=-1).validate()
+        with self.assertRaises(TypeError):
+            Gemma4GPTQConfig(auto_percdamp_ref_batches=cast(int, 1.5)).validate()
+        with self.assertRaises(ValueError):
+            Gemma4GPTQConfig(auto_percdamp_ref_observations=-1).validate()
+        with self.assertRaises(TypeError):
+            Gemma4GPTQConfig(auto_percdamp_ref_observations=cast(int, 1.5)).validate()
+
 
 # ---------------------------------------------------------------------------
 # Stage gate tests
@@ -897,6 +929,119 @@ class TestAddBatchHook(unittest.TestCase):
 
         hook(nn.Identity(), (), "output")
         gptq_obj.add_batch.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# Auto percdamp tests
+# ---------------------------------------------------------------------------
+
+
+class TestAutoPercdamp(unittest.TestCase):
+    @staticmethod
+    def _gptq_with_identity_hessian() -> GPTQ:
+        gptq = GPTQ(nn.Linear(4, 3))
+        gptq.H = torch.eye(4)
+        gptq.effective_observation_count = float(128 * 2048)
+        return gptq
+
+    def test_static_mode_preserves_base_and_disables_retry(self):
+        quantizer = _make_quantizer(percdamp=0.01, percdamp_mode="static")
+        quantizer.num_batches = 8
+        layer = nn.Linear(4, 3)
+        gptq = self._gptq_with_identity_hessian()
+        captured = {}
+
+        def fake_fasterquant(self, **kwargs):
+            captured.update(kwargs)
+
+        with patch.object(GPTQ, "fasterquant", fake_fasterquant):
+            quantizer._finalize_stage_quantization(
+                gptq_objs={"linear": gptq},
+                subset={"linear": layer},
+                module_name={layer: "linear"},
+                stage_desc="model.language_model.layers.0",
+                num_batches=8,
+            )
+
+        self.assertEqual(captured["percdamp"], 0.01)
+        self.assertIsNone(captured["percdamp_max"])
+
+    def test_auto_mode_distinguishes_gemma4_stages(self):
+        quantizer = _make_quantizer(
+            percdamp=0.01,
+            percdamp_mode="auto",
+            auto_percdamp_min=0.001,
+            auto_percdamp_max=0.08,
+            auto_percdamp_ref_observations=128 * 2048,
+        )
+        quantizer.num_batches = 128
+        quantizer._num_vision_batches = 0
+        gptq = self._gptq_with_identity_hessian()
+
+        text = quantizer._resolve_percdamp(
+            gptq, stage_desc="model.language_model.layers.0", num_batches=128
+        )
+        patch = quantizer._resolve_percdamp(
+            gptq, stage_desc="vision.patch_embed", num_batches=128
+        )
+        embedder = quantizer._resolve_percdamp(
+            gptq, stage_desc="vision.multimodal_embedder", num_batches=128
+        )
+
+        self.assertAlmostEqual(text, 0.01)
+        self.assertAlmostEqual(patch, 0.02)
+        self.assertAlmostEqual(embedder, 0.015)
+
+    def test_auto_reference_batches_use_actual_run_total(self):
+        quantizer = _make_quantizer(
+            percdamp=0.01,
+            percdamp_mode="auto",
+            auto_percdamp_min=0.001,
+            auto_percdamp_max=0.08,
+            auto_percdamp_ref_observations=128 * 2048,
+        )
+        quantizer.num_batches = 384
+        quantizer._num_vision_batches = 192
+        gptq = self._gptq_with_identity_hessian()
+
+        text = quantizer._resolve_percdamp(
+            gptq, stage_desc="model.language_model.layers.0", num_batches=384
+        )
+        vision = quantizer._resolve_percdamp(
+            gptq, stage_desc="model.vision_tower.encoder.layers.0", num_batches=192
+        )
+
+        self.assertAlmostEqual(text, 0.01 * 1.125)
+        self.assertGreater(vision, text)
+
+    def test_auto_mode_passes_retry_ceiling(self):
+        quantizer = _make_quantizer(
+            percdamp=0.01,
+            percdamp_mode="auto",
+            auto_percdamp_min=0.001,
+            auto_percdamp_max=0.08,
+            auto_percdamp_retry_max=0.5,
+            auto_percdamp_ref_observations=128 * 2048,
+        )
+        quantizer.num_batches = 8
+        layer = nn.Linear(4, 3)
+        gptq = self._gptq_with_identity_hessian()
+        captured = {}
+
+        def fake_fasterquant(self, **kwargs):
+            captured.update(kwargs)
+
+        with patch.object(GPTQ, "fasterquant", fake_fasterquant):
+            quantizer._finalize_stage_quantization(
+                gptq_objs={"linear": gptq},
+                subset={"linear": layer},
+                module_name={layer: "linear"},
+                stage_desc="model.language_model.layers.0",
+                num_batches=8,
+            )
+
+        self.assertEqual(captured["percdamp"], 0.01)
+        self.assertEqual(captured["percdamp_max"], 0.5)
 
 
 # ---------------------------------------------------------------------------
