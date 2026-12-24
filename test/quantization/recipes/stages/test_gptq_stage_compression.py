@@ -479,6 +479,65 @@ class TestResolveCompressedReplay(unittest.TestCase):
         self.assertEqual(len(replay.inputs), 1)
         self.assertEqual(replay.sample_weights, [12.0])
 
+    def test_k_one_best_rejected_before_feature_collection(self):
+        # features: best requires k >= 2 (silhouette criterion); reject
+        # before paying the N-forward feature-collection replay. No model
+        # forward may run for the doomed config.
+        inputs = _clustered_inputs([4])
+        model = _TwoLinearModel()
+        forwards: list[Any] = []
+        original_forward = _TwoLinearModel.forward
+
+        def counting_forward(self, *args, **kwargs):
+            forwards.append(args)
+            return original_forward(self, *args, **kwargs)
+
+        with mock.patch.object(_TwoLinearModel, "forward", counting_forward):
+            with self.assertRaises(ValueError) as cm:
+                resolve_compressed_replay(
+                    model,
+                    inputs,
+                    parse_compression_config({"n_clusters": 1, "seed": 0}),
+                )
+        self.assertIn("at least 2", str(cm.exception))
+        self.assertIn("silhouette", str(cm.exception))
+        self.assertEqual(forwards, [])
+
+    def test_k_one_best_single_layer_bypass_still_works(self):
+        # k=1 stays valid for best when a single candidate layer is
+        # captured: the silhouette cannot affect the layer choice.
+        inputs = _clustered_inputs([4])
+        spec = parse_compression_config(
+            {"n_clusters": 1, "seed": 0, "layers": ["m.0"]}
+        )
+        replay = resolve_compressed_replay(_TwoLinearModel(), inputs, spec)
+        assert replay is not None
+        self.assertEqual(replay.sample_weights, [4.0])
+
+    def test_k_one_concat_selects_single_representative(self):
+        # features: concat has no silhouette, so k=1 is valid there.
+        inputs = _clustered_inputs([4])
+        spec = parse_compression_config(
+            {"n_clusters": 1, "seed": 0, "features": "concat"}
+        )
+        replay = resolve_compressed_replay(torch.nn.Linear(16, 8), inputs, spec)
+        assert replay is not None
+        self.assertEqual(len(replay.inputs), 1)
+        self.assertEqual(replay.sample_weights, [4.0])
+
+    def test_k_one_best_rejected_after_deferred_count_confirmation(self):
+        # Unreliable counts defer the no-op decision, so the k>=2 rejection
+        # runs after feature collection with the actual captured-layer
+        # count (multi-layer model, mapping-style entries).
+        inputs = [{"x": t} for t in _clustered_inputs([2, 2])]
+        with self.assertRaises(ValueError) as cm:
+            resolve_compressed_replay(
+                _TwoLinearModel(),
+                inputs,
+                parse_compression_config({"n_clusters": 1, "seed": 0}),
+            )
+        self.assertIn("at least 2", str(cm.exception))
+
     def test_concat_features_mode(self):
         model = _TwoLinearModel()
         inputs = _clustered_inputs([4, 4])

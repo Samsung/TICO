@@ -60,6 +60,7 @@ from tico.quantization.algorithm.compression import (
     select_representatives,
     SelectionResult,
 )
+from tico.quantization.algorithm.gptq.utils import find_layers
 
 _COMPRESSION_KEYS = (
     "n_clusters",
@@ -346,6 +347,28 @@ def _split_entry_per_row(entry: Any, batch: int, *, index: int) -> list[Any]:
     )
 
 
+def _reject_k_one_best(spec: CompressionSpec, candidates: int) -> None:
+    """Reject ``n_clusters: 1`` for ``features: best`` with several layers.
+
+    ``features: best`` requires ``k >= 2`` for the silhouette criterion.
+    ``k = 1`` stays valid for ``features: concat`` (no silhouette) and for
+    ``features: best`` when a single candidate layer is captured (the
+    silhouette cannot affect that layer choice, so the representatives are
+    selected directly).
+    """
+    if spec.features != "best" or spec.n_clusters >= 2:
+        return
+    if candidates == 1:
+        return
+    raise ValueError(
+        "gptq.compression.n_clusters must be at least 2 with "
+        f"features: best (the silhouette criterion); got {spec.n_clusters}. "
+        "Use features: concat for a single representative, or capture a "
+        "single candidate layer to bypass the best-layer scan with "
+        "n_clusters: 1."
+    )
+
+
 def resolve_compressed_replay(
     model: torch.nn.Module,
     calibration_inputs: Sequence[Any],
@@ -395,6 +418,18 @@ def resolve_compressed_replay(
         )
         return None
 
+    # features: best needs k >= 2 for the silhouette criterion; reject
+    # before paying the N-forward feature collection whenever compression
+    # will actually run (the no-op paths above already returned). The
+    # candidate count mirrors the collector's layer resolution.
+    if counts_reliable:
+        _reject_k_one_best(
+            spec,
+            len(spec.layers)
+            if spec.layers is not None
+            else len(find_layers(model, layers=[torch.nn.Linear])),
+        )
+
     print(
         f"[GPTQ] Collecting activation features for calibration-set "
         f"compression (k={spec.n_clusters}, n={n_samples}) …"
@@ -430,6 +465,9 @@ def resolve_compressed_replay(
             "compress. Running the full calibration set without sample weights."
         )
         return None
+    # Deferred-count backstop: the unreliable counts were confirmed, so
+    # compression will run with the actual captured-layer count.
+    _reject_k_one_best(spec, len(features))
 
     if spec.features == "concat":
         matrix = concatenate_layer_features(features)
