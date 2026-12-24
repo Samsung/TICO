@@ -97,6 +97,9 @@ class _ReplayAdapter:
     """Adapter fake that replays calibration inputs like the llama adapter."""
 
     family = "llama"
+    # One model() call per entry, in order: the capability the compression
+    # stage requires (mirrors LlamaAdapter).
+    preserves_calibration_replay = True
 
     def __init__(self):
         self.forwarded: tuple[Any, ...] | None = None
@@ -108,6 +111,30 @@ class _ReplayAdapter:
         model.eval()
         with torch.no_grad():
             for inp in calibration_inputs:
+                model(inp)
+
+
+class _MergingReplayAdapter(_ReplayAdapter):
+    """Declares the replay capability but merges entries pairwise.
+
+    The reviewer's repro: the compression set is delivered one representative
+    per entry, but the adapter combines two entries into one forward while
+    preserving their order. Count validation must reject it.
+    """
+
+    def forward_calibration(self, ctx, model, calibration_inputs, *, desc):
+        self.forwarded = (ctx, model, calibration_inputs, desc)
+        merged = [
+            (
+                torch.cat([calibration_inputs[i], calibration_inputs[i + 1]])
+                if i + 1 < len(calibration_inputs)
+                else calibration_inputs[i]
+            )
+            for i in range(0, len(calibration_inputs), 2)
+        ]
+        model.eval()
+        with torch.no_grad():
+            for inp in merged:
                 model(inp)
 
 
@@ -774,6 +801,76 @@ class TestGPTQStageCompression(unittest.TestCase):
                 )
         self.assertIn("sample_weights", str(cm.exception))
         self.assertIsNone(adapter.forwarded)
+
+    def test_unflagged_adapter_rejects_compression_before_replay(self):
+        # The replay contract is opt-in per adapter: an adapter that does not
+        # declare `preserves_calibration_replay` (e.g. one that merges,
+        # splits or reorders entries) is rejected before the feature
+        # collection and any replay.
+        class _UnflaggedAdapter(_ReplayAdapter):
+            preserves_calibration_replay = False
+
+        torch.manual_seed(123)
+        adapter = _UnflaggedAdapter()
+        ctx = RecipeContext(
+            cfg={},
+            adapter=adapter,
+            model=_TwoLinearModel().eval(),
+            calibration_inputs=_clustered_inputs([4, 4]),
+        )
+        with mock.patch.object(gptq_mod, "resolve_compressed_replay") as resolve_mock:
+            with self.assertRaises(ValueError) as cm:
+                with (
+                    contextlib.redirect_stdout(io.StringIO()),
+                    _stub_adapters_module(),
+                ):
+                    GPTQStage().run(
+                        ctx,
+                        {
+                            "name": "gptq",
+                            "show_progress": False,
+                            "compression": {"n_clusters": 2, "seed": 0},
+                        },
+                    )
+        resolve_mock.assert_not_called()
+        self.assertIn("preserves_calibration_replay", str(cm.exception))
+        self.assertIsNone(adapter.forwarded)
+
+    def test_merged_batches_rejected_by_captured_count_check(self):
+        # The reviewer's repro: an adapter that declares the capability but
+        # combines two representatives into one forward. Count validation
+        # alone cannot detect reordering, but it must catch merged batches:
+        # the merged batch would receive only the first scalar weight across
+        # all of its rows (GPTQ.add_batch scales the whole batch input by
+        # sqrt(w)), biasing the Hessian (5*(1^2+10^2) instead of
+        # 5*1^2+3*10^2).
+        torch.manual_seed(123)
+        adapter = _MergingReplayAdapter()
+        ctx = RecipeContext(
+            cfg={},
+            adapter=adapter,
+            model=_TwoLinearModel().eval(),
+            calibration_inputs=_clustered_inputs([5, 3]),
+        )
+        with self.assertRaises(ValueError) as cm:
+            with (
+                contextlib.redirect_stdout(io.StringIO()),
+                _stub_adapters_module(),
+            ):
+                GPTQStage().run(
+                    ctx,
+                    {
+                        "name": "gptq",
+                        "show_progress": False,
+                        "compression": {"n_clusters": 2, "seed": 0},
+                    },
+                )
+        # The failure happens after the replay (the adapter ran) but before
+        # any GPTQ weight update: the batch counts disagree.
+        assert adapter.forwarded is not None
+        self.assertEqual(len(adapter.forwarded[2]), 2)
+        self.assertIn("captured", str(cm.exception))
+        self.assertIn("representative", str(cm.exception))
 
     def test_dropper_config_skips_feature_collection_replay(self):
         # A doomed config must fail before paying the N-forward

@@ -32,9 +32,13 @@ Audit decisions (T11b, recorded here and in the owning docs):
   per-batch scalars (the raw cluster sizes). ``GPTQ.add_batch`` scales the
   whole batch input by ``sqrt(w)`` before the outer product, so a replay
   batch mixing representatives would misattribute their cluster masses;
-  per-representative forwards are exactly faithful, and the length of
-  ``sample_weights`` equals the number of delivered batches (checked again
-  by ``GPTQQuantizer._resolve_sample_weights``).
+  per-representative forwards are exactly faithful. The contract is enforced
+  by the stage, not assumed: the adapter must declare the
+  ``preserves_calibration_replay`` capability (one forward per entry, in
+  order) and the stage verifies after the replay that the captured batch
+  count equals the number of representatives (checked again by
+  ``GPTQQuantizer._resolve_sample_weights`` for the
+  fewer-batches-than-weights direction).
 - Scale: the weights are the raw cluster sizes (``weights.sum() == N``),
   never normalized, so the weighted Hessian keeps the full-set scale that
   GPTQ damping (``percdamp * mean(diag(H))``) expects.

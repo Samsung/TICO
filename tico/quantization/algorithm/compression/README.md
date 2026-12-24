@@ -92,7 +92,12 @@ sizes in ascending calibration order, and batched calibration entries are
 deterministically split into per-row samples first. This is exactly faithful
 (`GPTQ.add_batch` scales the whole batch input by `sqrt(w)`, so a replay
 batch mixing representatives would misattribute their cluster masses) and
-k ≪ N keeps it cheaper than the full-set replay it replaces. The stage's
+k ≪ N keeps it cheaper than the full-set replay it replaces. The replay
+contract is enforced, not assumed: the stage requires the adapter's
+`preserves_calibration_replay` capability (one forward per entry, in order;
+see `recipes/adapters/README.md`) and verifies after the replay that the
+captured batch count equals the representative count, which rejects adapters
+that merge or split the entries. The stage's
 optional `scan_samples` config key caps the `best`-mode silhouette scan:
 the layer choice runs on a deterministic evenly spaced row subsample and the
 winner's selection is recomputed on the full matrix, so the returned
