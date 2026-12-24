@@ -24,6 +24,7 @@ from tico.quantization.evaluation.vqav2_records import (
     GROUPS,
     id_key,
     Row,
+    source_key,
     summarize,
 )
 
@@ -58,8 +59,17 @@ def _validate_pair(a: Rows, b: Rows, pa: Row, pb: Row) -> None:
         other = pb.get(field)
         if field == "config" and value is None and other is None:
             continue
-        if not isinstance(value, str) or not value.strip() or value != other:
-            raise ValueError(f"Incompatible {field}: A={value!r}, B={other!r}.")
+        if (
+            not isinstance(value, str)
+            or not value.strip()
+            or not isinstance(other, str)
+            or not other.strip()
+            or source_key(field, value) != source_key(field, other)
+        ):
+            raise ValueError(
+                f"Incompatible {field}: A={value!r} (question_id={next(iter(a))}), "
+                f"B={other!r} (question_id={next(iter(b))})."
+            )
     if a.keys() != b.keys():
         raise ValueError(
             f"Unmatched question_id values: A only={sorted(a.keys() - b.keys())[:5]}, "
@@ -67,7 +77,9 @@ def _validate_pair(a: Rows, b: Rows, pa: Row, pb: Row) -> None:
         )
     for key, left in a.items():
         right = b[key]
-        for field in ("question", "image_id", "answer_type"):
+        if id_key(left["image_id"]) != id_key(right["image_id"]):
+            raise ValueError(f"Mismatched image_id for question_id={key}.")
+        for field in ("question", "answer_type"):
             if left.get(field) != right.get(field):
                 raise ValueError(f"Mismatched {field} for question_id={key}.")
         if Counter(left["answers"]) != Counter(right["answers"]):

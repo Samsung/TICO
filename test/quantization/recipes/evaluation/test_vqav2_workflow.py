@@ -417,6 +417,171 @@ class Vqav2WorkflowTest(unittest.TestCase):
                 stdout.getvalue(), f"VQA evaluation\n{task}: EM=1.0000  (n=1)\n"
             )
 
+    def test_official_annotation_split_and_import_options(self):
+        path = self.root / "answers.json"
+        labels = self.root / "official.json"
+        path.write_text(json.dumps([{"question_id": 1, "answer": "yes"}]))
+        annotation = {"question_id": 1, "answers": ["yes"] * 10}
+        official = {
+            "data_type": "mscoco",
+            "data_subtype": "train2014",
+            "annotations": [annotation],
+        }
+        labels.write_text(json.dumps(official))
+        args = ("rescore", path, "--annotations", labels, "--dataset", "VQAv2")
+        for split in ("train2014", "train"):
+            with self.subTest(split=split):
+                result = _cli(*args, "--split", split)
+                self.assertEqual(result["overall"]["vqa_accuracy"], 1.0)
+                self.assertEqual(result["protocol"]["dataset"], "VQAv2")
+                self.assertEqual(result["protocol"]["split"], "train2014")
+        with self.assertRaisesRegex(
+            ValueError, "split.*official.json.*train2014.*val2014"
+        ):
+            _cli(*args, "--split", "val2014")
+        annotation["protocol"] = {"split": "validation"}
+        labels.write_text(json.dumps(official))
+        with self.assertRaisesRegex(
+            ValueError, "split.*question_id=1.*train2014.*validation"
+        ):
+            _cli(*args)
+
+    def test_annotation_protocol_only_supplies_matching_source_fields(self):
+        path = self.root / "answers.jsonl"
+        labels = self.root / "labels.jsonl"
+        prediction = {
+            "question_id": 1,
+            "prediction": "yes",
+            "protocol": {"split": "validation"},
+        }
+        path.write_text(json.dumps(prediction) + "\n")
+        source = {"dataset": "VQAv2", "config": "full", "split": "val2014"}
+        label = {"question_id": 1, "answers": ["yes"] * 10}
+        labels.write_text(
+            json.dumps(
+                dict(label, protocol=dict(source, model="other", profile="gt_legacy"))
+            )
+            + "\n"
+            + json.dumps(dict(label, question_id=2, protocol={"split": "train"}))
+        )
+        args = ("rescore", path, "--annotations", labels)
+        protocol = _cli(*args, "--split", "val2014")["protocol"]
+        self.assertEqual(protocol["split"], "validation")
+        self.assertEqual(protocol["dataset"], "VQAv2")
+        self.assertEqual(protocol["config"], "full")
+        self.assertEqual(protocol["profile"], "lmms_v1")
+        self.assertNotIn("model", protocol)
+        for field, value in (("dataset", "different"), ("config", "small")):
+            with (
+                self.subTest(field=field),
+                self.assertRaisesRegex(
+                    ValueError, f"{field}.*question_id=1.*{value}.*{source[field]}"
+                ),
+            ):
+                _cli(*args, "--" + field, value)
+        labels.write_text(json.dumps(label))
+        supplemented = _cli(*args, "--dataset", "VQAv2", "--config", "full")
+        self.assertEqual(supplemented["protocol"], protocol)
+
+    def test_second_run_source_checked_before_judge_with_one_annotation_read(self):
+        a, b = self.root / "a.jsonl", self.root / "b.jsonl"
+        labels = self.root / "labels.jsonl"
+        label = {
+            "question_id": 1,
+            "answers": ["yes"] * 10,
+            "protocol": {"split": "train"},
+        }
+        labels.write_text(json.dumps(label))
+        a.write_text(json.dumps({"question_id": 1, "answer": "yes"}))
+        b.write_text(
+            json.dumps(
+                {"question_id": 1, "answer": "no", "protocol": {"split": "val2014"}}
+            )
+        )
+        out = self.root / "comparison"
+        with (
+            patch(
+                "tico.quantization.evaluation.vqav2_records.read_jsonl",
+                wraps=read_jsonl,
+            ) as read,
+            patch("tico.quantization.evaluation.vqav2_judge.Judge") as judge,
+            self.assertRaisesRegex(ValueError, "split.*question_id=1.*train.*val2014"),
+        ):
+            _cli(
+                "compare",
+                a,
+                b,
+                "--annotations",
+                labels,
+                "--verdicts",
+                self.root / "unused",
+                "--output-dir",
+                out,
+            )
+        self.assertEqual(
+            [call.args[0] for call in read.call_args_list].count(labels), 1
+        )
+        judge.assert_not_called()
+        self.assertFalse(out.exists())
+
+    def test_late_annotation_conflict_blocks_publication_and_judge(self):
+        path = self.root / "answers.jsonl"
+        labels = self.root / "labels.jsonl"
+        with path.open("w") as predictions, labels.open("w") as annotations:
+            for qid, split in ((1, "validation"), (2, "train2014")):
+                row = {"question_id": qid, "protocol": {"split": "validation"}}
+                print(json.dumps(dict(row, prediction="yes")), file=predictions)
+                label = dict(row, answers=["yes"] * 10, protocol={"split": split})
+                print(json.dumps(label), file=annotations)
+        for command in ("rescore", "judge"):
+            out = self.root / command
+            options = ["--verdicts", self.root / "unused"] if command == "judge" else []
+            with (
+                self.subTest(command=command),
+                patch("tico.quantization.evaluation.vqav2_judge.Judge") as judge,
+                self.assertRaisesRegex(
+                    ValueError, "split.*question_id=2.*validation.*train2014"
+                ),
+            ):
+                _cli(
+                    command,
+                    path,
+                    "--annotations",
+                    labels,
+                    "--output-dir",
+                    out,
+                    *options,
+                )
+            judge.assert_not_called()
+            self.assertFalse(list(out.glob("*")))
+
+    def test_join_image_ids_use_comparison_keys_only(self):
+        path = self.root / "answers.json"
+        labels = self.root / "labels.json"
+        for image_id, annotated in (
+            (17, "17"),
+            ("17", 17),
+            (17, "18"),
+            (17, "017"),
+            (1, True),
+            (17, ""),
+        ):
+            with self.subTest(image_id=image_id, annotated=annotated):
+                row = {"question_id": 1, "image_id": image_id, "answer": "yes"}
+                label = {
+                    "question_id": "1",
+                    "image_id": annotated,
+                    "answers": ["yes"] * 10,
+                }
+                path.write_text(json.dumps([row]))
+                labels.write_text(json.dumps([label]))
+                if annotated in (17, "17"):
+                    result = load_predictions(path, annotations=labels)["1"]
+                    self.assertEqual(result["image_id"], image_id)
+                else:
+                    with self.assertRaisesRegex(ValueError, "image_id.*question_id=1"):
+                        load_predictions(path, annotations=labels)
+
     def test_import_join_and_recompute(self):
         path = self.root / "answers.json"
         labels = self.root / "labels.json"

@@ -189,6 +189,51 @@ class TestVQAv2Compare(unittest.TestCase):
         self.assertEqual(result["protocol_differences"], ["generation", "prompt"])
         self.assertNotIn("semantic_accuracy", result["overall"]["delta"])
 
+    def _set_splits(self, left: str, right: str) -> None:
+        for row in self.a.values():
+            row["protocol"]["split"] = left
+        for row in self.b.values():
+            row["protocol"]["split"] = right
+
+    def test_known_split_aliases_preserve_both_protocols(self):
+        for left, right in (("validation", "val2014"), ("train2014", "train")):
+            with self.subTest(left=left, right=right):
+                self._set_splits(left, right)
+                result = compare(self.a, self.b)
+                self.assertEqual(result["a_protocol"]["split"], left)
+                self.assertEqual(result["b_protocol"]["split"], right)
+                self.assertEqual(result["protocol_differences"], ["split"])
+
+    def test_split_conflicts_before_judging(self):
+        for left, right in (
+            ("train2014", "val2014"),
+            ("train", "train2017"),
+            ("custom2014", "custom"),
+        ):
+            with self.subTest(left=left, right=right):
+                self._set_splits(left, right)
+                with self.assertRaisesRegex(ValueError, f"split.*{left!r}.*{right!r}"):
+                    compare(self.a, self.b, judge=self.judge)
+        self.assertEqual(self.judge.calls, [])
+
+    def test_image_id_keys_preserve_original_types(self):
+        self.a["5"]["image_id"] = 17
+        self.b["5"]["image_id"] = "17"
+        result = compare(self.a, self.b, judge=self.judge)
+        self.assertEqual(result["overall"]["delta"]["semantic_accuracy"], 0.6)
+        self.assertEqual(self.judge.calls.count((5, "cat")), 1)
+        self.assertEqual(self.a["5"]["image_id"], 17)
+        self.assertEqual(self.b["5"]["image_id"], "17")
+
+    def test_invalid_or_different_image_ids_before_judging(self):
+        self.a["5"]["image_id"] = 17
+        for image_id in ("18", "017", True, "", " "):
+            with self.subTest(image_id=image_id):
+                self.b["5"]["image_id"] = image_id
+                with self.assertRaisesRegex(ValueError, "image_id.*question_id=5"):
+                    compare(self.a, self.b, judge=self.judge)
+        self.assertEqual(self.judge.calls, [])
+
     def test_strict_validation_before_any_judgment(self):
         for field, value in (
             ("question", "Q"),

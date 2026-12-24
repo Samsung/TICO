@@ -22,8 +22,10 @@ from unittest.mock import patch
 import torch
 from PIL import Image
 
+from tico.quantization.evaluation.vqav2_compare import compare
 from tico.quantization.evaluation.vqav2_judge import Judge, judgment_record
-from tico.quantization.evaluation.vqav2_records import Row
+from tico.quantization.evaluation.vqav2_records import Row, score_row
+from tico.quantization.evaluation.vqav2_score import DEFAULT_PROFILE
 
 
 class TestVQAv2Judge(unittest.TestCase):
@@ -121,6 +123,69 @@ class TestVQAv2Judge(unittest.TestCase):
         self.assertEqual(retried["status"], "inference_error")
         self.assertIsNone(retried["verdict"])
         self.assertEqual(model_loader.call_count, 3)
+
+    @patch.object(Judge, "_load_model")
+    @patch("tico.quantization.evaluation.vlm_eval_utils.generate_image_only_answer")
+    def test_duplicate_local_keys_invalidate_paired_delta(self, generate, _load):
+        protocol = {
+            "dataset": "fixture",
+            "split": "validation",
+            "profile": DEFAULT_PROFILE,
+        }
+        a = {"1": score_row(self.row, "blue", protocol)}
+        b = {"1": score_row(self.row, "green", protocol)}
+        valid = '{"verdict":"ambiguous","reason":"Unclear."}'
+        for side, invalid in [
+            ("a", '{"verdict":"incorrect","reason":"Wrong.","verdict":"correct"}'),
+            ("b", '{"verdict":"correct","reason":"Blue.","reason":"Blue."}'),
+        ]:
+            with self.subTest(side=side):
+                generate.side_effect = (
+                    [invalid, valid] if side == "a" else [valid, invalid]
+                )
+                emitted: list[Row] = []
+                result = compare(a, b, judge=Judge(**self.local), emit=emitted.append)
+                failed = emitted[0 if side == "a" else 1]
+                self.assertEqual(failed["status"], "parse_error")
+                self.assertIsNone(failed["verdict"])
+                for group in (result["overall"], result["by_type"]["unknown"]):
+                    self.assertEqual(group[side]["valid"], 0)
+                    self.assertEqual(group[side]["correct"], 0)
+                    self.assertEqual(group[side]["incorrect"], 0)
+                    self.assertEqual(group["b" if side == "a" else "a"]["ambiguous"], 1)
+                    self.assertEqual(group["semantic_pairs"]["failed"], 1)
+                    self.assertIsNone(group["delta"]["semantic_accuracy"])
+
+    def test_external_duplicate_keys_report_location_without_values(self):
+        protocol = {
+            **self.protocol,
+            "generation": {"do_sample": False, "revision": "1"},
+        }
+        first = judgment_record(self.row, protocol, "correct", "Blue.")
+        other = {**self.row, "prediction": "green"}
+        second = judgment_record(other, protocol, "incorrect", "Private explanation.")
+        path = self.write("reviews", first, second)
+        # A shared key in distinct objects is valid.
+        self.assertEqual(Judge(verdicts=path).judge(other), second)
+        for key, value in [
+            ("verdict", "correct"),
+            ("reason", "Private duplicate."),
+            ("do_sample", False),
+        ]:
+            with self.subTest(key=key):
+                field = f'"{key}":'
+                bad_line = json.dumps(second).replace(
+                    field, f"{field} {json.dumps(value)}, {field}"
+                )
+                path.write_text(
+                    json.dumps(first) + "\n" + bad_line + "\n", encoding="utf-8"
+                )
+                with self.assertRaisesRegex(
+                    ValueError, rf"reviews\.jsonl:2: Duplicate JSON key '{key}'"
+                ) as caught:
+                    Judge(verdicts=path)
+                self.assertNotIn("Private explanation.", str(caught.exception))
+                self.assertNotIn("Private duplicate.", str(caught.exception))
 
     def test_manifest_validated_before_inference(self):
         cases: list[tuple[Row, str]] = [

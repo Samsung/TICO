@@ -20,6 +20,7 @@ from pathlib import Path
 
 from tico.quantization.evaluation.vqav2_compare import compare, judge_run
 from tico.quantization.evaluation.vqav2_records import (
+    Annotations,
     iter_predictions,
     load_predictions,
     output_run,
@@ -91,7 +92,10 @@ def main(argv: list[str] | None = None) -> None:
             iter_predictions(args.a, **sources), args.output_dir
         )
     else:
+        if args.annotations is not None:
+            sources["annotations"] = Annotations(args.annotations)
         a = load_predictions(args.a, **sources)
+        b = load_predictions(args.b, **sources) if args.command == "compare" else None
         judge = None
         if args.judge_model or args.verdicts:
             from tico.quantization.evaluation.vqav2_judge import Judge
@@ -111,11 +115,10 @@ def main(argv: list[str] | None = None) -> None:
             emit,
             summary,
         ):
-            if args.command == "judge":
+            if b is None:
                 assert judge is not None
                 summary.update(judge_run(a, judge=judge, emit=emit))
             else:
-                b = load_predictions(args.b, **sources)
                 summary.update(compare(a, b, judge=judge, scope=args.scope, emit=emit))
     print(json.dumps(summary, ensure_ascii=False, indent=2, allow_nan=False))
 

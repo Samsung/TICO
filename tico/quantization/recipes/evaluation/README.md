@@ -231,8 +231,10 @@ stream the samples. Comparison indexes the two files by question ID in memory.
 
 Read `overall` and `by_type` in the summary or in
 `ctx.artifacts["vqa_results"]["vqav2"]`. Each group reports count, mean
-metrics, whitespace-delimited word count and observed token count. A final
-EOS at the cap counts toward `reached_max_new_tokens_rate` and contributes
+metrics, whitespace-delimited word count and observed token count. Diagnostics
+read EOS IDs from the model running `generate`, including the model inside
+`PTQWrapper`, and count through the first EOS. A final EOS at the cap
+counts toward `reached_max_new_tokens_rate` and contributes
 zero to `length_limited_rate`. Unknown stop conditions are omitted from the
 latter. Each diagnostic's `_count` is its denominator. Missing types use
 `unknown` alongside `yes/no`, `number` and `other`. Empty groups have null means.
@@ -272,25 +274,36 @@ python - <<'PY'
 import json
 from pathlib import Path
 
-def read_array(name, key):
-    return json.loads(Path(name).read_text(encoding="utf-8"))[key]
+from tico.quantization.evaluation.vqav2_records import id_key
 
-questions = read_array("v2_OpenEnded_mscoco_val2014_questions.json", "questions")
-by_id = {q["question_id"]: q for q in questions}
+def read_file(name):
+    return json.loads(Path(name).read_text(encoding="utf-8"))
+
+questions = read_file("v2_OpenEnded_mscoco_val2014_questions.json")["questions"]
+by_id = {id_key(q["question_id"]): q for q in questions}
 assert len(by_id) == len(questions)
+labels = read_file("v2_mscoco_val2014_annotations.json")
+source = {"split": labels["data_subtype"]}
 with open("labels.jsonl", "x", encoding="utf-8") as dst:
-    for ann in read_array("v2_mscoco_val2014_annotations.json", "annotations"):
-        q = by_id[ann["question_id"]]
-        assert q["image_id"] == ann["image_id"]
-        print(json.dumps(dict(ann, question=q["question"])), file=dst)
+    for ann in labels["annotations"]:
+        q = by_id[id_key(ann["question_id"])]
+        assert id_key(q["image_id"], "image_id") == id_key(ann["image_id"], "image_id")
+        print(json.dumps(dict(ann, question=q["question"], protocol=source)), file=dst)
 PY
 python -m tico.quantization.examples.vqav2 rescore predictions.json \
   --annotations labels.jsonl --dataset VQAv2 --split val2014 --output-dir out/imported
 ```
 
-Use the true dataset, split and `--config` (if applicable) for each import.
-Only supply fields you know. Missing images, labels, IDs, generation details
-and diagnostics cannot be reconstructed from aggregate scores or logs without
+Use `--dataset`, `--config` and `--split` to supply known missing fields.
+Each import checks these values against the prediction protocol, the official
+annotation file's `data_subtype` (split) and each matched annotation's source
+fields. The official `data_type` identifies the image collection. Imports and
+comparisons accept `train` and `train2014` as aliases, and likewise
+`validation` and `val2014`. Reports retain the recorded prediction split.
+Conflicting sources stop the run before judging or publishing results.
+
+Missing images, labels, IDs, generation details and diagnostics
+cannot be reconstructed from aggregate scores or logs without
 IDs. Raw annotations suffice for rescoring. Paired comparison and review also
 need question text and image IDs. Keep credentials out of all input metadata.
 
@@ -315,6 +328,9 @@ python -m "$vqa" compare "$a" "$q" --scope different_predictions "${judge[@]}" \
 `compare` without Judge options computes both lexical metrics for every
 question. It requires matching dataset, config, split, scoring profile,
 question IDs, questions, image IDs, answer types and answer frequencies.
+Annotation joins and paired comparisons match integer IDs to their exact
+string representation. For example, `17` matches `"17"` and differs from
+`"017"`. Saved predictions retain the original ID types.
 Input order can differ. It reports both protocols and `protocol_differences`.
 Review prompt, generation, model and processor differences before interpreting
 a change. `em_pairs` and `semantic_pairs` give both correct, A only, B only

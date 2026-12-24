@@ -31,6 +31,29 @@ Row = dict[str, Any]
 GROUPS = ("yes/no", "number", "other", "unknown")
 SCHEMA_VERSION = 1
 EM_VERSION = "tico_v1"
+_SPLIT_ALIASES = {"train2014": "train", "val2014": "validation"}
+
+
+def source_key(field: str, value: str) -> str:
+    """Compare known VQAv2 split aliases without rewriting the recorded names."""
+    return _SPLIT_ALIASES.get(value, value) if field == "split" else value
+
+
+def _merge_source(source: Row, other: Row, location: str) -> None:
+    """Fill missing source fields and reject contradictory evidence."""
+    for field in ("dataset", "config", "split"):
+        value = other.get(field)
+        if value is None:
+            continue
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError(f"Invalid {field} at {location}")
+        previous = source.get(field)
+        if previous is None:
+            source[field] = value
+        elif source_key(field, previous) != source_key(field, value):
+            raise ValueError(
+                f"Conflicting {field} at {location}: {previous!r} vs {value!r}"
+            )
 
 
 def validate_public_metadata(value: Any) -> None:
@@ -159,28 +182,49 @@ def summarize(rows: Iterable[Row]) -> Row:
     }
 
 
+def parse_json(text: str, *, location: str | None = None) -> Any:
+    """Reject duplicate keys in each object before decoding discards them."""
+
+    def unique_object(pairs: list[tuple[str, Any]]) -> Row:
+        obj: Row = {}
+        for key, value in pairs:
+            if key in obj:
+                raise ValueError(f"Duplicate JSON key {key!r}")
+            obj[key] = value
+        return obj
+
+    try:
+        return json.loads(text, object_pairs_hook=unique_object)
+    except ValueError as exc:
+        if location is None:
+            raise
+        raise ValueError(f"{location}: {exc}") from None
+
+
 def read_jsonl(path: Path) -> Iterator[Row]:
     if path.name.endswith(".partial"):
         raise ValueError(f"Refusing incomplete run: {path}")
     with path.open(encoding="utf-8") as src:
         for number, line in enumerate(src, 1):
             if line.strip():
-                row = json.loads(line)
+                row = parse_json(line, location=f"{path}:{number}")
                 if not isinstance(row, dict):
                     raise ValueError(f"Expected object at {path}:{number}")
                 yield row
 
 
-def _read_rows(path: Path) -> Iterator[Row]:
+def _read_rows(path: Path) -> tuple[Iterator[Row], Row]:
     if path.suffix != ".json":
-        yield from read_jsonl(path)
-        return
-    data = json.loads(path.read_text(encoding="utf-8"))
+        return read_jsonl(path), {}
+    data = parse_json(path.read_text(encoding="utf-8"), location=str(path))
+    source = {}
     if isinstance(data, dict):
+        # The official data_type names the image collection, not the VQA dataset.
+        source["split"] = data.get("data_subtype")
         data = data.get("annotations")
     if not isinstance(data, list) or not all(isinstance(x, dict) for x in data):
         raise ValueError(f"Expected a JSON list or annotations array in {path}")
-    yield from data
+    return iter(data), source
 
 
 def _index(rows: Iterable[Row]) -> dict[str, Row]:
@@ -195,12 +239,25 @@ def _index(rows: Iterable[Row]) -> dict[str, Row]:
     return index
 
 
-def _annotate(row: Row, annotations: dict[str, Row]) -> Row:
+class Annotations:
+    """Index the labels once, even when joining two runs for comparison."""
+
+    def __init__(self, path: Path):
+        self.path = path
+        rows, self.source = _read_rows(path)
+        self.rows = _index(rows)
+
+
+def _annotate(row: Row, annotations: dict[str, Row], source: Row) -> Row:
     key = id_key(row.get("question_id"))
     if key not in annotations:
         raise ValueError(f"No annotation for question_id={key}")
     result = row.copy()
     annotation = annotations[key]
+    protocol = annotation.get("protocol", {})
+    if not isinstance(protocol, dict):
+        raise ValueError(f"Invalid annotation protocol for question_id={key}")
+    _merge_source(source, protocol, f"question_id={key}")
     for field in ("question", "image_id", "answers", "answer_type", "question_type"):
         if annotation.get(field) is None:
             continue
@@ -209,6 +266,9 @@ def _annotate(row: Row, annotations: dict[str, Row]) -> Row:
                 same = Counter(extract_answers(row[field], key)) == Counter(
                     extract_answers(annotation[field], key)
                 )
+            elif field == "image_id":
+                name = f"image_id for question_id={key}"
+                same = id_key(row[field], name) == id_key(annotation[field], name)
             else:
                 same = row[field] == annotation[field]
             if not same:
@@ -219,15 +279,13 @@ def _annotate(row: Row, annotations: dict[str, Row]) -> Row:
 
 
 def _effective_protocol(original: Row, source: Row, profile: str | None) -> Row:
-    """Keep provenance on rescoring and prohibit relabeling an existing source."""
+    """Keep the original spelling of each validated source field on rescoring."""
     validate_public_metadata(original)
     if original.get("schema_version", SCHEMA_VERSION) != SCHEMA_VERSION:
         raise ValueError("Unsupported VQAv2 prediction schema")
     effective = {"schema_version": SCHEMA_VERSION, "selection": "imported", **original}
     for field, value in source.items():
-        if value is not None:
-            if effective.get(field) not in (None, value):
-                raise ValueError(f"Conflicting {field} in VQAv2 protocol")
+        if effective.get(field) is None:
             effective[field] = value
     previous = original.get("profile")
     if previous and profile and profile != previous:
@@ -242,18 +300,26 @@ def _effective_protocol(original: Row, source: Row, profile: str | None) -> Row:
 def iter_predictions(
     path: Path,
     *,
-    annotations: Path | None = None,
+    annotations: Path | Annotations | None = None,
     profile: str | None = None,
     dataset: str | None = None,
     config: str | None = None,
     split: str | None = None,
 ) -> Iterator[Row]:
     """Stream native JSONL or join external predictions with local annotations."""
-    labels = _index(_read_rows(annotations)) if annotations else None
-    source = {"dataset": dataset, "config": config, "split": split}
+    predictions, header = _read_rows(path)
+    source: Row = {}
+    _merge_source(source, header, str(path))
+    if isinstance(annotations, Path):
+        annotations = Annotations(annotations)
+    if annotations is not None:
+        _merge_source(source, annotations.source, str(annotations.path))
+    options = {"dataset": dataset, "config": config, "split": split}
+    _merge_source(source, options, str(annotations.path if annotations else path))
     protocol = None
-    for raw in _read_rows(path):
-        row = _annotate(raw, labels) if labels is not None else raw
+    effective = None
+    for raw in predictions:
+        row = _annotate(raw, annotations.rows, source) if annotations else raw
         qid = id_key(row.get("question_id"))
         if (
             "prediction" in row
@@ -267,10 +333,14 @@ def iter_predictions(
         original = row.get("protocol", {})
         if not isinstance(original, dict):
             raise ValueError(f"Invalid VQAv2 protocol for question_id={qid}")
-        if protocol is None:
-            protocol = original
+        _merge_source(source, original, f"question_id={qid}")
+        # Use a stable spelling for the uniformity check, keeping the original
+        # prediction protocol for output. Already streamed rows cannot be relabeled.
+        signature = {**original, **source}
+        if effective is None:
+            protocol = signature
             effective = _effective_protocol(original, source, profile)
-        elif original != protocol:
+        elif signature != protocol:
             raise ValueError(f"Mixed protocols at question_id={qid}")
         diagnostics = row.get("diagnostics")
         if diagnostics is not None and not isinstance(diagnostics, dict):

@@ -87,6 +87,10 @@ and a SHA-256 fingerprint of the protocol and evidence. The fingerprint
 detects input changes. It cannot authenticate an external reviewer. Scores
 alone or a verdict without its original evidence cannot establish identity.
 
+Each JSON object must have unique keys, including nested objects and keys
+whose values agree. A duplicate in a local response produces `parse_error`.
+A duplicate in `--verdicts` stops the import and reports the file, line and key.
+
 Only `status="ok"` with a nonempty reason and `correct`, `incorrect` or
 `ambiguous` is valid. Missing or stale records and local parse or inference
 errors have a null verdict and reduce coverage. An ambiguous answer is a

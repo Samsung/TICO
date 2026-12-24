@@ -34,6 +34,8 @@ from tico.quantization.evaluation import (
     vlm_eval_utils as vlm,
     vlm_generation_utils as generation,
 )
+from tico.quantization.evaluation.vqav2_records import summarize
+from tico.quantization.wrapq.wrappers import ptq_wrapper
 
 
 class FakeTokenizer:
@@ -79,8 +81,9 @@ class FakeProcessor:
         }
 
 
-class FakeModel:
+class FakeModel(torch.nn.Module):
     def __init__(self, *, ids=(8, 9, 0), eos=(0,), structured=False):
+        super().__init__()
         self.generation_config = SimpleNamespace(eos_token_id=list(eos))
         self.ids = ids
         self.structured = structured
@@ -213,6 +216,64 @@ class TestVlmGenerationDiagnostics(unittest.TestCase):
         text = processor.messages[0]["content"][1]["text"]
         self.assertIn("Return ONLY the final answer with no extra words.", text)
         self.assertEqual(diagnostics["input_max_seq_len"], 112)
+
+    def test_vqa_stop_diagnostics_follow_ptq_generate_owner(self):
+        owner = FakeModel()
+        # An ordinary model may have an unrelated wrapped attribute.
+        owner.wrapped = FakeModel(eos=(1,))
+        with patch.object(ptq_wrapper, "lookup", return_value=lambda m, **kw: m):
+            quant = ptq_wrapper.PTQWrapper(owner)
+
+        def predict(model, qid, ids):
+            owner.ids = ids
+            sample = {
+                "question_id": qid,
+                "image_id": 17,
+                "image": object(),
+                "question": "Which option?",
+                "answers": ["C"] * 10,
+            }
+            rows = vlm.iter_vqa_predictions(
+                model,
+                FakeProcessor(),
+                [sample],
+                vlm.get_item_vqav2,
+                "cpu",
+                max_new_tokens=3,
+                temperature=0.0,
+                max_seq_len=None,
+                verbose=False,
+                vqav2_protocol={"profile": "lmms_v1", "prompt": "Answer."},
+            )
+            return next(iter(rows))
+
+        for model in (owner, quant):
+            with self.subTest(model=type(model).__name__):
+                owner.generation_config.eos_token_id = [0, 99]
+                final = predict(model, 1, [1, 1, 0])
+                limit = predict(model, 2, [1, 1, 1])
+                padded = predict(model, 3, [1, 99, 0])
+                for row, expected_ids, reached, eos in (
+                    (final, [1, 1, 0], True, True),
+                    (limit, [1, 1, 1], True, False),
+                    (padded, [1, 99], False, True),
+                ):
+                    diag = row["diagnostics"]
+                    self.assertEqual(diag["eos_token_ids"], [0, 99])
+                    self.assertEqual(diag["generated_token_ids"], expected_ids)
+                    self.assertEqual(diag["generated_tokens"], len(expected_ids))
+                    self.assertIs(diag["reached_max_new_tokens"], reached)
+                    self.assertIs(diag["eos_observed"], eos)
+                    self.assertEqual(diag["stop_reason"], "eos" if eos else "length")
+                    self.assertIs(diag["length_limited"], not eos)
+
+                owner.generation_config.eos_token_id = None
+                unknown = predict(model, 4, [1, 1, 0])
+                self.assertEqual(unknown["diagnostics"]["stop_reason"], "unknown")
+                self.assertIsNone(unknown["diagnostics"]["length_limited"])
+                metrics = summarize([final, limit, unknown])["overall"]
+                self.assertEqual(metrics["length_limited_rate"], 0.5)
+                self.assertEqual(metrics["length_limited_rate_count"], 2)
 
     def test_cot_instruction_is_not_overridden_by_vqa_instruction(self):
         _, processor, _ = self.run_image()

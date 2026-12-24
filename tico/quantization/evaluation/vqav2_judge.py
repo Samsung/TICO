@@ -24,6 +24,7 @@ from typing import Any
 
 from tico.quantization.evaluation.vqav2_records import (
     id_key,
+    parse_json,
     read_jsonl,
     Row,
     validate_public_metadata,
@@ -300,7 +301,7 @@ class Judge:
                 "reason": f"Judge inference failed ({type(exc).__name__}).",
             }
         try:
-            parsed = json.loads(raw)
+            parsed = parse_json(raw)
             if not isinstance(parsed, dict) or set(parsed) != {"verdict", "reason"}:
                 raise ValueError("Expected a verdict and a reason.")
             result = {"status": "ok", **parsed}
