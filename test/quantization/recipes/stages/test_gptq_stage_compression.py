@@ -872,6 +872,71 @@ class TestGPTQStageCompression(unittest.TestCase):
         self.assertIn("captured", str(cm.exception))
         self.assertIn("representative", str(cm.exception))
 
+    def test_explicit_sample_weights_rejected_before_feature_collection(self):
+        # The compressed replay overwrites sample_weights with the raw
+        # cluster sizes, so an explicit user-provided weighting (e.g. a
+        # per-dataset re-weighting like [1, 1, 0, 0]) would be silently
+        # replaced on the compressed path. Rejected before the N-forward
+        # feature collection.
+        torch.manual_seed(123)
+        adapter = _ReplayAdapter()
+        ctx = RecipeContext(
+            cfg={},
+            adapter=adapter,
+            model=_TwoLinearModel().eval(),
+            calibration_inputs=_clustered_inputs([2, 2]),
+        )
+        with mock.patch.object(gptq_mod, "resolve_compressed_replay") as resolve_mock:
+            with self.assertRaises(ValueError) as cm:
+                with (
+                    contextlib.redirect_stdout(io.StringIO()),
+                    _stub_adapters_module(),
+                ):
+                    GPTQStage().run(
+                        ctx,
+                        {
+                            "name": "gptq",
+                            "show_progress": False,
+                            "compression": {"n_clusters": 2, "seed": 0},
+                            "sample_weights": [1, 1, 0, 0],
+                        },
+                    )
+        resolve_mock.assert_not_called()
+        self.assertIn("sample_weights", str(cm.exception))
+        self.assertIsNone(adapter.forwarded)
+
+    def test_explicit_sample_weights_rejected_on_noop_path(self):
+        # The rejection must not depend on k vs N: even when n_clusters >= N
+        # would make compression a no-op that keeps the original weights,
+        # the combination is rejected up front so the effective objective
+        # does not silently flip between the no-op and compressed paths.
+        torch.manual_seed(123)
+        adapter = _ReplayAdapter()
+        ctx = RecipeContext(
+            cfg={},
+            adapter=adapter,
+            model=_TwoLinearModel().eval(),
+            calibration_inputs=_clustered_inputs([2, 2]),
+        )
+        with mock.patch.object(gptq_mod, "resolve_compressed_replay") as resolve_mock:
+            with self.assertRaises(ValueError) as cm:
+                with (
+                    contextlib.redirect_stdout(io.StringIO()),
+                    _stub_adapters_module(),
+                ):
+                    GPTQStage().run(
+                        ctx,
+                        {
+                            "name": "gptq",
+                            "show_progress": False,
+                            "compression": {"n_clusters": 99, "seed": 0},
+                            "sample_weights": [1, 1, 0, 0],
+                        },
+                    )
+        resolve_mock.assert_not_called()
+        self.assertIn("sample_weights", str(cm.exception))
+        self.assertIsNone(adapter.forwarded)
+
     def test_dropper_config_skips_feature_collection_replay(self):
         # A doomed config must fail before paying the N-forward
         # feature-collection replay, the clustering and the silhouette
