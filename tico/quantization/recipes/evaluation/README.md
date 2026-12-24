@@ -300,6 +300,10 @@ annotation file's `data_subtype` (split) and each matched annotation's source
 fields. The official `data_type` identifies the image collection. Imports and
 comparisons accept `train` and `train2014` as aliases, and likewise
 `validation` and `val2014`. Reports retain the recorded prediction split.
+Only file headers and CLI options provide defaults across questions. After
+each prediction is joined with its annotation, each source field must be
+known for every question or unknown for every question. Rescoring treats
+omitted and null source fields as unknown.
 Conflicting sources stop the run before judging or publishing results.
 
 Missing images, labels, IDs, generation details and diagnostics

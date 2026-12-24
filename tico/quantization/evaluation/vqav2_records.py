@@ -31,6 +31,7 @@ Row = dict[str, Any]
 GROUPS = ("yes/no", "number", "other", "unknown")
 SCHEMA_VERSION = 1
 EM_VERSION = "tico_v1"
+_SOURCE_FIELDS = ("dataset", "config", "split")
 _SPLIT_ALIASES = {"train2014": "train", "val2014": "validation"}
 
 
@@ -41,7 +42,7 @@ def source_key(field: str, value: str) -> str:
 
 def _merge_source(source: Row, other: Row, location: str) -> None:
     """Fill missing source fields and reject contradictory evidence."""
-    for field in ("dataset", "config", "split"):
+    for field in _SOURCE_FIELDS:
         value = other.get(field)
         if value is None:
             continue
@@ -316,10 +317,13 @@ def iter_predictions(
         _merge_source(source, annotations.source, str(annotations.path))
     options = {"dataset": dataset, "config": config, "split": split}
     _merge_source(source, options, str(annotations.path if annotations else path))
+    # Only file headers and CLI options supply defaults for every question.
+    defaults = source.copy()
     protocol = None
     effective = None
     for raw in predictions:
-        row = _annotate(raw, annotations.rows, source) if annotations else raw
+        row_source = defaults.copy()
+        row = _annotate(raw, annotations.rows, row_source) if annotations else raw
         qid = id_key(row.get("question_id"))
         if (
             "prediction" in row
@@ -333,13 +337,18 @@ def iter_predictions(
         original = row.get("protocol", {})
         if not isinstance(original, dict):
             raise ValueError(f"Invalid VQAv2 protocol for question_id={qid}")
-        _merge_source(source, original, f"question_id={qid}")
-        # Use a stable spelling for the uniformity check, keeping the original
-        # prediction protocol for output. Already streamed rows cannot be relabeled.
-        signature = {**original, **source}
+        location = f"question_id={qid}"
+        _merge_source(source, row_source, location)
+        _merge_source(source, original, location)
+        # Check consistency across rows without inheriting a previous row's
+        # source. Preserve the prediction's spelling in the published protocol.
+        signature = {**original, **row_source}
+        for field in _SOURCE_FIELDS:
+            value = signature.get(field)
+            signature[field] = source_key(field, value) if value is not None else None
         if effective is None:
             protocol = signature
-            effective = _effective_protocol(original, source, profile)
+            effective = _effective_protocol(original, row_source, profile)
         elif signature != protocol:
             raise ValueError(f"Mixed protocols at question_id={qid}")
         diagnostics = row.get("diagnostics")

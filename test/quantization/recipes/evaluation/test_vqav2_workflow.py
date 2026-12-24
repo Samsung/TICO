@@ -39,7 +39,7 @@ install_optional_dependency_stubs()
 
 from tico.quantization.evaluation import vlm_eval_utils as utils
 from tico.quantization.evaluation.vqav2_judge import judgment_record
-from tico.quantization.evaluation.vqav2_records import load_predictions, read_jsonl
+from tico.quantization.evaluation.vqav2_records import load_predictions, read_jsonl, Row
 from tico.quantization.examples import evaluate
 from tico.quantization.examples.vqav2 import main
 from tico.quantization.recipes.adapters.gemma4 import Gemma4Adapter
@@ -117,6 +117,11 @@ class Vqav2WorkflowTest(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
+
+    def _jsonl(self, name, *rows):
+        path = self.root / name
+        path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+        return path
 
     def _generate(
         self, adapter, directory, predictions, *, reverse=False, prompt="tico"
@@ -416,6 +421,108 @@ class Vqav2WorkflowTest(unittest.TestCase):
             self.assertEqual(
                 stdout.getvalue(), f"VQA evaluation\n{task}: EM=1.0000  (n=1)\n"
             )
+
+    def test_partial_source_fields_require_a_common_default_in_either_order(self):
+        source = {"dataset": "VQAv2", "config": "full", "split": "validation"}
+        for field, value in source.items():
+            for origin in ("prediction", "annotation"):
+                rows: list[Row] = [
+                    {"question_id": i, "prediction": "yes"} for i in (1, 2)
+                ]
+                annotations: list[Row] = [
+                    {"question_id": i, "answers": ["yes"] * 10} for i in (1, 2)
+                ]
+                target = rows if origin == "prediction" else annotations
+                target[0]["protocol"] = {field: value}
+                path = self._jsonl("labels.jsonl", *annotations)
+                for order in (rows, rows[::-1]):
+                    last = order[-1]["question_id"]
+                    with self.subTest(field=field, origin=origin, last=last):
+                        inputs = self._jsonl("answers.jsonl", *order)
+                        args = ("rescore", inputs, "--annotations", path)
+                        with self.assertRaisesRegex(
+                            ValueError, f"Mixed protocols at question_id={last}"
+                        ):
+                            _cli(*args)
+                        result = _cli(*args, "--" + field, value)
+                        self.assertEqual(result["protocol"][field], value)
+                        self.assertEqual(result["overall"]["count"], 2)
+
+    def test_partial_split_blocks_output_and_judge_in_either_order(self):
+        source = {"dataset": "VQAv2", "split": "validation"}
+        rows = list(_examples())[:2]
+        for row in rows:
+            del row["image"], row["hf_token"]
+            row.update(prediction="yes", protocol=source)
+        complete = self._jsonl("complete.jsonl", *rows)
+        rows[1]["protocol"] = {"dataset": "VQAv2"}
+        for order in (rows, rows[::-1]):
+            partial = self._jsonl("partial.jsonl", *order)
+            last = order[-1]["question_id"]
+            for command, args in (
+                ("rescore", [partial]),
+                ("compare", [complete, partial, "--verdicts", self.root / "unused"]),
+            ):
+                out = self.root / f"{command}-{last}"
+                with (
+                    self.subTest(command=command, last=last),
+                    patch("tico.quantization.evaluation.vqav2_judge.Judge") as judge,
+                    self.assertRaisesRegex(
+                        ValueError, f"Mixed protocols at question_id={last}"
+                    ),
+                ):
+                    _cli(command, *args, "--output-dir", out)
+                judge.assert_not_called()
+                self.assertFalse(list(out.glob("*")))
+
+    def test_source_is_combined_by_question_before_comparing_protocols(self):
+        first = {"question_id": 1, "answer": "yes", "protocol": {"split": "validation"}}
+        second = {"question_id": 2, "answer": "no", "protocol": {"dataset": "VQAv2"}}
+        labels = [
+            {
+                "question_id": 1,
+                "answers": ["yes"] * 10,
+                "protocol": {"dataset": "VQAv2"},
+            },
+            {
+                "question_id": 2,
+                "answers": ["yes"] * 10,
+                "protocol": {"split": "val2014"},
+            },
+        ]
+        annotations = self._jsonl("labels.jsonl", *labels)
+        official = self.root / "official.json"
+        official.write_text(
+            json.dumps(
+                {
+                    "data_subtype": "val2014",
+                    "annotations": [labels[0], dict(labels[1], protocol={})],
+                }
+            )
+        )
+        for order, spelling in (
+            ((first, second), "validation"),
+            ((second, first), "val2014"),
+        ):
+            inputs = self._jsonl("answers.jsonl", *order)
+            for path in (annotations, official):
+                with self.subTest(first=order[0]["question_id"], path=path):
+                    result = _cli("rescore", inputs, "--annotations", path)
+                    self.assertEqual(result["protocol"]["dataset"], "VQAv2")
+                    self.assertEqual(result["protocol"]["split"], spelling)
+                    self.assertEqual(result["overall"]["count"], 2)
+                    self.assertEqual(result["overall"]["vqa_accuracy"], 0.5)
+
+    def test_uniformly_unknown_source_can_be_null_or_omitted(self):
+        source = {"dataset": None, "config": None, "split": None}
+        first = {"question_id": 1, "answer": "yes", "answers": ["yes"] * 10}
+        second = dict(first, question_id=2, protocol=source)
+        for order in ((first, second), (second, first)):
+            with self.subTest(first=order[0]["question_id"]):
+                result = _cli("rescore", self._jsonl("answers.jsonl", *order))
+                self.assertEqual(result["overall"]["count"], 2)
+                for field in source:
+                    self.assertIsNone(result["protocol"].get(field))
 
     def test_official_annotation_split_and_import_options(self):
         path = self.root / "answers.json"
