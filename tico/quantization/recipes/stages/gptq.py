@@ -405,6 +405,23 @@ class GPTQStage(Stage):
                     f"`preserves_calibration_replay`); "
                     f"{type(ctx.adapter).__name__} does not declare it."
                 )
+            # The compressed replay overwrites sample_weights with the raw
+            # cluster sizes of the selected representatives, so an explicit
+            # user-provided weighting would be silently discarded on the
+            # compressed path while the n_clusters >= N no-op path would
+            # keep it — the effective calibration objective would depend on
+            # k vs N. Reject the combination before any expensive work;
+            # supporting weighted input datasets needs a defined interplay
+            # with clustering (how per-sample weights steer selection and
+            # aggregate into per-cluster mass) and is out of scope here.
+            if gptq_config.sample_weights is not None:
+                raise ValueError(
+                    "gptq.compression cannot be combined with explicit "
+                    "sample_weights: the compressed replay replaces them "
+                    "with the selected representatives' cluster sizes. "
+                    "Drop either the compression section or the "
+                    "sample_weights knob."
+                )
             weighted_config = gptq_config
 
         if self._is_smse_mode(payload):

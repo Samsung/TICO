@@ -42,6 +42,14 @@ Audit decisions (T11b, recorded here and in the owning docs):
 - Scale: the weights are the raw cluster sizes (``weights.sum() == N``),
   never normalized, so the weighted Hessian keeps the full-set scale that
   GPTQ damping (``percdamp * mean(diag(H))``) expects.
+- Explicit ``sample_weights``: rejected when the ``compression`` section is
+  present. The compressed replay overwrites ``sample_weights`` with the
+  selected representatives' cluster sizes, while the ``n_clusters >= N``
+  no-op path would keep the explicit weights — the effective calibration
+  objective would silently depend on ``k`` vs ``N``. Supporting weighted
+  input datasets needs a defined interplay with clustering (how per-sample
+  weights steer selection and aggregate into per-cluster mass) and is left
+  out of scope.
 - Scope: compression replaces only the GPTQ stage's replay set. The recipe
   context's ``calibration_inputs`` are never mutated: PTQ dataset-wide
   activation observers and SMSE sensitivity collection keep the full
