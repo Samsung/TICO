@@ -33,6 +33,7 @@ tico/quantization/examples/
 ├── README.md
 ├── quantize.py          # Run a config-driven quantization pipeline
 ├── evaluate.py          # Evaluate an FP model or saved checkpoint
+├── vqav2.py             # Rescore, judge or pair existing VQAv2 predictions
 ├── export.py            # Export artifacts from a model or saved checkpoint
 ├── generate.py          # Generate from an exported LLaMA Circle bundle
 ├── inspector.py         # Run trace/parity/debug tools
@@ -77,6 +78,7 @@ Summary:
 |---|---:|---:|---:|---:|
 | `quantize.py` | Yes | When required by enabled stages or the adapter | If `evaluation.enabled=true` | If `export.enabled=true` |
 | `evaluate.py` | No | No | Yes | No |
+| `vqav2.py` | No | No | Saved answers | No |
 | `export.py` | No | No | No | Yes |
 | `generate.py` | No | No | No | No |
 | `inspector.py` | Mode-dependent | Mode-dependent | Debug only | Debug only |
@@ -348,6 +350,10 @@ python -m tico.quantization.examples.evaluate \
   --tasks vqa \
   --set 'evaluation.vlm_tasks=[textvqa]'
 ```
+
+See [VQAv2 generation and paired evaluation](../recipes/evaluation/README.md#vqav2-generation-and-paired-evaluation)
+for recording predictions, offline CPU rescoring and optional local image judging
+with `python -m tico.quantization.examples.vqav2`.
 
 ### Export
 

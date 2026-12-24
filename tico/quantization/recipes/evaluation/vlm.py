@@ -14,6 +14,7 @@
 
 import contextlib
 import io
+from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 import tqdm
@@ -24,11 +25,150 @@ from tico.quantization.evaluation.vlm_eval_utils import (
     get_accuracy_on_dataset,
     get_coco_scores_on_dataset,
     get_dataset,
+    iter_vqa_predictions,
+    TICO_INSTRUCTION,
 )
-from tico.quantization.recipes.data.dataset_usage import EVALUATION_ROLE
+from tico.quantization.evaluation.vqav2_records import (
+    EM_VERSION,
+    report_predictions,
+    SCHEMA_VERSION,
+)
+from tico.quantization.evaluation.vqav2_score import DEFAULT_PROFILE, PROFILES
+from tico.quantization.recipes.data.dataset_usage import (
+    EVALUATION_ROLE,
+    resolve_dataset_usage,
+)
 from tico.quantization.recipes.evaluation.selection import should_run_evaluation
 
 VQA_TARGET = "vqa"
+VQAResults = dict[str, tuple[int, int] | dict[str, Any]]
+_PROMPTS = {
+    "tico": TICO_INSTRUCTION,
+    "lmms": "Answer the question using a single word or phrase.",
+}
+
+
+def _selected_vqa_tasks(eval_cfg: Mapping[str, Any]) -> list[str]:
+    raw_vqa_tasks = eval_cfg.get("vlm_tasks") or []
+    if not should_run_evaluation(
+        eval_cfg,
+        VQA_TARGET,
+        default_enabled=bool(raw_vqa_tasks),
+    ):
+        return []
+
+    if isinstance(raw_vqa_tasks, str):
+        vqa_tasks = [task.strip() for task in raw_vqa_tasks.split(",") if task.strip()]
+    elif isinstance(raw_vqa_tasks, Sequence):
+        vqa_tasks = []
+        for task in raw_vqa_tasks:
+            if not isinstance(task, str):
+                raise TypeError("evaluation.vlm_tasks must contain only strings.")
+            normalized_task = task.strip()
+            if normalized_task:
+                vqa_tasks.append(normalized_task)
+    else:
+        raise TypeError(
+            "evaluation.vlm_tasks must be a sequence or comma-separated string."
+        )
+
+    if not vqa_tasks:
+        raise ValueError("evaluation.vlm_tasks must be non-empty when vqa runs.")
+
+    return vqa_tasks
+
+
+def _vqav2_settings(eval_cfg: Mapping[str, Any]) -> Mapping[str, Any] | None:
+    settings = eval_cfg.get("vqav2")
+    if settings is None:
+        return None
+    if not isinstance(settings, Mapping):
+        raise TypeError("evaluation.vqav2 must be a mapping.")
+    if not isinstance(settings.get("enabled", True), bool):
+        raise TypeError("evaluation.vqav2.enabled must be a boolean.")
+    if not settings.get("enabled", True):
+        return None
+    unknown = set(settings) - {"enabled", "output_dir", "profile", "prompt_mode"}
+    if unknown:
+        raise ValueError(f"Unknown evaluation.vqav2 keys: {unknown}")
+    if settings.get("profile", DEFAULT_PROFILE) not in PROFILES:
+        raise ValueError(f"evaluation.vqav2.profile must be one of {PROFILES}")
+    if settings.get("prompt_mode", "tico") not in tuple(_PROMPTS):
+        raise ValueError("evaluation.vqav2.prompt_mode must be tico or lmms.")
+    directory = settings.get("output_dir")
+    if directory is not None:
+        if not isinstance(directory, str) or not directory.strip():
+            raise ValueError(
+                "evaluation.vqav2.output_dir must be a non-empty string or null."
+            )
+        if Path(directory).exists():
+            raise FileExistsError(f"VQAv2 output already exists: {directory}")
+        if eval_cfg.get("output_dir") and Path(
+            eval_cfg["output_dir"]
+        ).resolve().is_relative_to(Path(directory).resolve()):
+            raise ValueError(
+                "Keep evaluation.output_dir outside evaluation.vqav2.output_dir."
+            )
+    return settings
+
+
+def validate_vqav2_recipe_config(cfg: Mapping[str, Any]) -> None:
+    """Validate only active VQAv2 options before loading a checkpoint."""
+    evaluation = cfg.get("evaluation") or {}
+    if (
+        evaluation.get("enabled")
+        and "vqav2" in evaluation
+        and "vqav2" in _selected_vqa_tasks(evaluation)
+    ):
+        _vqav2_settings(evaluation)
+
+
+def _vqav2_protocol(
+    settings: Mapping[str, Any],
+    eager: Mapping[str, Any],
+    n_samples: int,
+    max_seq_len: int | None,
+) -> dict[str, Any]:
+    usage = resolve_dataset_usage(
+        dataset="vqav2",
+        role=EVALUATION_ROLE,
+        consumer="evaluation.vlm_tasks:vqav2",
+        n_samples=n_samples,
+    )
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "dataset": usage.canonical_id,
+        "config": usage.config,
+        "split": usage.split,
+        "role": usage.role,
+        "selection": "full_split" if n_samples < 0 else "first_n",
+        "n_samples": n_samples,
+        "profile": settings.get("profile", DEFAULT_PROFILE),
+        "exact_match_version": EM_VERSION,
+        "prompt": _PROMPTS[settings.get("prompt_mode", "tico")],
+        "generation": {
+            "max_seq_len": max_seq_len,
+            "max_new_tokens": 16,
+            "temperature": 0.0,
+            "do_sample": False,
+            "use_cache": eager.get("use_cache"),
+            "seed": eager.get("seed"),
+        },
+        **{
+            key: eager.get(key)
+            for key in (
+                "model",
+                "checkpoint",
+                "processor",
+                "tokenizer",
+                "device",
+                "parameter_dtypes",
+                "quantization_modes",
+                "configured_dtype",
+                "versions",
+            )
+        },
+    }
 
 
 def run_vqa_evaluation(
@@ -41,7 +181,8 @@ def run_vqa_evaluation(
     max_seq_len: int | None,
     verbose: bool,
     show_progress: bool,
-) -> dict[str, tuple[int, int]] | None:
+    eager_protocol: Mapping[str, Any] | None = None,
+) -> VQAResults | None:
     """Select, normalize, run, and print the ``vqa`` evaluation target.
 
     VLM adapters call this at their VQA position so that the selection and
@@ -64,32 +205,12 @@ def run_vqa_evaluation(
 
     Returns the evaluator result, or ``None`` when the target did not run.
     """
-    raw_vqa_tasks = eval_cfg.get("vlm_tasks") or []
-    if not should_run_evaluation(
-        eval_cfg,
-        VQA_TARGET,
-        default_enabled=bool(raw_vqa_tasks),
-    ):
-        return None
-
-    if isinstance(raw_vqa_tasks, str):
-        vqa_tasks = [task.strip() for task in raw_vqa_tasks.split(",") if task.strip()]
-    elif isinstance(raw_vqa_tasks, Sequence):
-        vqa_tasks = []
-        for task in raw_vqa_tasks:
-            if not isinstance(task, str):
-                raise TypeError("evaluation.vlm_tasks must contain only strings.")
-            normalized_task = task.strip()
-            if normalized_task:
-                vqa_tasks.append(normalized_task)
-    else:
-        raise TypeError(
-            "evaluation.vlm_tasks must be a sequence or comma-separated string."
-        )
-
+    vqa_tasks = _selected_vqa_tasks(eval_cfg)
     if not vqa_tasks:
-        raise ValueError("evaluation.vlm_tasks must be non-empty when vqa runs.")
-
+        return None
+    options: dict[str, Any] = {}
+    if "vqav2" in vqa_tasks and (settings := _vqav2_settings(eval_cfg)) is not None:
+        options.update(vqav2=settings, eager_protocol=eager_protocol)
     vqa_results = evaluate_vqa_tasks(
         model=model,
         processor=processor,
@@ -99,6 +220,7 @@ def run_vqa_evaluation(
         max_seq_len=max_seq_len,
         verbose=verbose,
         show_progress=show_progress,
+        **options,
     )
     print_vqa_results("VQA evaluation", vqa_results)
     return vqa_results
@@ -114,8 +236,11 @@ def evaluate_vqa_tasks(
     max_seq_len: int | None,
     verbose: bool = False,
     show_progress: bool = True,
-) -> dict[str, tuple[int, int]]:
-    results: dict[str, tuple[int, int]] = {}
+    vqav2: Mapping[str, Any] | None = None,
+    eager_protocol: Mapping[str, Any] | None = None,
+) -> VQAResults:
+    results: VQAResults = {}
+    occurrence = 0
     for task in tasks:
         if "vqa" not in task:
             continue
@@ -138,23 +263,71 @@ def evaluate_vqa_tasks(
                 total=total_for_progress,
                 disable=not show_progress,
             )
-            correct, total = get_accuracy_on_dataset(
-                model,
-                processor,
-                dataset_iter,
-                adapter,
-                device,
-                max_seq_len=max_seq_len,
-                verbose=verbose,
-            )
-        results[task] = (correct, total)
+            if task == "vqav2" and vqav2 is not None:
+                occurrence += 1
+                protocol = _vqav2_protocol(
+                    vqav2, eager_protocol or {}, n_samples, max_seq_len
+                )
+                directory = (
+                    Path(vqav2["output_dir"]) if vqav2.get("output_dir") else None
+                )
+                if directory and occurrence > 1:
+                    directory = directory.with_name(f"{directory.name}.{occurrence}")
+                rows = iter_vqa_predictions(
+                    model,
+                    processor,
+                    dataset_iter,
+                    adapter,
+                    device,
+                    max_seq_len=max_seq_len,
+                    verbose=verbose,
+                    max_new_tokens=protocol["generation"]["max_new_tokens"],
+                    temperature=protocol["generation"]["temperature"],
+                    vqav2_protocol=protocol,
+                )
+                results[task] = report_predictions(rows, directory)
+            else:
+                results[task] = get_accuracy_on_dataset(
+                    model,
+                    processor,
+                    dataset_iter,
+                    adapter,
+                    device,
+                    max_seq_len=max_seq_len,
+                    verbose=verbose,
+                )
     return results
 
 
-def print_vqa_results(title: str, results: dict[str, tuple[int, int]]) -> None:
+def print_vqa_results(title: str, results: VQAResults) -> None:
     print(title)
-    for task, (correct, total) in results.items():
-        print(f"{task}: EM={correct / total:.4f}  (n={total})")
+    for task, result in results.items():
+        if isinstance(result, tuple):
+            correct, total = result
+            print(f"{task}: EM={correct / total:.4f}  (n={total})")
+            continue
+        protocol = result["protocol"]
+        print(
+            f"{task}: {protocol['split']} {protocol['selection']} ({protocol['profile']})"
+        )
+        for group, stats in (
+            ("overall", result["overall"]),
+            *result["by_type"].items(),
+        ):
+            if stats["count"]:
+                print(
+                    f"  {group}: VQA Accuracy={stats['vqa_accuracy']:.4f}  EM={stats['exact_match']:.4f}  (n={stats['count']})"
+                )
+        stats = result["overall"]
+        print(f"  mean_words={stats['mean_words']:.4f}")
+        for metric in (
+            "mean_generated_tokens",
+            "reached_max_new_tokens_rate",
+            "length_limited_rate",
+        ):
+            value = stats[metric]
+            display = "n/a" if value is None else f"{value:.4f}"
+            print(f"  {metric}={display}  (n={stats[metric + '_count']})")
 
 
 def evaluate_coco_score_dataset(

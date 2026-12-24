@@ -453,5 +453,6 @@ The conversion pipeline writes images such as `1_after_decompose.png`,
 - [Quantization](../tico/quantization/README.md): quantize a model before Circle export
 - [Quantization examples](../tico/quantization/examples/README.md): config-driven LLM
   and VLM workflows
+- [VQAv2 evaluation](../tico/quantization/recipes/evaluation/README.md#vqav2-generation-and-paired-evaluation): score saved predictions and compare two runs
 - [Circle artifact tools](../tico/circle/README.md): post-serialization inspection and
   transformations

@@ -16,8 +16,6 @@ import importlib
 import json
 import os
 import random
-import re
-import string
 import tempfile
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple, TypedDict
@@ -29,6 +27,12 @@ from tico.quantization.evaluation.vlm_generation_utils import (
     record_generation_inputs,
     record_generation_output,
     resolve_generation_input_budget,
+)
+from tico.quantization.evaluation.vqav2_records import id_key, score_row
+from tico.quantization.evaluation.vqav2_score import (
+    exact_match,
+    extract_answers,
+    normalize_answer,
 )
 from tico.quantization.recipes.data.dataset_usage import (
     CALIBRATION_ROLE,
@@ -87,62 +91,6 @@ class CalibFilterConfig:
     def is_active(self) -> bool:
         """Return ``True`` when ID or class selection should be applied."""
         return self.n_per_class > 0 or self.question_ids is not None
-
-
-def normalize_answer(s: str) -> str:
-    """
-    Normalize an answer string for more stable exact-match evaluation.
-
-    The normalization intentionally removes superficial formatting differences
-    that should not count as semantic mismatches.
-
-    Applied steps:
-    - lowercase conversion
-    - replacement of some separators with spaces
-    - punctuation removal
-    - article removal ("a", "an", "the")
-    - whitespace collapsing
-
-    Args:
-        s: Raw answer string.
-
-    Returns:
-        A normalized answer string.
-    """
-    s = s.lower().strip()
-
-    # Treat some punctuation as word separators
-    s = s.replace("-", " ").replace("/", " ")
-
-    # Remove punctuation
-    s = "".join(ch for ch in s if ch not in string.punctuation)
-
-    # Remove articles
-    s = re.sub(r"\b(a|an|the)\b", " ", s)
-
-    # Collapse whitespace
-    s = " ".join(s.split())
-    return s
-
-
-def exact_match(pred: str, golds: List[str]) -> Tuple[bool, Optional[str]]:
-    """
-    Check whether a prediction matches any gold answer after normalization.
-
-    Args:
-        pred: Model prediction.
-        golds: List of reference answers.
-
-    Returns:
-        A tuple of:
-        - whether an exact match was found
-        - the matched gold answer, or ``None`` if no match was found
-    """
-    pred_norm = normalize_answer(pred)
-    for gold in golds:
-        if pred_norm == normalize_answer(gold):
-            return True, gold
-    return False, None
 
 
 def _extract_golds(answers: Any) -> List[str]:
@@ -416,7 +364,12 @@ DATASETS: dict[str, dict[str, Any]] = {
 }
 
 
-def build_messages(question: str) -> List[Dict[str, Any]]:
+TICO_INSTRUCTION = "Return ONLY the final answer with no extra words."
+
+
+def build_messages(
+    question: str, *, instruction: str = TICO_INSTRUCTION
+) -> List[Dict[str, Any]]:
     """
     Build a chat-style multimodal message payload for a VLM prompt.
 
@@ -438,17 +391,16 @@ def build_messages(question: str) -> List[Dict[str, Any]]:
                 {"type": "image"},
                 {
                     "type": "text",
-                    "text": (
-                        f"{question}\n"
-                        "Return ONLY the final answer with no extra words."
-                    ),
+                    "text": f"{question}\n{instruction}",
                 },
             ],
         }
     ]
 
 
-def build_prompt(processor, question: str) -> str:
+def build_prompt(
+    processor, question: str, *, instruction: str = TICO_INSTRUCTION
+) -> str:
     """
     Render a text prompt from a multimodal chat template.
 
@@ -459,7 +411,7 @@ def build_prompt(processor, question: str) -> str:
     Returns:
         A rendered prompt string containing image placeholder tokens.
     """
-    messages = build_messages(question)
+    messages = build_messages(question, instruction=instruction)
     return processor.apply_chat_template(
         messages,
         tokenize=False,
@@ -715,6 +667,8 @@ def build_vlm_inputs(
     return_tensors: str = "pt",
     max_seq_len: Optional[int] = None,
     image_transform: Callable[[Any], Any] | None = None,
+    *,
+    instruction: str = TICO_INSTRUCTION,
 ):
     """
     Build processor inputs for a single image-question example.
@@ -730,13 +684,14 @@ def build_vlm_inputs(
             sequence length is always validated when ``input_ids`` are present.
         image_transform: Optional host preparation of an image before processor
             execution. The default preserves the original image.
+        instruction: Text appended to the question by the chat prompt builder.
 
     Returns:
         A processor output object containing model-ready multimodal inputs.
     """
     if image is not None and image_transform is not None:
         image = image_transform(image)
-    prompt = build_prompt(processor, question)
+    prompt = build_prompt(processor, question, instruction=instruction)
     return _build_processor_inputs(
         processor=processor,
         prompt=prompt,
@@ -778,6 +733,9 @@ def generate_answer(
     *,
     input_max_seq_len: int | None = None,
     diagnostics: dict[str, Any] | None = None,
+    instruction: str = TICO_INSTRUCTION,
+    preserve_whitespace: bool = False,
+    fingerprint_inputs: bool = True,
 ) -> str:
     """
     Generate an answer for a single image-question example.
@@ -797,6 +755,10 @@ def generate_answer(
         diagnostics: Optional caller-owned dict populated with input tensor
             hashes, generated token IDs, observed length and EOS information.
             No diagnostic tensor copies are made when this is None.
+        instruction: Evaluation instruction appended to the question.
+        preserve_whitespace: Keep the exact decoded string for paired analysis.
+        fingerprint_inputs: Disable to collect output diagnostics without copying
+            and hashing image tensors.
 
     Returns:
         The decoded model answer string.
@@ -810,10 +772,12 @@ def generate_answer(
         question=question,
         return_tensors="pt",
         max_seq_len=effective_input_max_seq_len,
+        instruction=instruction,
     )
-    record_generation_inputs(
-        diagnostics, inputs, input_max_seq_len=effective_input_max_seq_len
-    )
+    if fingerprint_inputs:
+        record_generation_inputs(
+            diagnostics, inputs, input_max_seq_len=effective_input_max_seq_len
+        )
     inputs = move_inputs_to_device(inputs, device)
 
     # Generate kwargs
@@ -834,7 +798,8 @@ def generate_answer(
         diagnostics, gen_ids, model=model, max_new_tokens=max_new_tokens
     )
 
-    return processor.tokenizer.decode(gen_ids, skip_special_tokens=True).strip()
+    decoded = processor.tokenizer.decode(gen_ids, skip_special_tokens=True)
+    return decoded if preserve_whitespace else decoded.strip()
 
 
 @torch.no_grad()
@@ -1313,7 +1278,55 @@ def get_accuracy_on_dataset(
     em_cnt = 0
     total = 0
 
+    for row in iter_vqa_predictions(
+        model,
+        processor,
+        ds,
+        adapter,
+        device,
+        max_new_tokens=max_new_tokens,
+        temperature=temperature,
+        max_seq_len=max_seq_len,
+        verbose=verbose,
+        log_first_n=log_first_n,
+        log_every_n=log_every_n,
+    ):
+        em_cnt += int(row["exact_match"])
+        total += 1
+    return em_cnt, total
+
+
+def iter_vqa_predictions(
+    model,
+    processor,
+    ds: Iterable[dict[str, Any]],
+    adapter,
+    device: str | torch.device,
+    *,
+    max_new_tokens: int,
+    temperature: float,
+    max_seq_len: int | None,
+    verbose: bool,
+    log_first_n: int = 5,
+    log_every_n: int = 50,
+    vqav2_protocol: dict[str, Any] | None = None,
+) -> Iterable[dict[str, Any]]:
+    """Generate once, retaining the original example only for this iteration."""
     for i, ex in enumerate(ds, 1):
+        options: dict[str, Any] = {}
+        if vqav2_protocol is not None:
+            # Validate before the calibration-compatible adapter coerces labels.
+            qid = id_key(ex.get("question_id"))
+            id_key(ex.get("image_id"), f"image_id for question_id={qid}")
+            if not isinstance(ex.get("question"), str) or not ex["question"].strip():
+                raise ValueError(f"Missing question for question_id={qid}")
+            extract_answers(ex.get("answers"), qid)
+            options.update(
+                diagnostics={},
+                instruction=vqav2_protocol["prompt"],
+                preserve_whitespace=True,
+                fingerprint_inputs=False,
+            )
         item = adapter(ex)
 
         pred = generate_answer(
@@ -1325,16 +1338,18 @@ def get_accuracy_on_dataset(
             max_new_tokens=max_new_tokens,
             temperature=temperature,
             max_seq_len=max_seq_len,
+            **options,
         )
 
-        ok, hit = exact_match(pred, item["golds"])
-        em_cnt += int(ok)
-        total += 1
-
+        if vqav2_protocol is None:
+            row = {"exact_match": exact_match(pred, item["golds"])[0]}
+        else:
+            row = score_row(ex, pred, vqav2_protocol, options["diagnostics"])
         should_log = verbose and (
             i <= log_first_n or (log_every_n > 0 and i % log_every_n == 0)
         )
         if should_log:
+            ok, hit = exact_match(pred, item["golds"])
             print("Q:", item["question"])
             print("pred:", repr(pred))
             print("pred_norm:", repr(normalize_answer(pred)))
@@ -1344,7 +1359,7 @@ def get_accuracy_on_dataset(
             print("ok:", ok)
             print("-" * 60)
 
-    return em_cnt, total
+        yield row
 
 
 def get_dataset(

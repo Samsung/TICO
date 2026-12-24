@@ -52,6 +52,7 @@ from tico.quantization.recipes.evaluation.vlm import (
     evaluate_vlm_text_ppl_chat_prefix,
     print_coco_score_results,
     run_vqa_evaluation,
+    validate_vqav2_recipe_config,
 )
 from tico.quantization.recipes.export.checkpoint import save_checkpoint
 from tico.quantization.recipes.export.circle import resolve_compile_config
@@ -121,6 +122,7 @@ class Gemma4Adapter(ModelAdapter):
     def validate_evaluation_config(self, cfg: Mapping[str, Any]) -> None:
         super().validate_evaluation_config(cfg)
         validate_mmmu_recipe_config(cfg)
+        validate_vqav2_recipe_config(cfg)
 
     def get_gptq_config_class(self) -> type[Gemma4GPTQConfig]:
         """Select the stagewise vision + text GPTQ config for Gemma4."""
@@ -714,7 +716,8 @@ class Gemma4Adapter(ModelAdapter):
         verbose = bool(eval_cfg.get("verbose", False))
         show_progress = bool(ctx.cfg.get("runtime", {}).get("show_progress", True))
 
-        run_vqa_evaluation(
+        ctx.artifacts["vqa_results"] = run_vqa_evaluation(
+            eager_protocol=ctx.artifacts.get("evaluation_protocol"),
             eval_cfg=eval_cfg,
             model=ctx.model,
             processor=ctx.processor,

@@ -1065,6 +1065,26 @@ python -m tico.quantization.examples.evaluate \
   --set 'evaluation.vlm_tasks=[vqav2,textvqa]'
 ```
 
+## `evaluation.vqav2`
+
+Only the selected `vqa` target with `vqav2` in `evaluation.vlm_tasks` uses
+this mapping. Omission, null or `enabled: false` preserves the legacy EM-only
+integer tuple and console format. The two Gemma4 evaluation suites opt in.
+Other VLM presets can opt in with `--set evaluation.vqav2.enabled=true`.
+
+| Field | Default inside the mapping | Meaning |
+|---|---|---|
+| `enabled` | `true` | Boolean. Report VQA Accuracy and legacy EM from one answer. |
+| `profile` | `lmms_v1` | Always normalize both sides. `gt_legacy` applies full normalization only for non-unanimous cleaned references. |
+| `prompt_mode` | `tico` | Keep "Return ONLY the final answer with no extra words." Use `lmms` for "Answer the question using a single word or phrase." |
+| `output_dir` | `null` | Optional new directory for predictions and summary. Keep the protocol directory outside it. Duplicate VQAv2 tasks use suffixes `.2`, `.3`, etc. |
+
+The enabled path requires ten valid answers, the question and both IDs.
+Unknown options are rejected. Prompt changes affect evaluation only.
+The [VQAv2 workflow](../../recipes/evaluation/README.md#vqav2-generation-and-paired-evaluation)
+covers the separate Judge command, paired comparisons and CPU-only imports.
+No VQAv2 Judge is loaded during generation.
+
 ## `evaluation.llava_bench` for judge-based LLaVA-Bench scoring
 
 The [Qwen3-VL evaluation preset](qwen3_vl_eval_suite.yaml) uses the following
