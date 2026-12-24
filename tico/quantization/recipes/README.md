@@ -93,10 +93,12 @@ may keep their existing `None` return and migrate independently; an optional
 **Calibration-set compression (GPTQ stage, opt-in).** The `gptq` stage's
 `compression` section replaces only the GPTQ replay set with K-Means
 representatives (one representative per forward) and feeds their raw cluster
-sizes to `GPTQConfig.sample_weights`. `ctx.calibration_inputs` are never
-mutated: PTQ dataset-wide activation observers and SMSE sensitivity
-collection keep the full set, so dataset-composition-dependent PTQ activation
-grids are unaffected by GPTQ compression. See the
+sizes to `GPTQConfig.sample_weights`. Compression affects only the GPTQ
+replay dataset: `ctx.calibration_inputs` are never mutated, so subsequent
+PTQ dataset-wide activation observers and SMSE sensitivity collection
+continue to use the full calibration dataset. Activation quantization
+parameters may still differ indirectly because compression can change the
+resulting GPTQ weights. See the
 [configuration reference](../examples/configs/README.md#gptq-calibration-set-compression).
 
 Experimental gradient-requiring observers need a scalar `loss_fn` and audited

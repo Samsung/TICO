@@ -40,7 +40,9 @@ Audit decisions (T11b, recorded here and in the owning docs):
   GPTQ damping (``percdamp * mean(diag(H))``) expects.
 - Scope: compression replaces only the GPTQ stage's replay set. The recipe
   context's ``calibration_inputs`` are never mutated: PTQ dataset-wide
-  activation observers and SMSE sensitivity collection keep the full set.
+  activation observers and SMSE sensitivity collection keep the full
+  calibration dataset. Activation quantization parameters may still differ
+  indirectly because compression can change the resulting GPTQ weights.
 """
 
 from __future__ import annotations
