@@ -15,6 +15,7 @@ See the [recipe developer guide](../README.md) for the adapter/helper boundaries
   FP model or a saved checkpoint.
 - [Evaluation configuration](../../examples/configs/README.md#evaluation): select
   tasks and configure benchmark-specific settings.
+- [VQAv2 generation and paired evaluation](#vqav2-generation-and-paired-evaluation)
 - [MMMU-Pro protocol and diagnostics](mmmu_pro.md): prompt modes, parsing, and
   per-sample comparison.
 - [LLaVA-Bench judge workflow](../../examples/README.md#llava-bench-judge-evaluation):
@@ -175,6 +176,246 @@ Export validation and fake-quant reference parity do not establish target NPU
 latency or bit-exact integer execution. Benchmark those on the selected target
 runtime separately; no external benchmark package changes are needed for the
 eager protocol.
+
+## VQAv2 generation and paired evaluation
+
+Use the same predictions for consensus scoring, legacy exact match and
+optional independent semantic review. All commands below run from the
+repository root. See the [configuration reference](../../examples/configs/README.md#evaluationvqav2),
+[scoring rules and upstream versions](../../evaluation/vqav2_scoring.md)
+and [image and verdict formats](../../evaluation/vqav2_judge.md).
+
+### Generate once per model
+
+Both Gemma4 evaluation suites enable `vqa_accuracy` and `exact_match`.
+Select only `vqa` to exclude the other benchmarks in these suites. The
+following Bash commands use the same split, prefix, prompt, context budget,
+cache policy, seed and greedy 16-token decoding for all three runs. Keep each
+model's native processor. Replace the checkpoint path with a matching frozen
+E2B checkpoint. Use fresh run names on repeat evaluations.
+
+```bash
+configs=tico/quantization/examples/configs
+run_vqav2() {
+  local suite="$1" run="$2"
+  shift 2
+  python -m tico.quantization.examples.evaluate \
+    --config "$configs/$suite.yaml" --tasks vqa \
+    --set 'evaluation.vlm_tasks=[vqav2]' --set evaluation.n_samples=1000 \
+    --set evaluation.max_seq_len=8192 --set evaluation.use_cache=true \
+    --set evaluation.vqav2.prompt_mode=tico \
+    --output-dir "out/$run/protocol" \
+    --set "evaluation.vqav2.output_dir=out/$run/results" "$@"
+}
+run_vqav2 gemma4_eval_suite e2b-fp
+run_vqav2 gemma4_e4b_eval_suite e4b-fp
+run_vqav2 gemma4_eval_suite e2b-quant --checkpoint ./out/e2b/quantized_model.pt
+```
+
+The first 1,000 questions of `lmms-lab/VQAv2-FewShot`, config `full`,
+split `validation`, are a prefix sample. Use `evaluation.n_samples=-1`
+for the full split. The loader still validates the evaluation role.
+`evaluation_protocol.json` records setup and can exist after a failed run.
+The separate results directory contains `predictions.jsonl` and `summary.json`.
+TICO reserves a new directory, writes temporary files, and publishes the
+prediction file only after the stream and summary finish. A failed run may
+leave an empty directory. Never use a `.partial` file as input.
+
+Each line of schema 1 includes a shared `protocol` (model, checkpoint, source,
+selection, instruction, generation and scoring settings), IDs, question,
+answer and question types, all ten raw answers, raw decoded `prediction`,
+both scores, normalized candidate and references, number of matches and
+generation diagnostics. Keep the JSONL intact when copying it. Only the
+first pass needs a target model. Full-split generation and JSONL rescoring
+stream the samples. Comparison indexes the two files by question ID in memory.
+
+Read `overall` and `by_type` in the summary or in
+`ctx.artifacts["vqa_results"]["vqav2"]`. Each group reports count, mean
+metrics, whitespace-delimited word count and observed token count. Diagnostics
+read EOS IDs from the model running `generate`, including the model inside
+`PTQWrapper`, and count through the first EOS. A final EOS at the cap
+counts toward `reached_max_new_tokens_rate` and contributes
+zero to `length_limited_rate`. Unknown stop conditions are omitted from the
+latter. Each diagnostic's `_count` is its denominator. Missing types use
+`unknown` alongside `yes/no`, `number` and `other`. Empty groups have null means.
+
+### Rescore on CPU
+
+```bash
+vqa=tico.quantization.examples.vqav2
+a=out/e2b-fp/results/predictions.jsonl
+b=out/e4b-fp/results/predictions.jsonl
+q=out/e2b-quant/results/predictions.jsonl
+python -m "$vqa" rescore "$a"
+python -m "$vqa" rescore "$a" --profile gt_legacy --output-dir out/e2b-legacy
+python -m "$vqa" compare "$a" "$q" --output-dir out/fp-vs-quant
+```
+
+Rescoring always recomputes both metrics from raw answers. It needs no
+checkpoint, processor, network, images or Judge. It uses the recorded profile
+when present and defaults to `lmms_v1` for imports. Use an explicit
+`--profile lmms_v1` on a comparison to rescore both inputs consistently.
+Changing the prompt is a new generation experiment. For example, run
+`run_vqav2 gemma4_eval_suite e2b-lmms --set evaluation.vqav2.prompt_mode=lmms`.
+Changing a scoring profile never changes the prompt or regenerates an answer.
+
+### Import old predictions
+
+A minimal self-contained JSONL row has `question_id`, a string `prediction`
+(or `answer`) and `answers` with ten responses. For ID-only predictions
+such as `{"question_id":105,"answer":"blue"}`, supply a local annotation
+file. JSONL, a `.json` array and a `.json` object with an `annotations` array
+are supported. A larger annotation set is fine. Every prediction must match
+a unique annotation. This example also adds the question text from the
+separate official questions file for later comparison and judging.
+
+```bash
+python - <<'PY'
+import json
+from pathlib import Path
+
+from tico.quantization.evaluation.vqav2_records import id_key
+
+def read_file(name):
+    return json.loads(Path(name).read_text(encoding="utf-8"))
+
+questions = read_file("v2_OpenEnded_mscoco_val2014_questions.json")["questions"]
+by_id = {id_key(q["question_id"]): q for q in questions}
+assert len(by_id) == len(questions)
+labels = read_file("v2_mscoco_val2014_annotations.json")
+source = {"split": labels["data_subtype"]}
+with open("labels.jsonl", "x", encoding="utf-8") as dst:
+    for ann in labels["annotations"]:
+        q = by_id[id_key(ann["question_id"])]
+        assert id_key(q["image_id"], "image_id") == id_key(ann["image_id"], "image_id")
+        print(json.dumps(dict(ann, question=q["question"], protocol=source)), file=dst)
+PY
+python -m tico.quantization.examples.vqav2 rescore predictions.json \
+  --annotations labels.jsonl --dataset VQAv2 --split val2014 --output-dir out/imported
+```
+
+Use `--dataset`, `--config` and `--split` to supply known missing fields.
+Each import checks these values against the prediction protocol, the official
+annotation file's `data_subtype` (split) and each matched annotation's source
+fields. The official `data_type` identifies the image collection. Imports and
+comparisons accept `train` and `train2014` as aliases, and likewise
+`validation` and `val2014`. Reports retain the recorded prediction split.
+Only file headers and CLI options provide defaults across questions. After
+each prediction is joined with its annotation, each source field must be
+known for every question or unknown for every question. Rescoring treats
+omitted and null source fields as unknown.
+Conflicting sources stop the run before judging or publishing results.
+
+Missing images, labels, IDs, generation details and diagnostics
+cannot be reconstructed from aggregate scores or logs without
+IDs. Raw annotations suffice for rescoring. Paired comparison and review also
+need question text and image IDs. Keep credentials out of all input metadata.
+
+### Judge and compare
+
+Use a [trusted local image manifest and a pinned local Judge](../../evaluation/vqav2_judge.md).
+The manifest maps each question ID to its image ID and original file. Use
+the shell variables from the rescoring example. The following commands
+show single-run judging, image-based external import, and both paired scopes.
+
+```bash
+judge=(--judge-model ./judge-snapshot --revision snapshot-1 --device cpu --images images.jsonl)
+python -m "$vqa" judge "$a" "${judge[@]}" --output-dir out/e2b-review
+python -m "$vqa" judge "$a" --images images.jsonl \
+  --verdicts external.jsonl --output-dir out/e2b-external
+python -m "$vqa" compare "$a" "$b" --scope all "${judge[@]}" \
+  --verdicts out/e2b-review/judgments.jsonl --output-dir out/e2b-vs-e4b
+python -m "$vqa" compare "$a" "$q" --scope different_predictions "${judge[@]}" \
+  --output-dir out/fp-vs-quant-review
+```
+
+`compare` without Judge options computes both lexical metrics for every
+question. It requires matching dataset, config, split, scoring profile,
+question IDs, questions, image IDs, answer types and answer frequencies.
+Annotation joins and paired comparisons match integer IDs to their exact
+string representation. For example, `17` matches `"17"` and differs from
+`"017"`. Saved predictions retain the original ID types.
+Input order can differ. It reports both protocols and `protocol_differences`.
+Review prompt, generation, model and processor differences before interpreting
+a change. `em_pairs` and `semantic_pairs` give both correct, A only, B only
+and neither. An independent Judge can accept both answers.
+
+- `all` judges each unique candidate once per question. Identical raw strings
+  share a decision. `semantic_accuracy` is the fraction correct, including
+  ambiguous decisions in the denominator. It is null for an incomplete group.
+  `semantic_accuracy_valid` reports the fraction among valid decisions only.
+  Check `valid`, `ambiguous`, `failed`, `skipped` and `coverage` (valid / count).
+- `different_predictions` skips only byte-for-byte equal decoded answers.
+  Even a difference in whitespace counts. Absolute semantic accuracy is
+  unavailable where identical answers were skipped. The signed **B minus A**
+  semantic delta sums correct indicators for B minus those for A over differing
+  pairs, divided by the **entire** group size. Identical answers contribute
+  zero. If all strings match, the delta is zero without Judge calls. A failed
+  judgment on any differing pair makes that group's delta null.
+- `overall.different_predictions` uses its own smaller denominator.
+  `overall.em_disagreements` describes only pairs where EM decisions differ.
+  It cannot establish an overall semantic ranking. The same breakdown applies
+  per type. Multiply fractional deltas by 100 for percentage points.
+- Find question IDs under `review`, including `em_only` and `judge_only` for
+  each run. Inspect their text and labels in the predictions and the reasons
+  in `judgments.jsonl`. Text-only imports remain a distinct protocol.
+
+### Five-question example without models
+
+Run the end-to-end regression with
+`python -m unittest test.quantization.recipes.evaluation.test_vqav2_workflow`.
+To inspect the files yourself, run the following synthetic example from a
+fresh directory in an editable TICO environment. The fixed text-only verdicts
+exercise the import path and say nothing about real model quality.
+
+```bash
+python - <<'PY'
+import json
+from pathlib import Path
+from tico.quantization.evaluation.vqav2_judge import judgment_record
+
+protocol = dict(modality="text_only", model="fixture", revision="1",
+                prompt_version="fixture-1", generation={"do_sample": False})
+labels, a, b, reviews = [], [], [], []
+for i, (gold, left, right, ok) in enumerate([
+    ("yes", "no", "yes", False),
+    ("sofa", "chair", "couch", False),
+    ("2", "2", "Two.", True),
+    ("red", "blue", "red", False),
+    ("cat", "cat", "cat", True),
+], 1):
+    row = dict(question_id=i, image_id=max(i, 2), question=f"Q{i}?",
+               answers=[gold] * 9 + ["no" if i == 1 else gold],
+               answer_type=["yes/no", "other", "number", "other", None][i - 1])
+    labels.append(row)
+    a.append(dict(question_id=i, prediction=left))
+    b.append(dict(question_id=i, answer=right))
+    for text, correct in {left: ok, right: True}.items():
+        reviews.append(judgment_record(dict(row, prediction=text), protocol,
+                       "correct" if correct else "incorrect", "Fixed fixture."))
+for name, rows in [("a", a), ("b", b[::-1]), ("labels", labels), ("reviews", reviews)]:
+    with Path(name + ".jsonl").open("x") as f:
+        for row in rows:
+            print(json.dumps(row), file=f)
+PY
+vqa=tico.quantization.examples.vqav2
+python -m "$vqa" rescore a.jsonl --annotations labels.jsonl
+for scope in all different_predictions; do
+  python -m "$vqa" compare a.jsonl b.jsonl --annotations labels.jsonl \
+    --dataset fixture --split validation --verdicts reviews.jsonl \
+    --scope "$scope" --output-dir "$scope"
+done
+```
+
+| Full set | A | B | B − A |
+|---|---:|---:|---:|
+| Exact match | 60% | 60% | 0 pp |
+| VQA Accuracy | 46% | 80% | +34 pp |
+| Semantic accuracy | 40% | 100% | +60 pp |
+
+Four predictions differ. Their semantic delta is **+75 pp** (3/4).
+The full delta is **+60 pp** (3/5). Only IDs 3 and 4 differ under EM,
+which misses the changes on IDs 1 and 2.
 
 ## Responsibilities
 

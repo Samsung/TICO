@@ -25,6 +25,11 @@ evaluation:
   enabled: true
   output_dir: ./out/gemma4_eval_suite/evaluation
   use_cache: true
+  vqav2:
+    enabled: true  # VQA Accuracy plus legacy exact match
+    profile: lmms_v1
+    prompt_mode: tico
+    output_dir: null  # Set a fresh directory to record predictions and summary.
   vlm_tasks:
     - vqav2
   coco: true

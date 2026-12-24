@@ -21,6 +21,8 @@ from typing import Any, Mapping
 
 import torch
 
+from tico.quantization.wrapq.wrappers.ptq_wrapper import PTQWrapper
+
 
 def positive_int(value: Any, name: str) -> int:
     """Validate an integer without silently accepting booleans or fractions."""
@@ -105,6 +107,9 @@ def record_generation_inputs(
 
 
 def _generation_eos_ids(model: Any) -> list[int] | None:
+    # PTQWrapper.generate delegates to its wrapped model.
+    if isinstance(model, PTQWrapper):
+        model = model.wrapped
     # Do not use tokenizer.eos_token_id: it is not necessarily the EOS used by
     # model.generate(). None means we cannot infer the generation stopping rule.
     config = getattr(model, "generation_config", None)
