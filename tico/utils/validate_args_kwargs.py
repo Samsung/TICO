@@ -988,6 +988,14 @@ class QuantizePerTensorArgs:
     quant_max: int
     dtype: torch.dtype
 
+    @property
+    def is_narrow_int16(self) -> bool:
+        """The signed INT16 grid whose lower storage endpoint is excluded."""
+        return self.dtype == torch.int16 and (self.quant_min, self.quant_max) == (
+            -32767,
+            32767,
+        )
+
 
 @enforce_type
 @dataclass

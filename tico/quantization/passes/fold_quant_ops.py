@@ -259,12 +259,9 @@ class FoldQuantOps(PassBase):
        `q` and `dq` share identical (scale, zero-point, dtype).
     3. Give `q` its destination QPARAM independently of its consumer count.
        It may survive because of another DQ or a direct integer consumer.
-       a) If the producer op has **no** QPARAM, attach one, then replace
-          *this* DQ's usages with the producer op.
-       b) If the producer is already quantized with different affine qparams,
-          including a different scale or zero point with the same dtype, this
-          is a *re-quantization*: attach QPARAM to `q` and keep it, but still
-          remove the DQ.
+       Seed an unannotated producer with that domain. Replace the DQ with
+       the producer only when the grids match and no narrow clipping is
+       needed. Otherwise keep Q for requantization or clipping.
     4. After all replacements, run `graph.eliminate_dead_code()`.
        Any Quantize that became orphaned because *all* its DQs were folded
        is deleted automatically.
@@ -336,49 +333,24 @@ class FoldQuantOps(PassBase):
             if QPARAM_KEY not in q.meta:
                 q.meta[QPARAM_KEY] = qparam
 
-            # ───────────────────────────────────────────
-            # Case 1: op not yet quantized
-            # ───────────────────────────────────────────
             if QPARAM_KEY not in op.meta:
                 op.meta[QPARAM_KEY] = copy.deepcopy(qparam)
 
-                if q.meta.get("_preserve_affine_clipping"):
-                    # Native full-storage rounding followed by an explicit
-                    # same-grid narrow clamp equals the original narrow Q.
-                    # Keep the producer quantized: this is not a float fallback.
-                    dq.replace_all_uses_with(q, propagate_meta=False)
-                else:
-                    dq.replace_all_uses_with(op, propagate_meta=False)
-
-                logger.debug(f"{q.name} and {dq.name} are folded to {op.name}.")
-            # ───────────────────────────────────────────
-            # Case 2: op already quantized
-            #        2.1 same domain → remove redundant Q-DQ
-            #        2.2 different domain → keep Q as requantization
-            # ───────────────────────────────────────────
+            # INT16 tensor metadata describes the full storage range. Even a
+            # first or same-grid narrow Q must survive to clip code -32768.
+            source: QuantParam = op.meta[QPARAM_KEY]
+            same_grid = (
+                source.dtype == qparam.dtype
+                and source.scale == qparam.scale
+                and source.zero_point == qparam.zero_point
+                and source.quantized_dimension is None
+            )
+            if same_grid and not q_args.is_narrow_int16:
+                dq.replace_all_uses_with(op, propagate_meta=False)
+                logger.debug(f"Folded {q.name} and {dq.name} into {op.name}.")
             else:
-                op_qparam: QuantParam = op.meta[QPARAM_KEY]
-                same_qparams = (
-                    op_qparam.dtype == qdq_dtype
-                    and op_qparam.scale == [q_args.scale]
-                    and op_qparam.zero_point == [q_args.zero_p]
-                    and op_qparam.quantized_dimension is None
-                )
-
-                # A pre-fold adapter may carry narrower saturation than the
-                # source despite identical affine scale/ZP. Keep its executable
-                # clipping boundary; Circle lowers it to QUANTIZE + MAXIMUM.
-                if q.meta.get("_preserve_affine_clipping"):
-                    same_qparams = False
-
-                if not same_qparams:
-                    dq.replace_all_uses_with(q, propagate_meta=False)
-                    logger.debug(
-                        f"{dq.name} is folded as requantization " f"({q.name} is left)."
-                    )
-                else:
-                    dq.replace_all_uses_with(op, propagate_meta=False)
-                    logger.debug(f"Removed redundant {dq.name}")
+                dq.replace_all_uses_with(q, propagate_meta=False)
+                logger.debug(f"Kept {q.name} for requantization or clipping.")
 
         graph.eliminate_dead_code()
         graph.lint()

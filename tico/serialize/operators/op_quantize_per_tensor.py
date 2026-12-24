@@ -101,15 +101,10 @@ class QuantizePerTensorDefaultVisitor(NodeVisitor):
 
         inputs = [tensor]
         outputs: List[torch.fx.Node | circle.Tensor.TensorT] = [node]
-        # Circle QUANTIZE saturates to the storage dtype endpoints and has no
-        # quant_min field. Domain legalization marks boundaries requiring its
-        # supported symmetric narrow INT16 range. Existing embedding islands
-        # already clamp before QUANTIZE and keep their independent policy.
-        narrow_int16 = (
-            output_tensor.type == circle.TensorType.TensorType.INT16
-            and quant_min == -32767
-            and node.meta.get("_preserve_affine_clipping", False)
-            and not tensor.meta.get("_embedding_range_clamp_", False)
+        # Circle QUANTIZE always saturates to storage endpoints. Apply the
+        # requested code bound unless the CPU embedding path already clamped it.
+        narrow_int16 = args.is_narrow_int16 and not tensor.meta.get(
+            "_embedding_range_clamp_", False
         )
         if narrow_int16:
             intermediate = self.graph.add_tensor_from_scratch(
@@ -141,7 +136,7 @@ class QuantizePerTensorDefaultVisitor(NodeVisitor):
         if narrow_int16:
             self.graph.add_operator(operator)
             lower_bound = self.graph.add_const_tensor(
-                torch.tensor(-32767, dtype=torch.int16), source_node=node
+                torch.tensor(quant_min, dtype=torch.int16), source_node=node
             )
             lower_bound.quantization = copy.deepcopy(output_tensor.quantization)
             maximum_index = get_op_index(

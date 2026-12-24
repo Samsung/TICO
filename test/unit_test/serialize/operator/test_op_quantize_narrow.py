@@ -17,13 +17,14 @@
 import unittest
 
 import numpy as np
+import tico
 import torch
 import torch.ao.quantization.fx._decomposed  # register quantization operators
 from circle_schema import circle
 
 from tico.circle import CircleDocument
 from tico.circle.export import optimize_for_export
-from tico.circle.runtime import ExecutionMode, run_circle
+from tico.circle.runtime import CircleReferenceRuntime, ExecutionMode, run_circle
 from tico.serialize.circle_serializer import build_circle_bytes
 from tico.serialize.quant_param import QPARAM_KEY, QuantParam
 
@@ -40,10 +41,9 @@ class _Quantize(torch.nn.Module):
 
 
 class NarrowQuantizeSerializerTest(unittest.TestCase):
-    def _binary(self, qmin, *, preserve_clipping=True, embedding_clamp=False):
+    def _binary(self, qmin, *, embedding_clamp=False):
         ep = torch.export.export(_Quantize(qmin), (torch.zeros(1, 8),))
         quantize = next(n for n in ep.graph.nodes if n.op == "call_function")
-        quantize.meta["_preserve_affine_clipping"] = preserve_clipping
         quantize.args[0].meta["_embedding_range_clamp_"] = embedding_clamp
         quantize.meta[QPARAM_KEY] = QuantParam(
             dtype="int16", scale=[0.125], zero_point=[7]
@@ -87,11 +87,44 @@ class NarrowQuantizeSerializerTest(unittest.TestCase):
                 result = run_circle(binary, [value], mode=ExecutionMode.FAKE_QUANTIZE)
                 np.testing.assert_array_equal(result.outputs[0], expected)
 
-    def test_existing_narrow_export_keeps_its_independent_clipping_policy(self):
-        document = CircleDocument.from_bytes(
-            self._binary(-32767, preserve_clipping=False)
-        )
-        self.assertEqual(len(document.model.subgraphs[0].operators), 1)
+    def test_affine_folding_preserves_narrow_boundaries(self):
+        class Boundaries(torch.nn.Module):
+            def forward(self, x):
+                fq = torch.fake_quantize_per_tensor_affine
+                full = fq(x, 1.0, 0, -32768, 32767)
+                same = fq(full, 1.0, 0, -32767, 32767)
+                finer = fq(full, 0.5, 0, -32767, 32767)
+                return full, same, finer
+
+        model = Boundaries().eval()
+        sample = torch.tensor([[-32768.0, -32767.0, -16384.0, -16383.0, 0.0, 32767.0]])
+        expected = model(sample)
+        for optimize in (False, True):
+            with self.subTest(optimize=optimize):
+                exported = tico.convert(
+                    model,
+                    (sample,),
+                    config=tico.CompileConfigV1(circle_optimize=optimize),
+                )
+                runtime = CircleReferenceRuntime(exported.circle_binary)
+                codes = runtime.run([sample.short().numpy()]).outputs
+                values = runtime.run(
+                    [sample.numpy()], mode=ExecutionMode.FAKE_QUANTIZE
+                ).outputs
+                self.assertEqual(len(codes), 3)
+                for i, scale in enumerate((1.0, 1.0, 0.5)):
+                    output = runtime.output_tensors[i]
+                    self.assertEqual(output.dtype, np.dtype("int16"))
+                    assert output.quantization is not None
+                    self.assertEqual(output.quantization.scale, (scale,))
+                    self.assertEqual(output.quantization.zero_point, (0,))
+                    np.testing.assert_array_equal(
+                        codes[i], (expected[i] / scale).short().numpy()
+                    )
+                    np.testing.assert_array_equal(values[i], expected[i].numpy())
+                self.assertEqual(
+                    [op.name for op in runtime.program.operators].count("MAXIMUM"), 2
+                )
 
     def test_embedding_preclamp_is_not_duplicated(self):
         document = CircleDocument.from_bytes(self._binary(-32767, embedding_clamp=True))

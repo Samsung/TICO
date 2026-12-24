@@ -182,8 +182,6 @@ def _append_pair(source, domain, before):
         dq = graph.call_function(
             _MDQ if domain.family == "mx" else _ADQ, (q, *domain.params)
         )
-        if domain.family == "affine" and domain.params[2] == -32767:
-            q.meta["_preserve_affine_clipping"] = True
         for new in (q, dq):
             if "nn_module_stack" in before.meta:
                 new.meta["nn_module_stack"] = copy.deepcopy(
@@ -191,33 +189,6 @@ def _append_pair(source, domain, before):
                 )
             set_new_meta_val(new)
     return dq
-
-
-def _preserve_input_clipping(source):
-    """Keep narrow affine saturation in the original boundary chain too."""
-    while isinstance(source, torch.fx.Node):
-        pair = _pair(source)
-        if pair is not None:
-            q, domain = pair
-            if domain.family == "affine" and domain.params[2] == -32767:
-                q.meta["_preserve_affine_clipping"] = True
-            source = _arguments(q)[0]
-        elif source.target == torch.ops.aten.cat.default:
-            for operand in _arguments(source)[0]:
-                _preserve_input_clipping(operand)
-            return
-        elif source.target in _COPIES:
-            source = _arguments(source)[0]
-        elif source.target == operator.getitem:
-            split = source.args[0]
-            if (
-                not isinstance(split, torch.fx.Node)
-                or split.target != torch.ops.aten.split_with_sizes.default
-            ):
-                return
-            source = _arguments(split)[0]
-        else:
-            return
 
 
 def _supported_range(node, domain, role):
@@ -473,8 +444,6 @@ class LegalizeMxAffineDomains(PassBase):
                 proposed = dict(domains)
                 proposed.update({source: output_domain for source in sources})
                 _copy_domain(output_domain, node, proposed)
-                for source in sources:
-                    _preserve_input_clipping(source)
                 converted = []
                 cache = {}
                 for source, domain in zip(sources, known_domains):
@@ -547,10 +516,6 @@ class LegalizeMxAffineDomains(PassBase):
                         "MXINT8",
                         "a scalar tensor has no MX block axis",
                     )
-            if output_domain.family == "affine" and output_domain.params[2] == -32767:
-                q.meta["_preserve_affine_clipping"] = True
-            for source in sources:
-                _preserve_input_clipping(source)
             adapters = {}
             for index, (source, domain) in enumerate(zip(sources, known_domains)):
                 rank = source.meta["val"].ndim

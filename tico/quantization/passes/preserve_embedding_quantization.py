@@ -394,7 +394,7 @@ class PreserveEmbeddingQuantization(PassBase):
                 raise RuntimeError(
                     "Unsupported explicit embedding Quantize storage range"
                 )
-            if args.quant_min == -32767 and not args.tensor.meta.get(
+            if args.is_narrow_int16 and not args.tensor.meta.get(
                 "_embedding_range_clamp_"
             ):
                 lower = float(
