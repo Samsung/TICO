@@ -96,7 +96,10 @@ k ≪ N keeps it cheaper than the full-set replay it replaces. The stage's
 optional `scan_samples` config key caps the `best`-mode silhouette scan:
 the layer choice runs on a deterministic evenly spaced row subsample and the
 winner's selection is recomputed on the full matrix, so the returned
-`SelectionResult` always carries full-set cluster sizes. Scope: the
+`SelectionResult` always carries full-set cluster sizes. With a single
+captured layer, no scan runs at all: the silhouette cannot affect the
+layer choice, so the stage selects representatives for that layer
+directly. Scope: the
 compressed set replaces only the GPTQ stage's replay; PTQ dataset-wide
 activation observers and SMSE sensitivity collection keep the full
 calibration dataset. Activation quantization parameters may still differ
@@ -134,7 +137,11 @@ representative rules (no experimental evidence currently favors either; the
 default follows the reference draft), and second-moment-aware features
 (``pooling="rms"``), comparing the layer-wise relative Hessian error
 ``||H - H_hat||_F / ||H||_F``, downstream quantization accuracy, and
-end-to-end calibration time including feature collection. The Hessian error
+end-to-end calibration time including feature collection and peak host
+memory during feature collection (the collector retains one ``(N, D)``
+float64 CPU tensor per captured layer, so feature storage grows as
+``8 * N * sum(D_l)`` bytes and is not bounded by ``scan_samples``).
+The Hessian error
 comparison will be made at a common scale so that it isolates representative
 selection from sample-count reduction: unweighted and random subsets are
 rescaled by ``N / k`` (equivalently, every estimate is normalized by its
