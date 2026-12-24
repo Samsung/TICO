@@ -98,7 +98,9 @@ the layer choice runs on a deterministic evenly spaced row subsample and the
 winner's selection is recomputed on the full matrix, so the returned
 `SelectionResult` always carries full-set cluster sizes. Scope: the
 compressed set replaces only the GPTQ stage's replay; PTQ dataset-wide
-activation observers and SMSE sensitivity collection keep the full set.
+activation observers and SMSE sensitivity collection keep the full
+calibration dataset. Activation quantization parameters may still differ
+indirectly because compression can change the resulting GPTQ weights.
 
 ## Limitations
 

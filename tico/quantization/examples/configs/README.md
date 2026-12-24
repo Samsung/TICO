@@ -857,11 +857,15 @@ Behavior and scope:
   required keys raise before any replay. Configs whose quantizer does not
   apply `sample_weights` (flagged via the config's `supports_sample_weights`
   capability; for example `variant: universal`) fail loudly.
-- Scope is the GPTQ replay only. `ctx.calibration_inputs` are never
-  modified: PTQ dataset-wide activation observers and GPTQ SMSE sensitivity
-  collection keep the full set, so activation quantization grids do not
-  depend on this section. Note that dataset composition (the selected
-  representatives) now determines the GPTQ Hessian estimate by design.
+- Scope is the GPTQ replay only. Compression affects only the GPTQ replay
+  dataset: `ctx.calibration_inputs` are never modified, so subsequent PTQ
+  dataset-wide activation observers and GPTQ SMSE sensitivity collection
+  continue to use the full calibration dataset. Activation quantization
+  parameters may still differ indirectly because compression can change the
+  resulting GPTQ weights, and those weights change the activation
+  distributions observed during later calibration. Note that dataset
+  composition (the selected representatives) now determines the GPTQ Hessian
+  estimate by design.
 
 ### Qwen3-VL GPTQv2 and FP input caching
 
