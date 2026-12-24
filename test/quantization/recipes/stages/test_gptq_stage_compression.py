@@ -347,6 +347,32 @@ class TestResolveCompressedReplay(unittest.TestCase):
         self.assertIn("mapping-style", str(cm.exception))
         self.assertIn("1-D", str(cm.exception))
 
+    def test_batched_mapping_entries_fail_before_silent_noop(self):
+        # The reviewer's repro: two mapping entries actually carrying four
+        # samples each. The inferred count is two, so with k=2 the early
+        # no-op decision would silently skip compression before the
+        # alignment check runs. The no-op decision is deferred for
+        # unreliable counts, and the alignment check rejects explicitly.
+        batched = [{"x": torch.randn(4, 16)} for _ in range(2)]
+        spec = parse_compression_config({"n_clusters": 2, "seed": 0})
+        with self.assertRaises(ValueError) as cm:
+            resolve_compressed_replay(_KwargModel(), batched, spec)
+        self.assertIn("align", str(cm.exception))
+        self.assertIn("mapping-style", str(cm.exception))
+
+    def test_deferred_noop_when_unreliable_counts_are_confirmed(self):
+        # Single-sample mapping entries: the inferred count is confirmed by
+        # the alignment check, so a k >= N config still runs the no-op path
+        # (after paying the feature-collection replay).
+        inputs = [{"x": t} for t in _clustered_inputs([2, 2])]
+        spec = parse_compression_config({"n_clusters": 4, "seed": 0})
+        with contextlib.redirect_stdout(io.StringIO()) as stdout:
+            replay = resolve_compressed_replay(_KwargModel(), inputs, spec)
+        self.assertIsNone(replay)
+        out = stdout.getvalue()
+        self.assertIn("Collecting", out)
+        self.assertIn("WARNING", out)
+
     def test_scan_samples_caps_scan_and_keeps_full_set_selection(self):
         # The scan runs on the evenly spaced subsample; the winner's
         # selection is recomputed on the full matrix, so the returned

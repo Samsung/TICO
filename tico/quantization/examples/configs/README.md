@@ -867,7 +867,12 @@ Behavior and scope:
 - Weights are raw cluster sizes (`sum == N`), never normalized, so the
   GPTQ damping keeps the full-set Hessian scale.
 - `n_clusters >= N` prints a warning and runs the unchanged full-set path
-  without sample weights. `n_clusters <= 0`, unknown keys, or missing
+  without sample weights. For entry shapes whose sample count cannot be
+  inferred reliably (mapping-style entries, unbatched 1-D entries), the
+  no-op decision is deferred until after feature collection, when the
+  actual feature-row count is known: entries that actually carry more
+  than one sample are then rejected by the alignment check instead of
+  silently skipping compression. `n_clusters <= 0`, unknown keys, or missing
   required keys raise before any replay. Configs whose quantizer does not
   apply `sample_weights` (flagged via the config's `supports_sample_weights`
   capability; for example `variant: universal`) fail loudly.
