@@ -125,6 +125,12 @@ class Gemma4AssistantAdapter(ModelAdapter):
     family = "gemma4_assistant"
     evaluation_targets = frozenset({"assisted"})
 
+    # preserves_calibration_replay stays False (base-class default): assisted
+    # generation makes a model-dependent number of assistant draft calls per
+    # prompt, so the batch count cannot be paired with the prompt list. The
+    # GPTQ stage's calibration-set compression rejects this adapter for that
+    # reason.
+
     # --- Model loading -------------------------------------------------------
 
     @staticmethod

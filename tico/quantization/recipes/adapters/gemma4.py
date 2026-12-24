@@ -103,6 +103,9 @@ class Gemma4Adapter(ModelAdapter):
     """Model adapter for Gemma4 E2B/E4B PTQ and static runtime experiments."""
 
     family = "gemma4"
+    # forward_calibration() runs one model() call per calibration entry, in
+    # order (each call is captured as one batch by the GPTQ catcher).
+    preserves_calibration_replay = True
     evaluation_targets = frozenset(
         {
             "vqa",

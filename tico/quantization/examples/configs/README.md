@@ -863,7 +863,12 @@ Behavior and scope:
 - Replay uses one forward per representative (ascending calibration order)
   with one scalar weight per forward. Batched calibration entries are
   deterministically split per row; entries whose structure cannot be split
-  (e.g. batched mapping-style VLM samples) raise an error.
+  (e.g. batched mapping-style VLM samples) raise an error. The replay
+  contract is enforced: the adapter must declare the
+  `preserves_calibration_replay` capability (one model forward per
+  calibration entry, in order), and the stage verifies after the replay that
+  the captured batch count equals the representative count, so adapters that
+  merge or split entries fail loudly instead of misattributing the weights.
 - Weights are raw cluster sizes (`sum == N`), never normalized, so the
   GPTQ damping keeps the full-set Hessian scale.
 - `n_clusters >= N` prints a warning and runs the unchanged full-set path

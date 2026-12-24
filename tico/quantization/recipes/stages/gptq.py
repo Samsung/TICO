@@ -19,9 +19,11 @@ from typing import Any, Mapping
 import torch
 
 from tico.quantization import convert, prepare
+from tico.quantization.algorithm.gptq.quantizer import GPTQQuantizer
 from tico.quantization.algorithm.gptq.utils import SensitivityCalibrator
 from tico.quantization.config.base import BaseConfig
 from tico.quantization.config.gptq import GPTQConfig, UniversalGPTQConfig
+from tico.quantization.public_interface import QUANTIZER_ATTRIBUTE_NAME
 from tico.quantization.recipes.context import RecipeContext
 from tico.quantization.recipes.data.dataset_config import (
     DEFAULT_CALIBRATION_DATASET,
@@ -378,6 +380,7 @@ class GPTQStage(Stage):
         # knob but drop it in the quantizer are still rejected by validate()
         # below.
         weighted_config: GPTQConfig | None = None
+        expected_batches: int | None = None
         if compression_spec is not None:
             if (
                 not isinstance(gptq_config, GPTQConfig)
@@ -388,13 +391,27 @@ class GPTQStage(Stage):
                     f"supports sample_weights; {gptq_config.name} does "
                     "not apply them."
                 )
+            # The compressed replay pairs one cluster-size weight with one
+            # calibration entry, so the adapter must replay the set with
+            # exactly one model forward per entry, in order. Declared via the
+            # `preserves_calibration_replay` adapter capability; use getattr
+            # so duck-typed adapters (e.g. in tests and out-of-tree fakes)
+            # fail loudly instead of crashing on the attribute.
+            if not getattr(ctx.adapter, "preserves_calibration_replay", False):
+                raise ValueError(
+                    "gptq.compression requires an adapter whose "
+                    "forward_calibration replays exactly one model forward "
+                    "per calibration entry, in order (the adapter capability "
+                    f"`preserves_calibration_replay`); "
+                    f"{type(ctx.adapter).__name__} does not declare it."
+                )
             weighted_config = gptq_config
 
         if self._is_smse_mode(payload):
             payload["sensitivity"] = self._resolve_sensitivity(ctx, payload)
 
         replay_inputs = ctx.calibration_inputs
-        if weighted_config is not None:
+        if weighted_config is not None and compression_spec is not None:
             compressed = resolve_compressed_replay(
                 ctx.require_model(), ctx.calibration_inputs, compression_spec
             )
@@ -402,6 +419,7 @@ class GPTQStage(Stage):
                 replay_inputs = compressed.inputs
                 weighted_config.sample_weights = compressed.sample_weights
                 weighted_config.validate()
+                expected_batches = len(compressed.sample_weights)
 
         print(f"Applying {gptq_config.name} …")
         q_model = prepare(ctx.require_model(), gptq_config, inplace=True)
@@ -412,6 +430,39 @@ class GPTQStage(Stage):
             replay_inputs,
             desc="GPTQ calibration",
         )
+
+        if expected_batches is not None:
+            # Compression replay-contract verification (after the replay,
+            # before the Hessian consumption in convert()): the compressed
+            # set was built as one entry per representative with one scalar
+            # cluster-size weight per entry, and the adapter declared the
+            # order-preserving one-forward-per-entry capability above. So
+            # the number of captured batches must equal the weight count:
+            # an adapter that merged entries into fewer forwards would
+            # misattribute the weights (a merged batch receives only the
+            # first scalar weight across all of its rows, because
+            # GPTQ.add_batch scales the whole batch input by sqrt(w)), and
+            # an adapter that split or replayed extra forwards would leave
+            # weights unapplied. Reordering is not observable through the
+            # count; it is excluded by the capability declaration instead.
+            quantizer = getattr(q_model, QUANTIZER_ATTRIBUTE_NAME, None)
+            if not isinstance(quantizer, GPTQQuantizer):
+                raise ValueError(
+                    "gptq.compression replay verification requires the "
+                    "classic GPTQ quantizer; got "
+                    f"{type(quantizer).__name__}."
+                )
+            if quantizer.num_batches != expected_batches:
+                raise ValueError(
+                    "gptq.compression requires exactly one captured "
+                    f"calibration batch per representative: captured "
+                    f"{quantizer.num_batches} batches for "
+                    f"{expected_batches} weighted representatives. The "
+                    "adapter merged, split or dropped replay entries; "
+                    "one forward per entry is required so each "
+                    "cluster-size weight scales only its own "
+                    "representative's rows."
+                )
 
         ctx.model = convert(q_model, inplace=True)
         return ctx
