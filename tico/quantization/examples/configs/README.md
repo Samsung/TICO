@@ -846,6 +846,20 @@ Behavior and scope:
   recomputed on the full set, so cluster sizes keep the full-set scale and
   only the layer choice depends on the subsample. `scan_samples` must
   exceed `n_clusters` and is rejected for `features: concat` (no scan).
+  With a single captured layer no scan runs at all: the silhouette cannot
+  affect the layer choice, so representatives for that layer are selected
+  directly.
+- Feature collection itself retains one `(N, D)` float64 CPU tensor per
+  captured layer: total host storage is `8 * N * sum(D_l)` bytes over the
+  captured layers, collected in full before any subsampling —
+  `scan_samples` bounds only the silhouette scan, not this storage. For a
+  Llama-3.2-1B-like model (16 decoder layers, hidden size 2 048,
+  intermediate size 8 192) with every `nn.Linear` input captured including
+  the LM head (about 297 000 feature dimensions), that is roughly 0.3 GiB
+  at N=128, 1.2 GiB at N=512 and 2.4 GiB at N=1 024, plus temporary
+  allocations during clustering. For large calibration sets, capture a
+  short explicit `layers` list (one or two candidate layers) instead of
+  every `nn.Linear`.
 - Replay uses one forward per representative (ascending calibration order)
   with one scalar weight per forward. Batched calibration entries are
   deterministically split per row; entries whose structure cannot be split

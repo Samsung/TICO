@@ -350,7 +350,9 @@ class TestResolveCompressedReplay(unittest.TestCase):
     def test_scan_samples_caps_scan_and_keeps_full_set_selection(self):
         # The scan runs on the evenly spaced subsample; the winner's
         # selection is recomputed on the full matrix, so the returned
-        # weights are full-set cluster sizes, not scan-set sizes.
+        # weights are full-set cluster sizes, not scan-set sizes. A
+        # multi-layer model is required: a single captured layer skips the
+        # scan entirely (the silhouette cannot affect the layer choice).
         inputs = _clustered_inputs([5, 3, 4])
         spec = parse_compression_config({"n_clusters": 3, "seed": 0, "scan_samples": 5})
         seen_rows: list[int] = []
@@ -363,10 +365,10 @@ class TestResolveCompressedReplay(unittest.TestCase):
 
         with mock.patch.object(gptq_compression_mod, "select_best_layer", spy):
             with contextlib.redirect_stdout(io.StringIO()) as stdout:
-                replay = resolve_compressed_replay(torch.nn.Linear(16, 8), inputs, spec)
+                replay = resolve_compressed_replay(_TwoLinearModel(), inputs, spec)
         assert replay is not None
-        # The scan saw only the subsample.
-        self.assertEqual(seen_rows, [5])
+        # The scan saw only the subsample (both captured layers).
+        self.assertEqual(seen_rows, [5, 5])
         # Full-set selection: raw cluster sizes keep the full-set scale.
         self.assertEqual(replay.sample_weights, [5.0, 3.0, 4.0])
         self.assertEqual(sum(replay.sample_weights), 12)
@@ -374,15 +376,15 @@ class TestResolveCompressedReplay(unittest.TestCase):
 
     def test_scan_samples_at_or_above_n_scans_full_set(self):
         # A cap at or above the row count is a no-op: identical output to
-        # the uncapped config.
+        # the uncapped config. Multi-layer model (see the caps test above).
         inputs = _clustered_inputs([5, 3, 4])
         uncapped = resolve_compressed_replay(
-            torch.nn.Linear(16, 8),
+            _TwoLinearModel(),
             inputs,
             parse_compression_config({"n_clusters": 3, "seed": 0}),
         )
         capped = resolve_compressed_replay(
-            torch.nn.Linear(16, 8),
+            _TwoLinearModel(),
             inputs,
             parse_compression_config({"n_clusters": 3, "seed": 0, "scan_samples": 12}),
         )
@@ -413,6 +415,43 @@ class TestResolveCompressedReplay(unittest.TestCase):
         replay = resolve_compressed_replay(model, inputs, spec)
         assert replay is not None
         self.assertEqual(replay.chosen_layer, "m.0")
+
+    def test_single_candidate_layer_skips_best_layer_scan(self):
+        # One captured layer: the silhouette cannot affect the layer
+        # choice, so select_best_layer (the O(N^2) scan) must not run at
+        # all — even with scan_samples configured.
+        inputs = _clustered_inputs([5, 3, 4])
+        spec = parse_compression_config(
+            {"n_clusters": 3, "seed": 0, "layers": ["m.0"], "scan_samples": 5}
+        )
+        with mock.patch.object(
+            gptq_compression_mod, "select_best_layer"
+        ) as scan_mock:
+            replay = resolve_compressed_replay(_TwoLinearModel(), inputs, spec)
+        assert replay is not None
+        scan_mock.assert_not_called()
+        self.assertEqual(replay.chosen_layer, "m.0")
+        self.assertEqual(replay.result.chosen_layer, "m.0")
+        # Full-set selection with raw cluster sizes, in ascending order.
+        self.assertEqual(replay.sample_weights, [5.0, 3.0, 4.0])
+
+    def test_single_candidate_layer_supports_k_one(self):
+        # k=1 has no defined silhouette, so the previous best-layer path
+        # rejected it even with a single candidate layer; the direct
+        # selection accepts it.
+        inputs = _clustered_inputs([5, 3, 4])
+        spec = parse_compression_config(
+            {"n_clusters": 1, "seed": 0, "layers": ["m.0"]}
+        )
+        with mock.patch.object(
+            gptq_compression_mod, "select_best_layer"
+        ) as scan_mock:
+            replay = resolve_compressed_replay(_TwoLinearModel(), inputs, spec)
+        assert replay is not None
+        scan_mock.assert_not_called()
+        self.assertEqual(replay.chosen_layer, "m.0")
+        self.assertEqual(len(replay.inputs), 1)
+        self.assertEqual(replay.sample_weights, [12.0])
 
     def test_concat_features_mode(self):
         model = _TwoLinearModel()

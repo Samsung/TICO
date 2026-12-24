@@ -104,7 +104,9 @@ class CompressionSpec:
             winner's selection is recomputed on the full matrix. The
             silhouette scan materializes an ``N x N`` pairwise-distance
             matrix (~0.8 GB at N=10 000 in float64), so this bounds the
-            scan memory on large calibration sets. Ignored when the set is
+            scan memory on large calibration sets. No scan runs at all when
+            a single candidate layer is captured (the silhouette cannot
+            affect the layer choice). Ignored when the set is
             smaller than the cap; rejected for ``features="concat"``.
     """
 
@@ -398,7 +400,28 @@ def resolve_compressed_replay(
         )
         chosen_layer: str | None = None
     else:
-        if spec.scan_samples is not None and n_rows > spec.scan_samples:
+        if len(features) == 1:
+            # Single candidate layer: the silhouette cannot affect the
+            # layer choice, so skip the O(N^2) silhouette computation
+            # entirely — select_best_layer would run the very same
+            # clustering and then score it for nothing (and with
+            # scan_samples, cluster the full set a second time). It also
+            # unlocks k=1, which the silhouette criterion rejects. Stamp
+            # the layer key for provenance, matching select_best_layer's
+            # SelectionResult.
+            chosen_layer = next(iter(features))
+            result = dataclasses.replace(
+                select_representatives(
+                    features[chosen_layer],
+                    spec.n_clusters,
+                    seed=spec.seed,
+                    projection=spec.projection,  # type: ignore[arg-type]
+                    n_components=spec.n_components,
+                    representative=spec.mode,  # type: ignore[arg-type]
+                ),
+                chosen_layer=chosen_layer,
+            )
+        elif spec.scan_samples is not None and n_rows > spec.scan_samples:
             # Cap the O(N^2) silhouette scan on a deterministic evenly
             # spaced row subsample; only the layer choice is made on the
             # scan set — the winner's selection is recomputed on the full
