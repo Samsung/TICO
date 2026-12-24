@@ -284,6 +284,27 @@ def _entry_row_count(entry: Any) -> int:
     return 1
 
 
+def _entry_row_count_is_reliable(entry: Any) -> bool:
+    """Whether :func:`_entry_row_count` can be trusted for this entry.
+
+    The collector infers feature rows from the captured activations, not
+    from the entry structure. Tensor samples with ``dim >= 2`` and
+    sequences whose first tensor has ``dim >= 2`` carry the batch on
+    dimension 0, so the inferred count is reliable. Mapping-style entries,
+    1-D entries (a ``(T,)`` token-id entry pools to ``T`` feature rows)
+    and custom objects cannot be counted reliably: their inferred count
+    of 1 is provisional and must be confirmed by the feature-row
+    alignment check before any decision is based on it.
+    """
+    if isinstance(entry, torch.Tensor):
+        return entry.dim() > 1
+    if isinstance(entry, Sequence) and not isinstance(entry, (str, bytes)):
+        for item in entry:
+            if isinstance(item, torch.Tensor):
+                return item.dim() > 1
+    return False
+
+
 def _split_entry_per_row(entry: Any, batch: int, *, index: int) -> list[Any]:
     """Split one batched calibration entry into ``batch`` per-row entries.
 
@@ -340,7 +361,10 @@ def resolve_compressed_replay(
     Returns:
         ``None`` when ``n_clusters >= N`` (nothing to compress); the caller
         keeps the full replay set without sample weights. A warning is
-        printed so the no-op is not silent.
+        printed so the no-op is not silent. For entry shapes whose sample
+        count cannot be inferred reliably (mapping-style entries, 1-D
+        entries), the no-op decision is deferred until after feature
+        collection, when the actual row count is known.
 
     Raises:
         ValueError: If there are no calibration inputs, the collected
@@ -354,7 +378,16 @@ def resolve_compressed_replay(
         )
     rows = [_entry_row_count(entry) for entry in calibration_inputs]
     n_samples = sum(rows)
-    if spec.n_clusters >= n_samples:
+    # Mapping-style entries, 1-D entries and custom objects cannot have
+    # their sample count inferred reliably; a batched one would undercount
+    # n_samples and silently take the no-op path below before the
+    # alignment check can reject the unsupported shape. Defer the no-op
+    # decision for such sets: pay the feature-collection replay, then let
+    # the alignment check reject (or confirm) the inferred counts.
+    counts_reliable = all(
+        _entry_row_count_is_reliable(entry) for entry in calibration_inputs
+    )
+    if spec.n_clusters >= n_samples and counts_reliable:
         print(
             f"[GPTQ] WARNING: compression.n_clusters ({spec.n_clusters}) >= "
             f"the number of calibration samples ({n_samples}); nothing to "
@@ -387,6 +420,16 @@ def resolve_compressed_replay(
             "feature rows); provide one (1, T) tensor sample per entry to "
             "use compression."
         )
+    # Deferred no-op decision (see above): the inferred counts were
+    # confirmed by the alignment check (n_rows == n_samples), so the set
+    # may still be smaller than n_clusters.
+    if not counts_reliable and spec.n_clusters >= n_rows:
+        print(
+            f"[GPTQ] WARNING: compression.n_clusters ({spec.n_clusters}) >= "
+            f"the number of calibration samples ({n_rows}); nothing to "
+            "compress. Running the full calibration set without sample weights."
+        )
+        return None
 
     if spec.features == "concat":
         matrix = concatenate_layer_features(features)
