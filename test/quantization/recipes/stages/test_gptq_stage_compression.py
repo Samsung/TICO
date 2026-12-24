@@ -802,6 +802,67 @@ class TestGPTQStageCompression(unittest.TestCase):
         self.assertIn("sample_weights", str(cm.exception))
         self.assertIsNone(adapter.forwarded)
 
+    def test_invalid_compression_skips_smse_sensitivity(self):
+        # The compression section is parsed and validated before the SMSE
+        # sensitivity resolution: a doomed section must not pay the
+        # forward/backward sensitivity passes or write a sensitivity cache.
+        torch.manual_seed(123)
+        adapter = _ReplayAdapter()
+        ctx = RecipeContext(
+            cfg={},
+            adapter=adapter,
+            model=_TwoLinearModel().eval(),
+            calibration_inputs=_clustered_inputs([4, 4]),
+        )
+        with mock.patch.object(GPTQStage, "_resolve_sensitivity") as smse_mock:
+            with self.assertRaises(ValueError) as cm:
+                with (
+                    contextlib.redirect_stdout(io.StringIO()),
+                    _stub_adapters_module(),
+                ):
+                    GPTQStage().run(
+                        ctx,
+                        {
+                            "name": "gptq",
+                            "show_progress": False,
+                            "mse": "smse",
+                            "sensitivity": {"mode": "save", "path": "sens.pt"},
+                            "compression": {"n_clusters": 0, "seed": 0},
+                        },
+                    )
+        smse_mock.assert_not_called()
+        self.assertIn("n_clusters", str(cm.exception))
+        self.assertIsNone(adapter.forwarded)
+
+    def test_unsupported_quantizer_skips_smse_sensitivity(self):
+        # A quantizer that drops sample_weights fails before the SMSE
+        # sensitivity resolution: no sensitivity passes, no cache write.
+        torch.manual_seed(123)
+        adapter = _ReplayAdapter()
+        ctx = RecipeContext(
+            cfg={},
+            adapter=adapter,
+            model=_TwoLinearModel().eval(),
+            calibration_inputs=_clustered_inputs([4, 4]),
+        )
+        with mock.patch.object(GPTQStage, "_resolve_sensitivity") as smse_mock:
+            with self.assertRaises(ValueError) as cm:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    GPTQStage().run(
+                        ctx,
+                        {
+                            "name": "gptq",
+                            "variant": "universal",
+                            "show_progress": False,
+                            "mse": "smse",
+                            "sensitivity": {"mode": "save", "path": "sens.pt"},
+                            "compression": {"n_clusters": 2, "seed": 0},
+                        },
+                    )
+        smse_mock.assert_not_called()
+        self.assertIn("sample_weights", str(cm.exception))
+        self.assertIsNone(adapter.forwarded)
+
     def test_universal_variant_rejects_compression_loudly(self):
         # The universal quantizer drops sample_weights; the stage must fail
         # before the replays instead of silently ignoring the knob.
