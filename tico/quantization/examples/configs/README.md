@@ -890,8 +890,11 @@ Behavior and scope:
   silently skipping compression. `n_clusters <= 0`, unknown keys, or missing
   required keys raise before any replay. `n_clusters: 1` requires
   `features: concat` (no silhouette) or a single captured layer with the
-  default `features: best`; with several candidate layers it is rejected
-  before feature collection. Configs whose quantizer does not
+  default `features: best`; with several candidate layers it is rejected by
+  a model-structure preflight before the SMSE sensitivity resolution and
+  before feature collection, so a doomed config pays neither the
+  forward/backward sensitivity passes (and writes no sensitivity cache)
+  nor the collection forwards. Configs whose quantizer does not
   apply `sample_weights` (flagged via the config's `supports_sample_weights`
   capability; for example `variant: universal`) fail loudly.
 - Scope is the GPTQ replay only. Compression affects only the GPTQ replay
