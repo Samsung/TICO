@@ -1181,21 +1181,44 @@ class TestGPTQStageCompression(unittest.TestCase):
         with mock.patch.object(
             GPTQStage, "_resolve_sensitivity", return_value=_AnyModuleSensitivity()
         ) as smse_mock:
-            with (
-                contextlib.redirect_stdout(io.StringIO()),
-                _stub_adapters_module(),
-            ):
-                GPTQStage().run(
-                    ctx,
-                    {
-                        "name": "gptq",
-                        "show_progress": False,
-                        "mse": "smse",
-                        "sensitivity": {"mode": "save", "path": "unused.pt"},
-                        "compression": {"n_clusters": 2, "seed": 0},
-                    },
+            # Inspect the quantizer's config at prepare() time (after the
+            # replay, convert() has already consumed the Hessians): both the
+            # resolved sensitivity tensors and the compressed cluster-size
+            # weights must have reached the quantizer's config.
+            captured: dict[str, Any] = {}
+            real_prepare = gptq_mod.prepare
+
+            def prepare_spy(model, quant_config=None, **kwargs):
+                q_model = real_prepare(model, quant_config, **kwargs)
+                quantizer = getattr(q_model, "tico_quantizer", None)
+                captured["sensitivity"] = getattr(quantizer.config, "sensitivity", None)
+                captured["sample_weights"] = getattr(
+                    quantizer.config, "sample_weights", None
                 )
+                return q_model
+
+            with mock.patch.object(gptq_mod, "prepare", prepare_spy):
+                with (
+                    contextlib.redirect_stdout(io.StringIO()),
+                    _stub_adapters_module(),
+                ):
+                    GPTQStage().run(
+                        ctx,
+                        {
+                            "name": "gptq",
+                            "show_progress": False,
+                            "mse": "smse",
+                            "sensitivity": {"mode": "save", "path": "unused.pt"},
+                            "compression": {"n_clusters": 2, "seed": 0},
+                        },
+                    )
         smse_mock.assert_called_once()
+        # The resolved sensitivity tensors reached the quantizer (identity:
+        # the exact dict the resolver returned, not the raw config mapping).
+        self.assertIs(captured["sensitivity"], smse_mock.return_value)
+        # The cluster-size weights reached the quantizer too: two
+        # representatives for two clusters of four samples each.
+        self.assertEqual(captured["sample_weights"], [4.0, 4.0])
         assert adapter.forwarded is not None
         self.assertEqual(len(adapter.forwarded[2]), 2)
 
