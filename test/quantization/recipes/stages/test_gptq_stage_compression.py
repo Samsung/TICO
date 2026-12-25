@@ -1191,7 +1191,10 @@ class TestGPTQStageCompression(unittest.TestCase):
             def prepare_spy(model, quant_config=None, **kwargs):
                 q_model = real_prepare(model, quant_config, **kwargs)
                 quantizer = getattr(q_model, "tico_quantizer", None)
-                captured["sensitivity"] = getattr(quantizer.config, "sensitivity", None)
+                assert quantizer is not None
+                captured["sensitivity"] = getattr(
+                    quantizer.config, "sensitivity", None
+                )
                 captured["sample_weights"] = getattr(
                     quantizer.config, "sample_weights", None
                 )
