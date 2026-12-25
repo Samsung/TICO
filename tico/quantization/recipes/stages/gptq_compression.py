@@ -35,7 +35,9 @@ Audit decisions (T11b, recorded here and in the owning docs):
   per-representative forwards are exactly faithful. The contract is enforced
   by the stage, not assumed: the adapter must declare the
   ``preserves_calibration_replay`` capability (one forward per entry, in
-  order) and the stage verifies after the replay that the captured batch
+  order; a subclass that overrides ``forward_calibration`` must redeclare it
+  in its own class body, since the count verification cannot observe
+  reordering) and the stage verifies after the replay that the captured batch
   count equals the number of representatives (checked again by
   ``GPTQQuantizer._resolve_sample_weights`` for the
   fewer-weights-than-captured-batches direction).

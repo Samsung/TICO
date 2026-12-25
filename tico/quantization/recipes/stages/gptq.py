@@ -405,6 +405,31 @@ class GPTQStage(Stage):
                     f"`preserves_calibration_replay`); "
                     f"{type(ctx.adapter).__name__} does not declare it."
                 )
+            # The capability is inherited, so a subclass that overrides
+            # `forward_calibration()` (e.g. to reorder or post-process the
+            # replay entries) would silently keep the base class's
+            # declaration without honoring its contract — and the captured
+            # batch-count verification below cannot observe reordering.
+            # Require an explicit redeclaration in the overriding class body
+            # so the replay contract is a conscious decision of the adapter
+            # author, not an accident of inheritance.
+            adapter_cls = type(ctx.adapter)
+            if (
+                "forward_calibration" in adapter_cls.__dict__
+                and "preserves_calibration_replay" not in adapter_cls.__dict__
+            ):
+                raise ValueError(
+                    "gptq.compression requires adapters that override "
+                    "forward_calibration() to redeclare "
+                    "`preserves_calibration_replay` explicitly in their "
+                    f"class body; {adapter_cls.__name__} overrides "
+                    "forward_calibration() but only inherits the capability "
+                    "declaration, so the one-forward-per-entry contract "
+                    "cannot be verified. Declare "
+                    "`preserves_calibration_replay = True` only if the "
+                    "override still runs exactly one model forward per "
+                    "calibration entry, in order; declare False otherwise."
+                )
             # The compressed replay overwrites sample_weights with the raw
             # cluster sizes of the selected representatives, so an explicit
             # user-provided weighting would be silently discarded on the

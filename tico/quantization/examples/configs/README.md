@@ -870,7 +870,9 @@ Behavior and scope:
   (e.g. batched mapping-style VLM samples) raise an error. The replay
   contract is enforced: the adapter must declare the
   `preserves_calibration_replay` capability (one model forward per
-  calibration entry, in order), and the stage verifies after the replay that
+  calibration entry, in order; a subclass that overrides
+  `forward_calibration` must redeclare it in its own class body), and the
+  stage verifies after the replay that
   the captured batch count equals the representative count, so adapters that
   merge or split entries fail loudly instead of misattributing the weights.
 - Weights are raw cluster sizes (`sum == N`), never normalized, so the
