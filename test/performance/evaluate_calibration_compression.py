@@ -230,7 +230,6 @@ def _recipe_cfg(args: argparse.Namespace) -> dict[str, Any]:
     }
 
 
-
 def _fresh_context(
     args: argparse.Namespace, calib_inputs: list[Any]
 ) -> tuple[RecipeContext, LlamaAdapter]:
@@ -372,15 +371,12 @@ def _run_method(
     }
 
 
-
 def main() -> None:
     parser = argparse.ArgumentParser(
         description=__doc__,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    parser.add_argument(
-        "--model", default="TinyLlama/TinyLlama-1.1B-Chat-v1.0"
-    )
+    parser.add_argument("--model", default="TinyLlama/TinyLlama-1.1B-Chat-v1.0")
     parser.add_argument("--n-samples", type=int, default=128)
     parser.add_argument("--k", type=int, default=32)
     parser.add_argument("--seq-len", type=int, default=2048)
@@ -439,7 +435,8 @@ def main() -> None:
             run = _run_method(args, method, seed, calib_inputs, h_full)
             results["runs"].append(run)
             print(
-                f"{method}" + (f"(seed={seed})" if method == "random" else "")
+                f"{method}"
+                + (f"(seed={seed})" if method == "random" else "")
                 + f": ppl {run['ppl']:.3f}, hessian mean "
                 f"{run['hessian']['mean']:.4f} max {run['hessian']['max']:.4f}, "
                 f"gptq {run['timings']['gptq']:.1f}s, ptq "
@@ -465,6 +462,7 @@ def main() -> None:
     # Aggregate the random baseline across seeds.
     random_runs = [r for r in results["runs"] if r["method"] == "random"]
     if random_runs:
+
         def _agg(key: str) -> dict[str, float]:
             values = [r[key] for r in random_runs]
             mean = sum(values) / len(values)
@@ -476,12 +474,8 @@ def main() -> None:
             "hessian_mean": _agg("hessian_mean"),
             "hessian_max": _agg("hessian_max"),
             "gptq_time": {
-                "mean": statistics.mean(
-                    r["timings"]["gptq"] for r in random_runs
-                ),
-                "std": statistics.stdev(
-                    r["timings"]["gptq"] for r in random_runs
-                ),
+                "mean": statistics.mean(r["timings"]["gptq"] for r in random_runs),
+                "std": statistics.stdev(r["timings"]["gptq"] for r in random_runs),
             },
         }
     with open(args.output, "w", encoding="utf-8") as f:
@@ -492,4 +486,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-

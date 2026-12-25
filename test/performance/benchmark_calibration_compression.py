@@ -96,7 +96,10 @@ def _make_samples(
     labels: list[int] = []
     for cluster, size in enumerate(sizes):
         for _ in range(size):
-            x = centers[cluster] + torch.randn(dim, generator=generator) * scales[cluster]
+            x = (
+                centers[cluster]
+                + torch.randn(dim, generator=generator) * scales[cluster]
+            )
             samples.append(x.reshape(1, -1).clone())
             labels.append(cluster)
     return samples, labels
@@ -457,4 +460,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-

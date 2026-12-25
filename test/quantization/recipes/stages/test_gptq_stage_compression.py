@@ -483,9 +483,7 @@ class TestResolveCompressedReplay(unittest.TestCase):
         spec = parse_compression_config(
             {"n_clusters": 3, "seed": 0, "layers": ["m.0"], "scan_samples": 5}
         )
-        with mock.patch.object(
-            gptq_compression_mod, "select_best_layer"
-        ) as scan_mock:
+        with mock.patch.object(gptq_compression_mod, "select_best_layer") as scan_mock:
             replay = resolve_compressed_replay(_TwoLinearModel(), inputs, spec)
         assert replay is not None
         scan_mock.assert_not_called()
@@ -499,12 +497,8 @@ class TestResolveCompressedReplay(unittest.TestCase):
         # rejected it even with a single candidate layer; the direct
         # selection accepts it.
         inputs = _clustered_inputs([5, 3, 4])
-        spec = parse_compression_config(
-            {"n_clusters": 1, "seed": 0, "layers": ["m.0"]}
-        )
-        with mock.patch.object(
-            gptq_compression_mod, "select_best_layer"
-        ) as scan_mock:
+        spec = parse_compression_config({"n_clusters": 1, "seed": 0, "layers": ["m.0"]})
+        with mock.patch.object(gptq_compression_mod, "select_best_layer") as scan_mock:
             replay = resolve_compressed_replay(_TwoLinearModel(), inputs, spec)
         assert replay is not None
         scan_mock.assert_not_called()
@@ -540,9 +534,7 @@ class TestResolveCompressedReplay(unittest.TestCase):
         # k=1 stays valid for best when a single candidate layer is
         # captured: the silhouette cannot affect the layer choice.
         inputs = _clustered_inputs([4])
-        spec = parse_compression_config(
-            {"n_clusters": 1, "seed": 0, "layers": ["m.0"]}
-        )
+        spec = parse_compression_config({"n_clusters": 1, "seed": 0, "layers": ["m.0"]})
         replay = resolve_compressed_replay(_TwoLinearModel(), inputs, spec)
         assert replay is not None
         self.assertEqual(replay.sample_weights, [4.0])
@@ -1192,9 +1184,7 @@ class TestGPTQStageCompression(unittest.TestCase):
                 q_model = real_prepare(model, quant_config, **kwargs)
                 quantizer = getattr(q_model, "tico_quantizer", None)
                 assert quantizer is not None
-                captured["sensitivity"] = getattr(
-                    quantizer.config, "sensitivity", None
-                )
+                captured["sensitivity"] = getattr(quantizer.config, "sensitivity", None)
                 captured["sample_weights"] = getattr(
                     quantizer.config, "sample_weights", None
                 )
