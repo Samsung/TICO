@@ -222,3 +222,60 @@ high-water RSS includes imports, inputs, setup and earlier runs in the same work
 CUDA workers additionally report incremental allocated-memory peaks for timed scoring.
 Compare the same cases/options and inspect the recorded source hash and baseline
 commit when reproducing results. Outputs belong outside the repository.
+
+## Calibration-set compression evaluation (synthetic)
+
+`benchmark_calibration_compression.py` evaluates the GPTQ-stage calibration-set
+compression (T11b) on a deterministic six-layer MLP with cluster-structured
+synthetic data. It is CPU-only, requires no model download and completes in
+seconds to minutes. It runs the fixed-calibration-budget comparison: full set, evenly spaced
+subsampling, true random subsampling over several seeds (mean ± std), and
+mean-/RMS-pooled weighted and unweighted K-Means selection. Metrics are the
+layer-wise relative Hessian Frobenius error at the common full-set scale
+(unweighted subsets are rescaled by `N/k`), the relative output error of the
+production GPTQ-quantized MLP, wall time, and — in the `shared` center mode —
+the per-cluster test error attributable to each calibration cluster.
+
+`--center-mode` selects the data regime: `shared` gives calibration and test
+samples the same cluster centers (independent within-cluster noise), so a
+per-cluster test error can be attributed to a specific calibration cluster;
+`independent` draws the test centers with a different seed and measures the
+distribution-shift behavior. `--tied-pair` gives two clusters one center with
+different noise scales, the regime where mean-pooled and RMS-pooled clustering
+features diverge.
+
+```bash
+python3 -m test.performance.benchmark_calibration_compression \
+  --cluster-sizes 40 20 10 6 3 1 --k 16 --seeds 5 --center-mode both \
+  --output /tmp/compression_synthetic.json
+
+# Mean-vs-RMS pooling probe: two clusters share a center, different scales.
+python3 -m test.performance.benchmark_calibration_compression \
+  --k 16 --seeds 5 --tied-pair --noise-scales 8 0.25 1 1 1 1 \
+  --output /tmp/compression_synthetic_tied.json
+```
+
+## Calibration-set compression evaluation (real LLM)
+
+`evaluate_calibration_compression.py` runs the same evaluation matrix on a real
+causal LM through the production recipe machinery (`GPTQStage`, `PTQStage`,
+`LlamaAdapter`, `resolve_compressed_replay`). It requires `transformers`,
+`datasets`, a GPU and a cached checkpoint; it is not part of any test suite.
+At a fixed budget `k` out of `N` calibration samples it reports WikiText-2
+perplexity of the fake-quantized model (plus the floating-point reference),
+the per-layer relative Hessian Frobenius error accumulated on the
+floating-point model at the common full-set scale, the phase timings
+(selection / GPTQ / PTQ) and the peak GPU memory.
+
+```bash
+python3 -m test.performance.evaluate_calibration_compression \
+  --model TinyLlama/TinyLlama-1.1B-Chat-v1.0 \
+  --n-samples 128 --k 32 --random-seeds 5 \
+  --output /tmp/compression_llm.json
+```
+
+The GPTQ and PTQ payloads mirror `examples/configs/llama_quantize.yaml` with
+the spinquant and sensitivity steps disabled, so the comparison isolates the
+calibration replay set. PTQ activation calibration always keeps the full
+calibration set, matching the production compression scope.
+
