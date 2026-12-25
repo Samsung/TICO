@@ -277,7 +277,12 @@ adapter among the built-ins: assisted generation makes a model-dependent
 number of assistant draft calls per prompt). After the replay, the stage also
 verifies that the captured batch count equals the representative count, which
 catches merging and splitting even in a wrongly-declared adapter; reordering
-remains the adapter's declared guarantee.
+remains the adapter's declared guarantee. Because the capability is
+inherited, a subclass that overrides `forward_calibration()` must redeclare
+`preserves_calibration_replay` explicitly in its own class body (the GPTQ
+stage's compression rejects an override that only inherits the declaration:
+the override may reorder or post-process entries in a way the inherited
+declaration no longer describes).
 
 ## PTQ calibration and replay
 
@@ -538,7 +543,10 @@ Before merging a new adapter:
   `build_calibration_inputs`.
 - `preserves_calibration_replay` is set (or deliberately left `False` with a
   comment) according to whether `forward_calibration` runs exactly one model
-  forward per calibration entry, in order.
+  forward per calibration entry, in order. A subclass that overrides
+  `forward_calibration` must redeclare it in its own class body — the GPTQ
+  stage's compression rejects an override that only inherits the
+  declaration.
 - `build_ptq_config` does not mutate global state.
 - Evaluation targets are registered with canonical names and have no aliases.
 - Evaluation and export are optional and respect `enabled: false` when no exclusive selector is configured.

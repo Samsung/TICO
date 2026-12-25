@@ -115,12 +115,16 @@ class _ReplayAdapter:
 
 
 class _MergingReplayAdapter(_ReplayAdapter):
-    """Declares the replay capability but merges entries pairwise.
+    """Redeclares the replay capability but merges entries pairwise.
 
     The reviewer's repro: the compression set is delivered one representative
     per entry, but the adapter combines two entries into one forward while
-    preserving their order. Count validation must reject it.
+    preserving their order. The capability is redeclared explicitly (a
+    knowing opt-in that violates its contract), so the subclass-redeclaration
+    gate passes and the captured-count validation must reject it.
     """
+
+    preserves_calibration_replay = True
 
     def forward_calibration(self, ctx, model, calibration_inputs, *, desc):
         self.forwarded = (ctx, model, calibration_inputs, desc)
@@ -835,6 +839,89 @@ class TestGPTQStageCompression(unittest.TestCase):
         resolve_mock.assert_not_called()
         self.assertIn("preserves_calibration_replay", str(cm.exception))
         self.assertIsNone(adapter.forwarded)
+
+    def test_inherited_capability_with_forward_override_rejected(self):
+        # Reviewer round #10: `preserves_calibration_replay` is inherited, so
+        # a subclass that overrides `forward_calibration()` (e.g. to reorder
+        # the replay entries) silently keeps the base declaration without
+        # honoring its contract — and the captured-batch count cannot detect
+        # reordering. The stage must reject such an adapter before the
+        # feature collection and any replay unless the capability is
+        # redeclared explicitly in the overriding class body.
+        class _ReorderingAdapter(_ReplayAdapter):
+            # Reviewer's repro: reverses the delivered entries while
+            # inheriting preserves_calibration_replay = True.
+            def forward_calibration(self, ctx, model, calibration_inputs, *, desc):
+                super().forward_calibration(
+                    ctx,
+                    model,
+                    list(reversed(calibration_inputs)),
+                    desc=desc,
+                )
+
+        torch.manual_seed(123)
+        adapter = _ReorderingAdapter()
+        ctx = RecipeContext(
+            cfg={},
+            adapter=adapter,
+            model=_TwoLinearModel().eval(),
+            calibration_inputs=_clustered_inputs([2, 2]),
+        )
+        with mock.patch.object(gptq_mod, "resolve_compressed_replay") as resolve_mock:
+            with self.assertRaises(ValueError) as cm:
+                with (
+                    contextlib.redirect_stdout(io.StringIO()),
+                    _stub_adapters_module(),
+                ):
+                    GPTQStage().run(
+                        ctx,
+                        {
+                            "name": "gptq",
+                            "show_progress": False,
+                            "compression": {"n_clusters": 2, "seed": 0},
+                        },
+                    )
+        resolve_mock.assert_not_called()
+        self.assertIn("preserves_calibration_replay", str(cm.exception))
+        self.assertIn("forward_calibration", str(cm.exception))
+        self.assertIsNone(adapter.forwarded)
+
+    def test_redeclared_capability_with_forward_override_accepted(self):
+        # The redeclaration gate is an explicit opt-in, not a ban on
+        # overriding: a subclass that overrides forward_calibration() and
+        # redeclares `preserves_calibration_replay = True` in its own class
+        # body runs the compressed replay (the declaration is the adapter
+        # author's conscious contract acceptance).
+        class _RedeclaringAdapter(_ReplayAdapter):
+            preserves_calibration_replay = True  # explicit redeclaration
+
+            def forward_calibration(self, ctx, model, calibration_inputs, *, desc):
+                super().forward_calibration(ctx, model, calibration_inputs, desc=desc)
+
+        torch.manual_seed(123)
+        adapter = _RedeclaringAdapter()
+        ctx = RecipeContext(
+            cfg={},
+            adapter=adapter,
+            model=_TwoLinearModel().eval(),
+            calibration_inputs=_clustered_inputs([4, 4]),
+        )
+        with (
+            contextlib.redirect_stdout(io.StringIO()),
+            _stub_adapters_module(),
+        ):
+            GPTQStage().run(
+                ctx,
+                {
+                    "name": "gptq",
+                    "show_progress": False,
+                    "compression": {"n_clusters": 2, "seed": 0},
+                },
+            )
+        # The compressed replay ran end to end: two representatives
+        # delivered, two batches captured, no contract violation raised.
+        assert adapter.forwarded is not None
+        self.assertEqual(len(adapter.forwarded[2]), 2)
 
     def test_merged_batches_rejected_by_captured_count_check(self):
         # The reviewer's repro: an adapter that declares the capability but
