@@ -855,11 +855,15 @@ Behavior and scope:
   `scan_samples` bounds only the silhouette scan, not this storage. For a
   Llama-3.2-1B-like model (16 decoder layers, hidden size 2 048,
   intermediate size 8 192) with every `nn.Linear` input captured including
-  the LM head (about 297 000 feature dimensions), that is roughly 0.3 GiB
-  at N=128, 1.2 GiB at N=512 and 2.4 GiB at N=1 024, plus temporary
-  allocations during clustering. For large calibration sets, capture a
-  short explicit `layers` list (one or two candidate layers) instead of
-  every `nn.Linear`.
+  the LM head, the feature dimension is
+  `16 * (6 * 2 048 + 8 192) + 2 048 = 329 728` (each decoder layer
+  contributes 6 × 2 048 for the attention and gate/up projections plus
+  8 192 for `down_proj`; the LM head adds 2 048). That is roughly
+  322 MiB at N=128, 1.26 GiB at N=512, 2.52 GiB at N=1 024,
+  10.06 GiB at N=4 096 and 20.13 GiB at N=8 192, plus temporary
+  allocations during concatenation and clustering. For large calibration
+  sets, capture a short explicit `layers` list (one or two candidate
+  layers) instead of every `nn.Linear`.
 - Replay uses one forward per representative (ascending calibration order)
   with one scalar weight per forward. Batched calibration entries are
   deterministically split per row; entries whose structure cannot be split
