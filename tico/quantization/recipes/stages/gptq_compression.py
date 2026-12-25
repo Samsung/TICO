@@ -38,7 +38,7 @@ Audit decisions (T11b, recorded here and in the owning docs):
   order) and the stage verifies after the replay that the captured batch
   count equals the number of representatives (checked again by
   ``GPTQQuantizer._resolve_sample_weights`` for the
-  fewer-batches-than-weights direction).
+  fewer-weights-than-captured-batches direction).
 - Scale: the weights are the raw cluster sizes (``weights.sum() == N``),
   never normalized, so the weighted Hessian keeps the full-set scale that
   GPTQ damping (``percdamp * mean(diag(H))``) expects.
