@@ -373,6 +373,7 @@ def main() -> None:
         fp_model = _Mlp(args.dim, args.layers)
         with torch.no_grad():
             for linear in fp_model.m:
+                assert isinstance(linear, torch.nn.Linear)
                 torch.nn.init.normal_(linear.weight, std=0.1)
                 torch.nn.init.zeros_(linear.bias)
 
@@ -406,7 +407,7 @@ def main() -> None:
             )
 
         # True random subsampling over several seeds: mean ± std.
-        random_runs = []
+        random_runs: list[dict[str, Any]] = []
         for seed in range(args.seeds):
             generator = torch.Generator().manual_seed(seed)
             indices = torch.randperm(n, generator=generator)[: args.k].tolist()
@@ -414,19 +415,18 @@ def main() -> None:
             quantized = _run_gptq(fp_model, replay, None, args=args)
             h_hat = collect_hessians(fp_model, replay, None)
             errors = hessian_errors(h_full, h_hat, rescale=n / len(replay))
-            random_runs.append(
-                {
-                    "seed": seed,
-                    "hessian": _summarize_errors(errors),
-                    "hessian_per_layer": errors,
-                    "output": _output_errors(fp_model, quantized, test),
-                }
-            )
+            run_entry: dict[str, Any] = {
+                "seed": seed,
+                "hessian": _summarize_errors(errors),
+                "hessian_per_layer": errors,
+                "output": _output_errors(fp_model, quantized, test),
+            }
+            random_runs.append(run_entry)
             print(
                 f"[{mode}] random(seed={seed}): hessian mean "
-                f"{random_runs[-1]['hessian']['mean']:.4f} "
-                f"max {random_runs[-1]['hessian']['max']:.4f}, output "
-                f"{random_runs[-1]['output']['mean']:.6f}"
+                f"{run_entry['hessian']['mean']:.4f} "
+                f"max {run_entry['hessian']['max']:.4f}, output "
+                f"{run_entry['output']['mean']:.6f}"
             )
 
         def _mean_std(key: str) -> dict[str, float]:
