@@ -25,6 +25,7 @@ class ModelAdapter(ABC):
     family: str
     evaluation_targets: frozenset[str]
     evaluation_target_requirements: Mapping[str, str]
+    preserves_calibration_replay: bool  # default False; see below
 
     def validate_evaluation_config(self, cfg: Mapping[str, Any]) -> None: ...
     def requires_calibration_inputs(self, cfg: Mapping[str, Any]) -> bool: ...
@@ -260,6 +261,28 @@ or:
 ```python
 ctx.adapter.calibrate_prepared_model(ctx, prepared_model, stage_cfg)
 ```
+
+### Replay correspondence capability
+
+`preserves_calibration_replay` (class attribute, default `False`) declares
+that `forward_calibration()` invokes the model exactly once per calibration
+entry, in the given order, so the i-th invocation observes the i-th entry and
+every invocation maps to one captured calibration batch. Opt-in features that
+pair per-entry side data with per-batch captures require it: the GPTQ stage's
+calibration-set compression pairs one cluster-size weight with one
+representative, and an adapter that merges, splits or reorders entries would
+silently misattribute the weights. The stage rejects compression for adapters
+that leave the capability `False` (currently only the Gemma4 Assistant
+adapter among the built-ins: assisted generation makes a model-dependent
+number of assistant draft calls per prompt). After the replay, the stage also
+verifies that the captured batch count equals the representative count, which
+catches merging and splitting even in a wrongly-declared adapter; reordering
+remains the adapter's declared guarantee. Because the capability is
+inherited, a subclass that overrides `forward_calibration()` must redeclare
+`preserves_calibration_replay` explicitly in its own class body (the GPTQ
+stage's compression rejects an override that only inherits the declaration:
+the override may reorder or post-process entries in a way the inherited
+declaration no longer describes).
 
 ## PTQ calibration and replay
 
@@ -518,6 +541,12 @@ Before merging a new adapter:
 - Small calibration can run with `n_samples=1`.
 - `forward_calibration` supports the sample type returned by
   `build_calibration_inputs`.
+- `preserves_calibration_replay` is set (or deliberately left `False` with a
+  comment) according to whether `forward_calibration` runs exactly one model
+  forward per calibration entry, in order. A subclass that overrides
+  `forward_calibration` must redeclare it in its own class body — the GPTQ
+  stage's compression rejects an override that only inherits the
+  declaration.
 - `build_ptq_config` does not mutate global state.
 - Evaluation targets are registered with canonical names and have no aliases.
 - Evaluation and export are optional and respect `enabled: false` when no exclusive selector is configured.

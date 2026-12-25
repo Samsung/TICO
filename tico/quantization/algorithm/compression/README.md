@@ -6,11 +6,14 @@ that a weighted Hessian computed over the compressed set approximates the
 weighted Hessian of the full set.
 
 This is a pure algorithm-layer utility: no ``torch.export``, no WrapQ and no
-model-family imports. It changes no existing behavior — nothing in the
-production pipeline calls it yet. The intended consumer is the T11b recipe
-stage, which will run the collector + selector over a calibration set,
-replace the GPTQ replay set with the representatives, and feed the cluster
-sizes through the existing opt-in ``GPTQConfig.sample_weights`` knob.
+model-family imports. It changes no existing behavior by default. The
+production consumer is the **T11b GPTQ recipe stage** wiring
+(``tico/quantization/recipes/stages/gptq_compression.py``): the opt-in
+``compression`` section of the ``gptq`` stage config runs the collector +
+selector over the calibration set, replaces the GPTQ replay set with the
+representatives, and feeds the raw cluster sizes through the existing opt-in
+``GPTQConfig.sample_weights`` knob (see the
+[configuration reference](../../examples/configs/README.md#gptq-calibration-set-compression)).
 
 ## Components
 
@@ -81,8 +84,32 @@ grouped into one replay forward, group the weights in representative order:
 `sample_weights = list(result.weights.split(B))` (or `[result.weights]` when
 all representatives are replayed in a single forward, which applies them per
 row). A flat 1-D tensor with `B > 1` silently applies `weights[0]` to every
-sample of the first batch and drops the rest. T11b adds an integration test
-covering the batched-replay Hessian accumulation.
+sample of the first batch and drops the rest.
+
+The GPTQ recipe stage uses **batch-1 replay**: one representative per
+forward, with `sample_weights` as the per-batch scalar list of raw cluster
+sizes in ascending calibration order, and batched calibration entries are
+deterministically split into per-row samples first. This is exactly faithful
+(`GPTQ.add_batch` scales the whole batch input by `sqrt(w)`, so a replay
+batch mixing representatives would misattribute their cluster masses) and
+k ≪ N keeps it cheaper than the full-set replay it replaces. The replay
+contract is enforced, not assumed: the stage requires the adapter's
+`preserves_calibration_replay` capability (one forward per entry, in order;
+an adapter that overrides `forward_calibration` must redeclare it in its own
+class body; see `recipes/adapters/README.md`) and verifies after the replay
+that the captured batch count equals the representative count, which rejects
+adapters that merge or split the entries. The stage's
+optional `scan_samples` config key caps the `best`-mode silhouette scan:
+the layer choice runs on a deterministic evenly spaced row subsample and the
+winner's selection is recomputed on the full matrix, so the returned
+`SelectionResult` always carries full-set cluster sizes. With a single
+captured layer, no scan runs at all: the silhouette cannot affect the
+layer choice, so the stage selects representatives for that layer
+directly. Scope: the
+compressed set replaces only the GPTQ stage's replay; PTQ dataset-wide
+activation observers and SMSE sensitivity collection keep the full
+calibration dataset. Activation quantization parameters may still differ
+indirectly because compression can change the resulting GPTQ weights.
 
 ## Limitations
 
@@ -116,7 +143,11 @@ representative rules (no experimental evidence currently favors either; the
 default follows the reference draft), and second-moment-aware features
 (``pooling="rms"``), comparing the layer-wise relative Hessian error
 ``||H - H_hat||_F / ||H||_F``, downstream quantization accuracy, and
-end-to-end calibration time including feature collection. The Hessian error
+end-to-end calibration time including feature collection and peak host
+memory during feature collection (the collector retains one ``(N, D)``
+float64 CPU tensor per captured layer, so feature storage grows as
+``8 * N * sum(D_l)`` bytes and is not bounded by ``scan_samples``).
+The Hessian error
 comparison will be made at a common scale so that it isolates representative
 selection from sample-count reduction: unweighted and random subsets are
 rescaled by ``N / k`` (equivalently, every estimate is normalized by its
@@ -124,5 +155,5 @@ total sample weight); without this, an unweighted ``k = 32`` of ``N = 128``
 subset shows a spurious 75% relative error even when all samples contribute
 identical Hessians. Mean- and RMS-pooled variants will use the identical
 cluster-size weighting scheme so the comparison isolates the pooling
-strategy. Until then this module is opt-in and nothing in the production
-pipeline consumes it.
+strategy. The recipe-stage wiring (T11b) has landed; these ablation studies
+remain future work.

@@ -151,6 +151,9 @@ def validate_tied_embedding_weight_specs(
 
 class LlamaAdapter(ModelAdapter):
     family = "llama"
+    # forward_calibration() runs one model() call per calibration entry, in
+    # order (each call is captured as one batch by the GPTQ catcher).
+    preserves_calibration_replay = True
     evaluation_targets = frozenset({"lm_eval", "ppl"})
     evaluation_target_requirements = {"lm_eval": "lm_eval_tasks"}
 

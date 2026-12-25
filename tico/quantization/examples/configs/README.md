@@ -803,6 +803,110 @@ Gemma4 also saves a `<path>.manifest.json` file describing calibration inputs.
 Both `load` and a `cache` hit require a matching manifest. If it is missing or
 incompatible, recompute with `save` or choose a new cache path.
 
+### GPTQ calibration-set compression
+
+The GPTQ stage can run over a compressed calibration set: K-Means
+representatives selected from pooled activation features replace the GPTQ
+replay set, and each representative carries its raw cluster size through
+`GPTQConfig.sample_weights`, so the weighted Hessian of the compressed set
+approximates the Hessian of the full set. Add a `compression` section to the
+existing GPTQ stage entry:
+
+```yaml
+# Inside the existing pipeline entry with name: gptq
+compression:
+  n_clusters: 32   # required: number of representatives (k)
+  seed: 0          # required: no hidden default; the selection depends on it
+  layers:          # optional: layer names to capture; default: every nn.Linear
+    - model.layers.5.mlp.down_proj
+  features: best   # best | concat (default: best, silhouette layer choice)
+  scan_samples: 4096 # optional: cap for the best-layer silhouette scan
+  mode: centroid   # centroid | medoid (default: centroid)
+  pooling: mean    # mean | rms (default: mean)
+  projection: none # none | pca (default: none)
+  n_components: 64 # used by projection: pca
+```
+
+Behavior and scope:
+
+- Feature collection replays the full calibration set once on the
+  floating-point model before GPTQ wraps it; the total cost is N feature
+  forwards plus `k` GPTQ replays instead of N GPTQ replays. Accepted
+  approximation: the clustering features come from the pristine
+  floating-point model, while GPTQ Hessians accumulate on the partially
+  quantized wrapped model, so layer-input distributions drift block by
+  block during GPTQ; the selected representatives (and their weights) are
+  not re-derived from the drifted distributions. This is inherent to
+  collecting any statistics up front (classic GPTQ does the same).
+- The default `features: best` scores every candidate layer with an O(N^2)
+  float64 pairwise-distance matrix: about 0.5 GB at N=8 000, 0.8 GB at
+  N=10 000, and 3.2 GB at N=20 000. Set `scan_samples` to cap the scan:
+  when the set is larger, the layer choice is made on a deterministic
+  evenly spaced row subsample and the winning layer's representatives are
+  recomputed on the full set, so cluster sizes keep the full-set scale and
+  only the layer choice depends on the subsample. `scan_samples` must
+  exceed `n_clusters` and is rejected for `features: concat` (no scan).
+  With a single captured layer no scan runs at all: the silhouette cannot
+  affect the layer choice, so representatives for that layer are selected
+  directly.
+- Feature collection itself retains one `(N, D)` float64 CPU tensor per
+  captured layer: total host storage is `8 * N * sum(D_l)` bytes over the
+  captured layers, collected in full before any subsampling —
+  `scan_samples` bounds only the silhouette scan, not this storage. For a
+  Llama-3.2-1B-like model (16 decoder layers, hidden size 2 048,
+  intermediate size 8 192) with every `nn.Linear` input captured including
+  the LM head, the feature dimension is
+  `16 * (6 * 2 048 + 8 192) + 2 048 = 329 728` (each decoder layer
+  contributes 6 × 2 048 for the attention and gate/up projections plus
+  8 192 for `down_proj`; the LM head adds 2 048). That is roughly
+  322 MiB at N=128, 1.26 GiB at N=512, 2.52 GiB at N=1 024,
+  10.06 GiB at N=4 096 and 20.13 GiB at N=8 192, plus temporary
+  allocations during concatenation and clustering. For large calibration
+  sets, capture a short explicit `layers` list (one or two candidate
+  layers) instead of every `nn.Linear`.
+- Replay uses one forward per representative (ascending calibration order)
+  with one scalar weight per forward. Batched calibration entries are
+  deterministically split per row; entries whose structure cannot be split
+  (e.g. batched mapping-style VLM samples) raise an error. The replay
+  contract is enforced: the adapter must declare the
+  `preserves_calibration_replay` capability (one model forward per
+  calibration entry, in order; a subclass that overrides
+  `forward_calibration` must redeclare it in its own class body), and the
+  stage verifies after the replay that
+  the captured batch count equals the representative count, so adapters that
+  merge or split entries fail loudly instead of misattributing the weights.
+- Weights are raw cluster sizes (`sum == N`), never normalized, so the
+  GPTQ damping keeps the full-set Hessian scale.
+- `n_clusters >= N` prints a warning and runs the unchanged full-set path
+  without sample weights. Explicit `sample_weights` cannot be combined with
+  `compression`: the compressed replay replaces them with the selected
+  representatives' cluster sizes, while the no-op path would keep them, so
+  the combination is rejected before any replay. For entry shapes whose
+  sample count cannot be
+  inferred reliably (mapping-style entries, unbatched 1-D entries), the
+  no-op decision is deferred until after feature collection, when the
+  actual feature-row count is known: entries that actually carry more
+  than one sample are then rejected by the alignment check instead of
+  silently skipping compression. `n_clusters <= 0`, unknown keys, or missing
+  required keys raise before any replay. `n_clusters: 1` requires
+  `features: concat` (no silhouette) or a single captured layer with the
+  default `features: best`; with several candidate layers it is rejected by
+  a model-structure preflight before the SMSE sensitivity resolution and
+  before feature collection, so a doomed config pays neither the
+  forward/backward sensitivity passes (and writes no sensitivity cache)
+  nor the collection forwards. Configs whose quantizer does not
+  apply `sample_weights` (flagged via the config's `supports_sample_weights`
+  capability; for example `variant: universal`) fail loudly.
+- Scope is the GPTQ replay only. Compression affects only the GPTQ replay
+  dataset: `ctx.calibration_inputs` are never modified, so subsequent PTQ
+  dataset-wide activation observers and GPTQ SMSE sensitivity collection
+  continue to use the full calibration dataset. Activation quantization
+  parameters may still differ indirectly because compression can change the
+  resulting GPTQ weights, and those weights change the activation
+  distributions observed during later calibration. Note that dataset
+  composition (the selected representatives) now determines the GPTQ Hessian
+  estimate by design.
+
 ### Qwen3-VL GPTQv2 and FP input caching
 
 For the built-in Qwen3-VL adapter, the default GPTQ stage variant selects

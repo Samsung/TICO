@@ -36,6 +36,17 @@ class ModelAdapter(ABC):
     evaluation_targets: frozenset[str] = frozenset()
     evaluation_target_requirements: Mapping[str, str] = {}
 
+    # Capability declaration, not a knob: True when ``forward_calibration()``
+    # invokes the model exactly once per calibration entry, in the given
+    # order, so the i-th invocation observes the i-th entry and every
+    # invocation maps to one captured calibration batch. Opt-in features that
+    # pair per-entry side data with per-batch captures (the GPTQ stage's
+    # calibration-set compression pairs one cluster-size weight with one
+    # representative) require it and reject adapters that leave it False: an
+    # adapter that merges, splits or reorders entries would silently
+    # misattribute the per-entry data.
+    preserves_calibration_replay: bool = False
+
     def validate_evaluation_config(self, cfg: Mapping[str, Any]) -> None:
         """Validate selected top-level evaluation targets before model execution."""
         eval_cfg = cfg.get("evaluation")
