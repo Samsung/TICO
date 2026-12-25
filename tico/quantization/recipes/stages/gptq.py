@@ -35,6 +35,7 @@ from tico.quantization.recipes.data.dataset_config import (
 from tico.quantization.recipes.stages.base import Stage
 from tico.quantization.recipes.stages.gptq_compression import (
     parse_compression_config,
+    preflight_compression,
     resolve_compressed_replay,
 )
 from tico.quantization.recipes.utils import filter_dataclass_kwargs, stage_payload
@@ -447,10 +448,30 @@ class GPTQStage(Stage):
                     "Drop either the compression section or the "
                     "sample_weights knob."
                 )
+            # Model-structure-only preflight (no model forward): reject
+            # doomed compression configs — e.g. n_clusters: 1 with
+            # features: best over several candidate layers — before the
+            # SMSE sensitivity resolution below, which runs forward and
+            # backward passes and may write a sensitivity cache file.
+            # Unreliable-count entries keep the deferred in-replay
+            # rejection, which needs the collected feature rows.
+            preflight_compression(
+                ctx.require_model(), ctx.calibration_inputs, compression_spec
+            )
             weighted_config = gptq_config
 
         if self._is_smse_mode(payload):
-            payload["sensitivity"] = self._resolve_sensitivity(ctx, payload)
+            sensitivity = self._resolve_sensitivity(ctx, payload)
+            payload["sensitivity"] = sensitivity
+            # The config was built above, before the sensitivity was
+            # resolved, so the payload->filter_dataclass_kwargs propagation
+            # cannot carry it (the key was absent at construction time).
+            # Assign the resolved tensors explicitly, or the SMSE-weighted
+            # grid search would lose them: the quantizer would see
+            # sensitivity=None and crash (or run unweighted) despite the
+            # resolved cache.
+            if isinstance(gptq_config, GPTQConfig):
+                gptq_config.sensitivity = sensitivity
 
         replay_inputs = ctx.calibration_inputs
         if weighted_config is not None and compression_spec is not None:

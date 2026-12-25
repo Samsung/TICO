@@ -383,6 +383,48 @@ def _reject_k_one_best(spec: CompressionSpec, candidates: int) -> None:
     )
 
 
+def preflight_compression(
+    model: torch.nn.Module,
+    calibration_inputs: Sequence[Any],
+    spec: CompressionSpec,
+) -> None:
+    """Reject doomed compression configs before any expensive work.
+
+    Model-structure-only validation that needs no model forward: non-empty
+    calibration inputs, and — for reliably countable inputs where
+    compression will actually run (``k < N``) — the ``k >= 2`` silhouette
+    requirement of ``features: best`` over the candidate layers. The GPTQ
+    stage calls this before the SMSE sensitivity resolution so a doomed
+    config cannot pay the forward/backward sensitivity passes or write a
+    sensitivity cache file. Unreliable counts (mapping-style entries, 1-D
+    entries) keep the deferred rejection inside
+    :func:`resolve_compressed_replay`, which needs the collected feature
+    rows.
+    """
+    if not calibration_inputs:
+        raise ValueError(
+            "Calibration-set compression requires calibration inputs; got none."
+        )
+    rows = [_entry_row_count(entry) for entry in calibration_inputs]
+    n_samples = sum(rows)
+    counts_reliable = all(
+        _entry_row_count_is_reliable(entry) for entry in calibration_inputs
+    )
+    if not counts_reliable or spec.n_clusters >= n_samples:
+        # Unreliable counts defer the rejection into the replay resolution
+        # (after feature collection); k >= N is a valid no-op.
+        return
+    # The candidate count mirrors the collector's layer resolution.
+    _reject_k_one_best(
+        spec,
+        (
+            len(spec.layers)
+            if spec.layers is not None
+            else len(find_layers(model, layers=[torch.nn.Linear]))
+        ),
+    )
+
+
 def resolve_compressed_replay(
     model: torch.nn.Module,
     calibration_inputs: Sequence[Any],
@@ -409,10 +451,7 @@ def resolve_compressed_replay(
             (batched mapping-style entries are unsupported), or no captured
             layer ever executed.
     """
-    if not calibration_inputs:
-        raise ValueError(
-            "Calibration-set compression requires calibration inputs; got none."
-        )
+    preflight_compression(model, calibration_inputs, spec)
     rows = [_entry_row_count(entry) for entry in calibration_inputs]
     n_samples = sum(rows)
     # Mapping-style entries, 1-D entries and custom objects cannot have
@@ -431,18 +470,6 @@ def resolve_compressed_replay(
             "compress. Running the full calibration set without sample weights."
         )
         return None
-
-    # features: best needs k >= 2 for the silhouette criterion; reject
-    # before paying the N-forward feature collection whenever compression
-    # will actually run (the no-op paths above already returned). The
-    # candidate count mirrors the collector's layer resolution.
-    if counts_reliable:
-        _reject_k_one_best(
-            spec,
-            len(spec.layers)
-            if spec.layers is not None
-            else len(find_layers(model, layers=[torch.nn.Linear])),
-        )
 
     print(
         f"[GPTQ] Collecting activation features for calibration-set "
