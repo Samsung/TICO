@@ -60,3 +60,9 @@ class SimpleLtWithFractionalThreshold(SimpleLtWithAngleBracket):
     def get_example_inputs(self):
         # Truncating the threshold to int would incorrectly make 0 < 0.5 false.
         return (torch.tensor([[-1, 0], [1, 2]], dtype=torch.int32), 0.5), {}
+
+
+class SimpleLtWithZeroDimInput(SimpleLtWithAngleBracket):
+    def get_example_inputs(self):
+        # PyTorch compares in uint8, where 256 wraps to zero.
+        return (torch.tensor(0, dtype=torch.uint8), 256), {}
