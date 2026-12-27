@@ -39,3 +39,18 @@ class SimpleLtWithAngleBracket(TestModuleBase):
 
     def get_example_inputs(self):
         return (torch.randn(3, 3), torch.randn(3, 3)), {}
+
+
+class SimpleLtWithScalarInt(SimpleLtWithAngleBracket):
+    def get_example_inputs(self):
+        return (torch.tensor([0, 1, 2], dtype=torch.int32), 1), {}
+
+
+class SimpleLtWithScalarFloat(SimpleLt):
+    def get_example_inputs(self):
+        return (torch.tensor([-1.0, 0.5, 1.0]), 0.5), {}
+
+
+class SimpleLtWithScalarPromotion(SimpleLtWithAngleBracket):
+    def get_example_inputs(self):
+        return (torch.tensor([-1.0, 0.0, 1.0]), 0), {}
