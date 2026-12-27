@@ -115,8 +115,15 @@ class CastMixedTypeArgs(PassBase):
             rhs_val = (
                 rhs.meta["val"] if isinstance(rhs, torch.fx.Node) else torch.tensor(rhs)
             )
+            # Keep the Python scalar's promotion priority for lt. Treating it
+            # as a tensor would widen a zero-dimensional integer input to int64.
+            scalar_lt = node.target == torch.ops.aten.lt.Scalar and isinstance(
+                rhs, (int, float)
+            )
             type_to_promote: torch.dtype = elementwise_dtypes(
-                lhs_val, rhs_val, type_promotion_kind=ops_to_promote[node.target]
+                lhs_val,
+                rhs if scalar_lt else rhs_val,
+                type_promotion_kind=ops_to_promote[node.target],
             )[1]
             arg_to_promote = None
             ori_type = None
@@ -149,6 +156,19 @@ class CastMixedTypeArgs(PassBase):
                 index_to_promote = node.args.index(arg_to_promote)
                 if isinstance(arg_to_promote, torch.Tensor):
                     arg_to_promote = arg_to_promote.to(type_to_promote)
+                elif scalar_lt:
+                    # A Python number cannot encode an explicit dtype. Wait until
+                    # the relaxed pass can introduce a typed tensor constant.
+                    if self.preserve_ep_invariant:
+                        continue
+                    # Avoid rounding through the default float dtype. For integers
+                    # use to() to retain PyTorch's wraparound on narrowing.
+                    arg_to_promote = (
+                        torch.tensor(arg_to_promote, dtype=type_to_promote)
+                        if type_to_promote.is_floating_point
+                        else rhs_val.to(type_to_promote)
+                    )
+                    node.target = torch.ops.aten.lt.Tensor
                 else:
                     # numerical types
                     numeric_type = to_numeric_type(type_to_promote)
@@ -167,8 +187,6 @@ class CastMixedTypeArgs(PassBase):
                             arg_to_promote = torch.tensor(arg_to_promote).to(
                                 type_to_promote
                             )
-                            if node.target == torch.ops.aten.lt.Scalar:
-                                node.target = torch.ops.aten.lt.Tensor
                 node.update_arg(index_to_promote, arg_to_promote)
 
                 modified = True
