@@ -135,6 +135,10 @@ class Gemma4Adapter(ModelAdapter):
         """Load the Gemma4 E2B/E4B model and processor."""
         cfg = ctx.cfg
         self._calibration_image_size(cfg)
+        if not isinstance(
+            cfg.get("calibration", {}).get("gptq_prefill_only", False), bool
+        ):
+            raise TypeError("calibration.gptq_prefill_only must be a boolean")
         model_cfg = cfg.get("model", {})
         runtime_cfg = cfg.get("runtime", {})
         fuse_ple_scale = gemma4_ple_scale_fusion_enabled(cfg.get("model_args", {}))
@@ -283,9 +287,11 @@ class Gemma4Adapter(ModelAdapter):
 
     def build_calibration_inputs(self, ctx: RecipeContext) -> list[dict]:
         """Build VLM calibration inputs for fixed image-text PTQ."""
+        return self._build_inputs(ctx, self._ptq_decode_calibration_steps(ctx))
+
+    def _build_inputs(self, ctx: RecipeContext, decode_steps: int) -> list[dict]:
         calib = ctx.cfg.get("calibration", {})
         runtime = ctx.cfg.get("runtime", {})
-        decode_steps = self._ptq_decode_calibration_steps(ctx)
         max_seq_len = calib.get("seq_len")
         if decode_steps:
             max_seq_len = self._decode_calibration_capacity(ctx) - decode_steps
@@ -561,6 +567,10 @@ class Gemma4Adapter(ModelAdapter):
     ) -> None:
         """Run calibration samples through the prepared Gemma4 model."""
         show_progress = bool(ctx.cfg.get("runtime", {}).get("show_progress", True))
+        if ctx.cfg.get("calibration", {}).get("gptq_prefill_only", False):
+            # GPTQ uses the complete prompt budget. Keep the original PTQ
+            # inputs, which reserve room for connected decode steps.
+            calibration_inputs = self._build_inputs(ctx, 0)
         iterator = tqdm.tqdm(calibration_inputs, desc=desc, disable=not show_progress)
         model.eval()
         with torch.no_grad():

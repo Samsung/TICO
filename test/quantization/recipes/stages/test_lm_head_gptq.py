@@ -15,6 +15,7 @@
 import io
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import torch
 
@@ -123,3 +124,21 @@ class TestLMHeadGPTQ(unittest.TestCase):
         ):
             with self.assertRaisesRegex(ValueError, key):
                 self.run_stage(self.ctx, dict(self.stage, **{key: value}))
+
+    def test_separate_prompt_budgets(self):
+        adapter = self.ctx.adapter
+        self.cfg["runtime"]["show_progress"] = False
+        self.assertEqual(self.cfg["calibration"]["seq_len"], 2048)
+        with patch.object(adapter, "_build_inputs", return_value=[]) as build:
+            adapter.build_calibration_inputs(self.ctx)
+            build.assert_called_once_with(self.ctx, 8)
+            adapter.forward_calibration(
+                self.ctx, self.model, [], desc="GPTQ calibration"
+            )
+            build.assert_called_with(self.ctx, 0)
+            build.reset_mock()
+            del self.cfg["calibration"]["gptq_prefill_only"]
+            adapter.forward_calibration(
+                self.ctx, self.model, [], desc="GPTQ calibration"
+            )
+            build.assert_not_called()
