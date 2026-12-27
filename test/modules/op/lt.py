@@ -54,3 +54,9 @@ class SimpleLtWithScalarFloat(SimpleLt):
 class SimpleLtWithScalarPromotion(SimpleLtWithAngleBracket):
     def get_example_inputs(self):
         return (torch.tensor([-1.0, 0.0, 1.0]), 0), {}
+
+
+class SimpleLtWithFractionalThreshold(SimpleLtWithAngleBracket):
+    def get_example_inputs(self):
+        # Truncating the threshold to int would incorrectly make 0 < 0.5 false.
+        return (torch.tensor([[-1, 0], [1, 2]], dtype=torch.int32), 0.5), {}
