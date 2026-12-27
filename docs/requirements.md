@@ -73,6 +73,9 @@ matching conditions.
 Passes that alter graph structure shall preserve valid graph-signature bindings and
 provide correct tensor metadata for downstream passes and serialization.
 
+For less-than comparisons (`x < value`), the converter accepts scalar integers
+and floats as well as tensor operands. The result is a boolean tensor.
+
 ### FR-4: Reject unsupported or training graphs clearly
 
 Before Circle serialization, TICO shall reject remaining function targets without a
