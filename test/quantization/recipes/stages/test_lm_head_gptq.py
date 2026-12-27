@@ -96,11 +96,13 @@ class TestLMHeadGPTQ(unittest.TestCase):
                 head.obs_weight.fake_quant(head.module.weight), head.module.weight
             )
         )
+        self.model.table.eager_embedding_rows = True
         buf = io.BytesIO()
         torch.save(self.model, buf)
         buf.seek(0)
         restored = torch.load(buf, weights_only=False)
         validate_frozen_model(restored)
+        restored.table.eager_embedding_rows = False
         x = torch.tensor([[7, 3, 0, 7], [1, 10, 0, 1]])
         self.assertTrue(
             torch.equal(self.model(x, use_cache=False), restored(x, use_cache=False))
@@ -115,6 +117,23 @@ class TestLMHeadGPTQ(unittest.TestCase):
                 self.run_stage(self.ctx, dict(self.stage, samples=counts))
         self.assertIs(self.model.table.module.weight, self.model.head.module.weight)
 
+    @torch.no_grad()
+    def test_selected_rows_match_full_table(self):
+        table = self.model.table
+        ids = torch.tensor([[3, 10, 0, 3], [7, 3, 1, 0]], dtype=torch.int32)
+        expected = table(ids)
+        table.eager_embedding_rows = True
+        with patch.object(
+            table.weight_obs,
+            "fake_quant",
+            side_effect=AssertionError("full weight copy"),
+        ):
+            self.assertTrue(torch.equal(table(ids), expected))
+        table.weight_obs.disable_fake_quant()
+        bypassed = table(ids)
+        table.eager_embedding_rows = False
+        self.assertTrue(torch.equal(table(ids), bypassed))
+
     def test_invalid_options(self):
         for key, value in (
             ("rows_per_chunk", 0),
@@ -124,6 +143,9 @@ class TestLMHeadGPTQ(unittest.TestCase):
         ):
             with self.assertRaisesRegex(ValueError, key):
                 self.run_stage(self.ctx, dict(self.stage, **{key: value}))
+        self.cfg["pipeline"][1]["eager_embedding_rows"] = "false"
+        with self.assertRaisesRegex(TypeError, "eager_embedding_rows"):
+            self.ctx.adapter.load_model(self.ctx)
 
     def test_separate_prompt_budgets(self):
         adapter = self.ctx.adapter

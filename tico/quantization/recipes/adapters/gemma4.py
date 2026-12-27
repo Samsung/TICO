@@ -80,6 +80,7 @@ from tico.quantization.wrapq.wrappers.gemma4.utils import (
     assert_gemma4_dense_no_moe,
     resolve_gemma4_finalize_compatibility,
 )
+from tico.quantization.wrapq.wrappers.nn.quant_embedding_base import QuantEmbeddingBase
 
 _TEXT_LINEAR_MODULES = COMMON_LINEAR_MODULES + (
     "per_layer_input_gate",
@@ -139,6 +140,11 @@ class Gemma4Adapter(ModelAdapter):
             cfg.get("calibration", {}).get("gptq_prefill_only", False), bool
         ):
             raise TypeError("calibration.gptq_prefill_only must be a boolean")
+        for stage in cfg.get("pipeline", []):
+            if stage_name_matches(stage.get("name"), "ptq") and not isinstance(
+                stage.get("eager_embedding_rows", False), bool
+            ):
+                raise TypeError("ptq.eager_embedding_rows must be a boolean")
         model_cfg = cfg.get("model", {})
         runtime_cfg = cfg.get("runtime", {})
         fuse_ple_scale = gemma4_ple_scale_fusion_enabled(cfg.get("model_args", {}))
@@ -586,6 +592,10 @@ class Gemma4Adapter(ModelAdapter):
         """Collect PTQ statistics, replaying each connected prefill/decode sample."""
         decode_steps = self._ptq_decode_calibration_steps(ctx, stage_cfg)
         prepared_model.eval()
+        if stage_cfg.get("eager_embedding_rows", False):
+            for module in prepared_model.modules():
+                if isinstance(module, QuantEmbeddingBase):
+                    module.eager_embedding_rows = True
         iterator = None
 
         def data_factory():

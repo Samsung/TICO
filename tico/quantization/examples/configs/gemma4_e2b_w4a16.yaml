@@ -58,6 +58,7 @@ pipeline:
     reuse_gptq_qparams: true
     print_model: false
     print_overrides: false
+    eager_embedding_rows: true
   - name: lm_head_gptq
     # Prefix counts in the same order as calibration.datasets.
     samples: [2, 6, 0]
