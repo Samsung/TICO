@@ -42,6 +42,7 @@ ops_to_promote = {
     torch.ops.aten.gt.Tensor: ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT,
     torch.ops.aten.le.Scalar: ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT,
     torch.ops.aten.le.Tensor: ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT,
+    torch.ops.aten.lt.Scalar: ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT,
     torch.ops.aten.mul.Tensor: ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT,
     torch.ops.aten.minimum.default: ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT,
     torch.ops.aten.ne.Scalar: ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT,
@@ -166,6 +167,8 @@ class CastMixedTypeArgs(PassBase):
                             arg_to_promote = torch.tensor(arg_to_promote).to(
                                 type_to_promote
                             )
+                            if node.target == torch.ops.aten.lt.Scalar:
+                                node.target = torch.ops.aten.lt.Tensor
                 node.update_arg(index_to_promote, arg_to_promote)
 
                 modified = True
