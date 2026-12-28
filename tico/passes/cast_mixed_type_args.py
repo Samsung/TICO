@@ -31,22 +31,27 @@ from tico.utils.passes import PassBase, PassResult
 from tico.utils.trace_decorators import trace_graph_diff_on_pass
 from tico.utils.utils import is_target_node, set_new_meta_val
 
+scalar_to_tensor_comparison_ops = {
+    torch.ops.aten.eq.Scalar: torch.ops.aten.eq.Tensor,
+    torch.ops.aten.ne.Scalar: torch.ops.aten.ne.Tensor,
+    torch.ops.aten.lt.Scalar: torch.ops.aten.lt.Tensor,
+    torch.ops.aten.le.Scalar: torch.ops.aten.le.Tensor,
+    torch.ops.aten.gt.Scalar: torch.ops.aten.gt.Tensor,
+    torch.ops.aten.ge.Scalar: torch.ops.aten.ge.Tensor,
+}
+
 ops_to_promote = {
+    **dict.fromkeys(
+        scalar_to_tensor_comparison_ops, ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT
+    ),
+    **dict.fromkeys(
+        scalar_to_tensor_comparison_ops.values(),
+        ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT,
+    ),
     torch.ops.aten.add.Tensor: ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT,
     torch.ops.aten.div.Tensor: ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT,
-    torch.ops.aten.eq.Scalar: ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT,
-    torch.ops.aten.eq.Tensor: ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT,
-    torch.ops.aten.ge.Scalar: ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT,
-    torch.ops.aten.ge.Tensor: ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT,
-    torch.ops.aten.gt.Scalar: ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT,
-    torch.ops.aten.gt.Tensor: ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT,
-    torch.ops.aten.le.Scalar: ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT,
-    torch.ops.aten.le.Tensor: ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT,
-    torch.ops.aten.lt.Scalar: ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT,
     torch.ops.aten.mul.Tensor: ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT,
     torch.ops.aten.minimum.default: ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT,
-    torch.ops.aten.ne.Scalar: ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT,
-    torch.ops.aten.ne.Tensor: ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT,
     torch.ops.aten.pow.Tensor_Scalar: ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT,
     torch.ops.aten.sub.Tensor: ELEMENTWISE_TYPE_PROMOTION_KIND.DEFAULT,
 }
@@ -115,14 +120,16 @@ class CastMixedTypeArgs(PassBase):
             rhs_val = (
                 rhs.meta["val"] if isinstance(rhs, torch.fx.Node) else torch.tensor(rhs)
             )
-            # Keep the Python scalar's promotion priority for lt. Treating it
+            # Keep the Python scalar's promotion priority for comparisons. Treating it
             # as a tensor would widen a zero-dimensional integer input to int64.
-            scalar_lt = node.target == torch.ops.aten.lt.Scalar and isinstance(
-                rhs, (int, float)
+            tensor_overload = (
+                scalar_to_tensor_comparison_ops.get(node.target)
+                if isinstance(rhs, (int, float))
+                else None
             )
             type_to_promote: torch.dtype = elementwise_dtypes(
                 lhs_val,
-                rhs if scalar_lt else rhs_val,
+                rhs if tensor_overload is not None else rhs_val,
                 type_promotion_kind=ops_to_promote[node.target],
             )[1]
             arg_to_promote = None
@@ -156,7 +163,7 @@ class CastMixedTypeArgs(PassBase):
                 index_to_promote = node.args.index(arg_to_promote)
                 if isinstance(arg_to_promote, torch.Tensor):
                     arg_to_promote = arg_to_promote.to(type_to_promote)
-                elif scalar_lt:
+                elif tensor_overload is not None:
                     # A Python number cannot encode an explicit dtype. Wait until
                     # the relaxed pass can introduce a typed tensor constant.
                     if self.preserve_ep_invariant:
@@ -168,7 +175,7 @@ class CastMixedTypeArgs(PassBase):
                         if type_to_promote.is_floating_point
                         else rhs_val.to(type_to_promote)
                     )
-                    node.target = torch.ops.aten.lt.Tensor
+                    node.target = tensor_overload
                 else:
                     # numerical types
                     numeric_type = to_numeric_type(type_to_promote)
