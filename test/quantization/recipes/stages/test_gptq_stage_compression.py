@@ -433,6 +433,19 @@ class TestResolveCompressedReplay(unittest.TestCase):
         self.assertEqual(sum(replay.sample_weights), 12)
         self.assertIn("subsampled", stdout.getvalue())
 
+    def test_capped_scan_stamps_chosen_layer_on_selection_result(self):
+        # Reviewer round #14: the capped path re-selects the winning layer's
+        # representatives with select_representatives(), whose SelectionResult
+        # carries no layer key — the metadata must be stamped back (as the
+        # single-candidate-layer path does), or replay.chosen_layer and
+        # replay.result.chosen_layer disagree.
+        inputs = _clustered_inputs([5, 3, 4])
+        spec = parse_compression_config({"n_clusters": 3, "seed": 0, "scan_samples": 5})
+        replay = resolve_compressed_replay(_TwoLinearModel(), inputs, spec)
+        assert replay is not None
+        self.assertIsNotNone(replay.chosen_layer)
+        self.assertEqual(replay.result.chosen_layer, replay.chosen_layer)
+
     def test_scan_samples_at_or_above_n_scans_full_set(self):
         # A cap at or above the row count is a no-op: identical output to
         # the uncapped config. Multi-layer model (see the caps test above).

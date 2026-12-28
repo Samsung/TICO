@@ -569,13 +569,16 @@ def resolve_compressed_replay(
                 f"{chosen_layer!r} won the scan and is re-selected on the "
                 "full set."
             )
-            result = select_representatives(
-                features[chosen_layer],
-                spec.n_clusters,
-                seed=spec.seed,
-                projection=spec.projection,  # type: ignore[arg-type]
-                n_components=spec.n_components,
-                representative=spec.mode,  # type: ignore[arg-type]
+            result = dataclasses.replace(
+                select_representatives(
+                    features[chosen_layer],
+                    spec.n_clusters,
+                    seed=spec.seed,
+                    projection=spec.projection,  # type: ignore[arg-type]
+                    n_components=spec.n_components,
+                    representative=spec.mode,  # type: ignore[arg-type]
+                ),
+                chosen_layer=chosen_layer,
             )
         else:
             best = select_best_layer(
