@@ -278,11 +278,13 @@ number of assistant draft calls per prompt). After the replay, the stage also
 verifies that the captured batch count equals the representative count, which
 catches merging and splitting even in a wrongly-declared adapter; reordering
 remains the adapter's declared guarantee. Because the capability is
-inherited, a subclass that overrides `forward_calibration()` must redeclare
+inherited, the class that defines the effective `forward_calibration()` —
+found via the MRO, so direct and intermediate overrides alike — must declare
 `preserves_calibration_replay` explicitly in its own class body (the GPTQ
-stage's compression rejects an override that only inherits the declaration:
-the override may reorder or post-process entries in a way the inherited
-declaration no longer describes).
+stage's compression rejects an adapter whose defining class only inherits
+the declaration: the override may reorder or post-process entries in a way
+the inherited declaration no longer describes, and a leaf subclass inherits
+that override silently).
 
 ## PTQ calibration and replay
 
@@ -543,10 +545,11 @@ Before merging a new adapter:
   `build_calibration_inputs`.
 - `preserves_calibration_replay` is set (or deliberately left `False` with a
   comment) according to whether `forward_calibration` runs exactly one model
-  forward per calibration entry, in order. A subclass that overrides
-  `forward_calibration` must redeclare it in its own class body — the GPTQ
-  stage's compression rejects an override that only inherits the
-  declaration.
+  forward per calibration entry, in order. The class that defines the
+  effective `forward_calibration` must declare it in its own class body —
+  the GPTQ stage's compression walks the MRO to the defining class and
+  rejects an adapter whose defining class only inherits the declaration
+  (direct and intermediate overrides alike).
 - `build_ptq_config` does not mutate global state.
 - Evaluation targets are registered with canonical names and have no aliases.
 - Evaluation and export are optional and respect `enabled: false` when no exclusive selector is configured.

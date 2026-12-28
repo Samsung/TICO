@@ -930,6 +930,89 @@ class TestGPTQStageCompression(unittest.TestCase):
         assert adapter.forwarded is not None
         self.assertEqual(len(adapter.forwarded[2]), 2)
 
+    def test_indirect_inheritance_override_rejected(self):
+        # Reviewer round #19: the redeclaration gate must cover indirect
+        # inheritance too. `Leaf` inherits the reordering override from
+        # `Mid` (which itself only inherits the capability declaration), so
+        # `Leaf.__dict__` contains neither — the gate must walk the MRO to
+        # the defining class and reject the run before any replay.
+        class _Mid(_ReplayAdapter):
+            def forward_calibration(self, ctx, model, calibration_inputs, *, desc):
+                super().forward_calibration(
+                    ctx,
+                    model,
+                    list(reversed(calibration_inputs)),
+                    desc=desc,
+                )
+
+        class _Leaf(_Mid):
+            pass
+
+        torch.manual_seed(123)
+        adapter = _Leaf()
+        ctx = RecipeContext(
+            cfg={},
+            adapter=adapter,
+            model=_TwoLinearModel().eval(),
+            calibration_inputs=_clustered_inputs([2, 2]),
+        )
+        with mock.patch.object(gptq_mod, "resolve_compressed_replay") as resolve_mock:
+            with self.assertRaises(ValueError) as cm:
+                with (
+                    contextlib.redirect_stdout(io.StringIO()),
+                    _stub_adapters_module(),
+                ):
+                    GPTQStage().run(
+                        ctx,
+                        {
+                            "name": "gptq",
+                            "show_progress": False,
+                            "compression": {"n_clusters": 2, "seed": 0},
+                        },
+                    )
+        resolve_mock.assert_not_called()
+        self.assertIn("preserves_calibration_replay", str(cm.exception))
+        self.assertIn("forward_calibration", str(cm.exception))
+        self.assertIn("_Mid", str(cm.exception))
+        self.assertIsNone(adapter.forwarded)
+
+    def test_indirect_inheritance_redeclaration_at_defining_class_accepted(self):
+        # The indirect-inheritance gate is satisfied by declaring the
+        # capability in the class that defines the effective
+        # forward_calibration(): a leaf with no declarations of its own runs
+        # the compressed replay end to end.
+        class _Mid(_ReplayAdapter):
+            preserves_calibration_replay = True  # explicit redeclaration
+
+            def forward_calibration(self, ctx, model, calibration_inputs, *, desc):
+                super().forward_calibration(ctx, model, calibration_inputs, desc=desc)
+
+        class _Leaf(_Mid):
+            pass
+
+        torch.manual_seed(123)
+        adapter = _Leaf()
+        ctx = RecipeContext(
+            cfg={},
+            adapter=adapter,
+            model=_TwoLinearModel().eval(),
+            calibration_inputs=_clustered_inputs([4, 4]),
+        )
+        with (
+            contextlib.redirect_stdout(io.StringIO()),
+            _stub_adapters_module(),
+        ):
+            GPTQStage().run(
+                ctx,
+                {
+                    "name": "gptq",
+                    "show_progress": False,
+                    "compression": {"n_clusters": 2, "seed": 0},
+                },
+            )
+        assert adapter.forwarded is not None
+        self.assertEqual(len(adapter.forwarded[2]), 2)
+
     def test_merged_batches_rejected_by_captured_count_check(self):
         # The reviewer's repro: an adapter that declares the capability but
         # combines two representatives into one forward. Count validation

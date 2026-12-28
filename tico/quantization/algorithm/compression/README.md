@@ -95,8 +95,9 @@ batch mixing representatives would misattribute their cluster masses) and
 k ≪ N keeps it cheaper than the full-set replay it replaces. The replay
 contract is enforced, not assumed: the stage requires the adapter's
 `preserves_calibration_replay` capability (one forward per entry, in order;
-an adapter that overrides `forward_calibration` must redeclare it in its own
-class body; see `recipes/adapters/README.md`) and verifies after the replay
+the class that defines the effective `forward_calibration` — found via the
+MRO, covering direct and intermediate overrides alike — must declare it in
+its own class body; see `recipes/adapters/README.md`) and verifies after the replay
 that the captured batch count equals the representative count, which rejects
 adapters that merge or split the entries. The stage's
 optional `scan_samples` config key caps the `best`-mode silhouette scan:
