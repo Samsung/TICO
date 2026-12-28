@@ -58,6 +58,15 @@ Audit decisions (T11b, recorded here and in the owning docs):
   activation observers and SMSE sensitivity collection keep the full
   calibration dataset. Activation quantization parameters may still differ
   indirectly because compression can change the resulting GPTQ weights.
+- Preflight: the model-structure-only validation (empty inputs, explicit
+  ``layers`` resolution via the collector's :func:`resolve_layers`, and the
+  ``k >= 2`` silhouette requirement over the distinct resolved candidates)
+  runs in the GPTQ stage before the SMSE sensitivity resolution and before
+  feature collection, so a doomed config pays neither the forward/backward
+  sensitivity passes (and writes no sensitivity cache) nor the N collection
+  forwards. An unknown explicit layer name fails in the preflight even on
+  the ``k >= N`` no-op path: a typo in ``layers`` must never be silently
+  ignored.
 """
 
 from __future__ import annotations
@@ -71,11 +80,11 @@ import torch
 from tico.quantization.algorithm.compression import (
     collect_activation_features,
     concatenate_layer_features,
+    resolve_layers,
     select_best_layer,
     select_representatives,
     SelectionResult,
 )
-from tico.quantization.algorithm.gptq.utils import find_layers
 
 _COMPRESSION_KEYS = (
     "n_clusters",
@@ -392,20 +401,44 @@ def preflight_compression(
     """Reject doomed compression configs before any expensive work.
 
     Model-structure-only validation that needs no model forward: non-empty
-    calibration inputs, and — for reliably countable inputs where
-    compression will actually run (``k < N``) — the ``k >= 2`` silhouette
-    requirement of ``features: best`` over the candidate layers. The GPTQ
-    stage calls this before the SMSE sensitivity resolution so a doomed
-    config cannot pay the forward/backward sensitivity passes or write a
-    sensitivity cache file. Unreliable counts (mapping-style entries, 1-D
-    entries) keep the deferred rejection inside
-    :func:`resolve_compressed_replay`, which needs the collected feature
-    rows.
+    calibration inputs, resolution of the candidate layers against the model
+    (via the collector's own :func:`resolve_layers`, so preflight accepts
+    exactly the names the collector would capture), and — for reliably
+    countable inputs where compression will actually run (``k < N``) — the
+    ``k >= 2`` silhouette requirement of ``features: best`` over the distinct
+    resolved candidate layers. The GPTQ stage calls this before the SMSE
+    sensitivity resolution so a doomed config cannot pay the forward/backward
+    sensitivity passes or write a sensitivity cache file, and before the
+    feature-collection replay so it cannot pay the N collection forwards.
+    An explicit ``layers`` name that does not match any model submodule is a
+    config error and fails here even on the ``k >= N`` no-op path — a typo
+    must not be silently ignored just because compression would skip the
+    layer. Unreliable counts (mapping-style entries, 1-D entries) keep the
+    deferred rejection inside :func:`resolve_compressed_replay`, which needs
+    the collected feature rows.
     """
     if not calibration_inputs:
         raise ValueError(
             "Calibration-set compression requires calibration inputs; got none."
         )
+    # Resolve the candidates exactly like the feature collector does (its
+    # public resolver): without this, an unknown explicit layer name sailed
+    # through the preflight, paid the SMSE sensitivity forward/backward
+    # passes (and any cache write) and the feature-collection setup, and only
+    # then died with the collector's KeyError. The distinct resolved count
+    # (duplicates deduplicate, matching the collector's per-name hooks) also
+    # feeds the silhouette k >= 2 requirement below.
+    try:
+        resolved = resolve_layers(
+            model,
+            list(spec.layers) if spec.layers is not None else None,
+            (torch.nn.Linear,),
+        )
+    except KeyError as exc:
+        raise ValueError(
+            f"gptq.compression.layers: {exc.args[0]}. Layer names must be "
+            "fully-qualified submodule names of the model."
+        ) from exc
     rows = [_entry_row_count(entry) for entry in calibration_inputs]
     n_samples = sum(rows)
     counts_reliable = all(
@@ -415,15 +448,7 @@ def preflight_compression(
         # Unreliable counts defer the rejection into the replay resolution
         # (after feature collection); k >= N is a valid no-op.
         return
-    # The candidate count mirrors the collector's layer resolution.
-    _reject_k_one_best(
-        spec,
-        (
-            len(spec.layers)
-            if spec.layers is not None
-            else len(find_layers(model, layers=[torch.nn.Linear]))
-        ),
-    )
+    _reject_k_one_best(spec, len(resolved))
 
 
 def resolve_compressed_replay(
@@ -447,7 +472,8 @@ def resolve_compressed_replay(
         collection, when the actual row count is known.
 
     Raises:
-        ValueError: If there are no calibration inputs, the collected
+        ValueError: If there are no calibration inputs, an explicit
+            ``layers`` name does not resolve in the model, the collected
             feature rows cannot be aligned with the calibration entries
             (batched mapping-style entries are unsupported), or no captured
             layer ever executed.

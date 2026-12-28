@@ -879,7 +879,13 @@ Behavior and scope:
 - Weights are raw cluster sizes (`sum == N`), never normalized, so the
   GPTQ damping keeps the full-set Hessian scale.
 - `n_clusters >= N` prints a warning and runs the unchanged full-set path
-  without sample weights. Explicit `sample_weights` cannot be combined with
+  without sample weights. Explicit `layers` names are resolved against the
+  model structure during the preflight (reusing the feature collector's
+  layer resolution): an unknown name fails before the SMSE sensitivity
+  resolution, before the feature-collection replay and before the
+  `n_clusters >= N` no-op decision — a typo is never silently ignored — and
+  the silhouette `k >= 2` requirement counts distinct resolved layers
+  (duplicated names deduplicate). Explicit `sample_weights` cannot be combined with
   `compression`: the compressed replay replaces them with the selected
   representatives' cluster sizes, while the no-op path would keep them, so
   the combination is rejected before any replay. For entry shapes whose

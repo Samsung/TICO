@@ -56,6 +56,7 @@ from tico.quantization.recipes.context import RecipeContext
 from tico.quantization.recipes.stages.gptq import GPTQStage
 from tico.quantization.recipes.stages.gptq_compression import (
     parse_compression_config,
+    preflight_compression,
     resolve_compressed_replay,
 )
 
@@ -283,6 +284,50 @@ class TestParseCompressionConfig(unittest.TestCase):
                 }
             )
         self.assertIn("best", str(cm.exception))
+
+
+class TestPreflightCompression(unittest.TestCase):
+    def test_unknown_layer_name_rejected(self):
+        # Reviewer round #20: an explicit layers name that does not resolve
+        # in the model is a config error and must fail in the preflight
+        # (which uses the collector's own layer resolution), not in the
+        # collector after the sensitivity passes and feature collection.
+        spec = parse_compression_config(
+            {"n_clusters": 2, "seed": 0, "layers": ["m.999"]}
+        )
+        with self.assertRaises(ValueError) as cm:
+            preflight_compression(_TwoLinearModel(), _clustered_inputs([4, 4]), spec)
+        self.assertIn("gptq.compression.layers", str(cm.exception))
+        self.assertIn("m.999", str(cm.exception))
+
+    def test_duplicate_layer_names_counted_once(self):
+        # The silhouette k >= 2 requirement counts distinct resolved layers:
+        # duplicated names resolve to one candidate, so k=1 stays valid (a
+        # single captured layer bypasses the best-layer scan). Previously the
+        # preflight counted list entries, so this was rejected pre-collection
+        # and then accepted by the collector — the counts must agree.
+        spec = parse_compression_config(
+            {"n_clusters": 1, "seed": 0, "layers": ["m.0", "m.0"]}
+        )
+        preflight_compression(_TwoLinearModel(), _clustered_inputs([4, 4]), spec)
+
+    def test_unknown_layer_name_rejected_even_for_noop(self):
+        # k >= N is a valid no-op, but a typo in layers is still a config
+        # error: rejected by the preflight rather than silently ignored.
+        spec = parse_compression_config(
+            {"n_clusters": 99, "seed": 0, "layers": ["m.999"]}
+        )
+        with self.assertRaises(ValueError) as cm:
+            preflight_compression(_TwoLinearModel(), _clustered_inputs([4, 4]), spec)
+        self.assertIn("m.999", str(cm.exception))
+
+    def test_valid_noop_with_resolvable_layers_still_passes(self):
+        # The k >= N no-op itself is preserved: valid layer names pass the
+        # preflight (resolve_compressed_replay then takes the no-op path).
+        spec = parse_compression_config(
+            {"n_clusters": 99, "seed": 0, "layers": ["m.0"]}
+        )
+        preflight_compression(_TwoLinearModel(), _clustered_inputs([4, 4]), spec)
 
 
 class TestResolveCompressedReplay(unittest.TestCase):
@@ -541,6 +586,30 @@ class TestResolveCompressedReplay(unittest.TestCase):
                 )
         self.assertIn("at least 2", str(cm.exception))
         self.assertIn("silhouette", str(cm.exception))
+        self.assertEqual(forwards, [])
+
+    def test_invalid_layer_name_fails_before_any_forward(self):
+        # resolve_compressed_replay runs the preflight first, so an unknown
+        # explicit layer name must fail with zero model forwards — the
+        # collector never registers hooks and never replays the set.
+        inputs = _clustered_inputs([4, 4])
+        forwards: list[Any] = []
+        original_forward = _TwoLinearModel.forward
+
+        def counting_forward(self, *args, **kwargs):
+            forwards.append(args)
+            return original_forward(self, *args, **kwargs)
+
+        with mock.patch.object(_TwoLinearModel, "forward", counting_forward):
+            with self.assertRaises(ValueError) as cm:
+                resolve_compressed_replay(
+                    _TwoLinearModel(),
+                    inputs,
+                    parse_compression_config(
+                        {"n_clusters": 2, "seed": 0, "layers": ["m.999"]}
+                    ),
+                )
+        self.assertIn("m.999", str(cm.exception))
         self.assertEqual(forwards, [])
 
     def test_k_one_best_single_layer_bypass_still_works(self):
@@ -1236,6 +1305,70 @@ class TestGPTQStageCompression(unittest.TestCase):
             smse_mock.assert_not_called()
             self.assertFalse(os.path.exists(cache))
         self.assertIn("at least 2", str(cm.exception))
+        self.assertIsNone(adapter.forwarded)
+
+    def test_invalid_layer_skips_smse_sensitivity(self):
+        # Reviewer round #20 repro: an explicit compression layer name that
+        # does not resolve in the model used to pass the preflight (it only
+        # counted the names), so the SMSE sensitivity resolution paid its
+        # forward/backward passes and overwrote the sensitivity cache before
+        # the collector raised KeyError at hook registration. The preflight
+        # now resolves the names against the model structure, so the run
+        # fails before the sensitivity resolution: no forward passes at all
+        # and the existing cache file is byte-for-byte unchanged.
+        torch.manual_seed(123)
+        adapter = _ReplayAdapter()
+        ctx = RecipeContext(
+            cfg={},
+            adapter=adapter,
+            model=_TwoLinearModel().eval(),
+            calibration_inputs=_clustered_inputs([4, 4]),
+        )
+        forwards: list[Any] = []
+        original_forward = _TwoLinearModel.forward
+
+        def counting_forward(self, *args, **kwargs):
+            forwards.append(args)
+            return original_forward(self, *args, **kwargs)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = os.path.join(tmp, "sens.pt")
+            with open(cache, "wb") as f:
+                torch.save({"existing": torch.ones(1)}, f)
+            with open(cache, "rb") as f:
+                cached_before = f.read()
+            with mock.patch.object(_TwoLinearModel, "forward", counting_forward):
+                with mock.patch.object(GPTQStage, "_resolve_sensitivity") as smse_mock:
+                    with self.assertRaises(ValueError) as cm:
+                        with (
+                            contextlib.redirect_stdout(io.StringIO()),
+                            _stub_adapters_module(),
+                        ):
+                            GPTQStage().run(
+                                ctx,
+                                {
+                                    "name": "gptq",
+                                    "show_progress": False,
+                                    "mse": "smse",
+                                    "sensitivity": {
+                                        "mode": "save",
+                                        "path": cache,
+                                    },
+                                    "compression": {
+                                        "n_clusters": 2,
+                                        "seed": 0,
+                                        "layers": ["m.999"],
+                                    },
+                                },
+                            )
+                smse_mock.assert_not_called()
+            with open(cache, "rb") as f:
+                self.assertEqual(f.read(), cached_before)
+        self.assertIn("m.999", str(cm.exception))
+        self.assertIn("gptq.compression.layers", str(cm.exception))
+        # Zero model forwards: neither the sensitivity passes nor the
+        # feature-collection replay ran.
+        self.assertEqual(forwards, [])
         self.assertIsNone(adapter.forwarded)
 
     def test_valid_compression_still_resolves_smse_sensitivity(self):
