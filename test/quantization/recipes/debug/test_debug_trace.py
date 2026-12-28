@@ -175,19 +175,18 @@ class TestCollectForwardOutputsHookLifetime(unittest.TestCase):
     # B. failure in the middle of registration
     # ------------------------------------------------------------------ #
     def test_partial_registration_failure_removes_registered_hooks(self):
-        # Fail the third registration and check the first two traversal results.
+        # Two single-child containers make the first three targets unambiguous.
+        inner = nn.Sequential(self.model)
+        outer = nn.Sequential(inner)
         self.fail_registration_at = 2
-        expected_modules = list(self.model.modules())[:2]
 
         with self.assertRaises(RuntimeError) as cm:
-            collect_forward_outputs(
-                self.model, self.x, print_trace=False, skip_wrappers=False
-            )
+            collect_forward_outputs(outer, self.x, print_trace=False)
 
         self.assertEqual(len(self.registration_error), 1)
         self.assertIs(cm.exception, self.registration_error[0])
         self.assertEqual(len(self.recorded), 2)
-        self.assertEqual([module for module, _ in self.recorded], expected_modules)
+        self.assertEqual([module for module, _ in self.recorded], [outer, inner])
         self.assertEqual(self.model.forward_calls, 0)
         self._assert_tracing_hooks_removed()
 
