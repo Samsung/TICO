@@ -132,37 +132,24 @@ class CastMixedTypeArgs(PassBase):
                 rhs if tensor_overload is not None else rhs_val,
                 type_promotion_kind=ops_to_promote[node.target],
             )[1]
-            arg_to_promote = None
-            ori_type = None
-            if lhs_val.dtype == type_to_promote:
-                ori_type = rhs_val.dtype
-                arg_to_promote = rhs
-            if rhs_val.dtype == type_to_promote:
-                ori_type = lhs_val.dtype
-                arg_to_promote = lhs
-            assert arg_to_promote is not None
-
-            if isinstance(arg_to_promote, torch.fx.Node):
-                with graph.inserting_after(arg_to_promote):
-                    to_copy = create_node(
-                        graph,
-                        torch.ops.aten._to_copy.default,
-                        (arg_to_promote,),
-                        {"dtype": type_to_promote},
-                        origin=arg_to_promote,
-                    )
-                    # set new meta["val"] in advance because we will use it below for checking if type promotion is valid.
-                    set_new_meta_val(to_copy)
-                    node.update_arg(node.args.index(arg_to_promote), to_copy)
-
-                modified = True
-                logger.debug(
-                    f"{arg_to_promote.name}'s dtype was casted from {ori_type} to {type_to_promote}"
-                )
-            else:
-                index_to_promote = node.args.index(arg_to_promote)
-                if isinstance(arg_to_promote, torch.Tensor):
-                    arg_to_promote = arg_to_promote.to(type_to_promote)
+            # The common dtype can differ from both inputs (int8 + uint8 -> int16).
+            for index, val in enumerate((lhs_val, rhs_val)):
+                if val.dtype == type_to_promote:
+                    continue
+                arg = node.args[index]
+                replacement: torch.fx.Node | torch.Tensor | int | float
+                if isinstance(arg, torch.fx.Node):
+                    with graph.inserting_after(arg):
+                        replacement = create_node(
+                            graph,
+                            torch.ops.aten._to_copy.default,
+                            (arg,),
+                            {"dtype": type_to_promote},
+                            origin=arg,
+                        )
+                        set_new_meta_val(replacement)
+                elif isinstance(arg, torch.Tensor):
+                    replacement = arg.to(type_to_promote)
                 elif tensor_overload is not None:
                     # A Python number cannot encode an explicit dtype. Wait until
                     # the relaxed pass can introduce a typed tensor constant.
@@ -170,35 +157,26 @@ class CastMixedTypeArgs(PassBase):
                         continue
                     # Avoid rounding through the default float dtype. For integers
                     # use to() to retain PyTorch's wraparound on narrowing.
-                    arg_to_promote = (
-                        torch.tensor(arg_to_promote, dtype=type_to_promote)
+                    replacement = (
+                        torch.tensor(arg, dtype=type_to_promote)
                         if type_to_promote.is_floating_point
-                        else rhs_val.to(type_to_promote)
+                        else val.to(type_to_promote)
                     )
                     node.target = tensor_overload
                 else:
                     # numerical types
                     numeric_type = to_numeric_type(type_to_promote)
                     if numeric_type is not None:
-                        arg_to_promote = numeric_type(arg_to_promote)
+                        replacement = numeric_type(arg)
+                    elif self.preserve_ep_invariant:
+                        # A new tensor constant would require an EP placeholder.
+                        continue
                     else:
-                        if self.preserve_ep_invariant:
-                            # ExportedProgram (EP) requires to add a placeholder when
-                            # a tensor is created, which complicates EP structure but
-                            # not necessary for circle serialization. We skip this case if
-                            # preserve_ep_invariant = True.
-                            continue
-                        else:
-                            # Create tensor without placeholder
-                            # NOTE This breaks EP invariant
-                            arg_to_promote = torch.tensor(arg_to_promote).to(
-                                type_to_promote
-                            )
-                node.update_arg(index_to_promote, arg_to_promote)
-
+                        replacement = val.to(type_to_promote)
+                node.update_arg(index, replacement)
                 modified = True
                 logger.debug(
-                    f"{arg_to_promote}'s dtype was casted from {ori_type} to {type_to_promote}"
+                    f"Cast argument {index} of {node.name} from {val.dtype} to {type_to_promote}"
                 )
 
             # check if type promotion is valid.
