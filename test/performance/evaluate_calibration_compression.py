@@ -290,6 +290,21 @@ def _method_spec(
     raise ValueError(f"Unknown method {name!r}")
 
 
+def _recorded_seed(args: argparse.Namespace, method: str, seed: int) -> int | None:
+    """Seed metadata for one run's JSON record.
+
+    ``random`` records its trial subsampling seed; the ``km_*`` methods
+    record the actual selection seed (their K-Means generator always uses
+    ``--seed``, not the loop placeholder); the deterministic ``full``/``even``
+    baselines record ``None``.
+    """
+    if method == "random":
+        return seed
+    if method.startswith("km_"):
+        return args.seed
+    return None
+
+
 def _run_method(
     args: argparse.Namespace,
     method: str,
@@ -361,7 +376,7 @@ def _run_method(
     _free_context(ctx)
     return {
         "method": method,
-        "seed": seed,
+        "seed": _recorded_seed(args, method, seed),
         "replay_size": len(spec["replay"]),
         "weighted": spec["weights"] is not None,
         "ppl": ppl,
