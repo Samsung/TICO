@@ -317,19 +317,19 @@ class QuantizationSaturationTest(unittest.TestCase):
     def test_nan_retains_numpy_float32_to_integer_cast_behavior(self):
         for name, dtype, minimum, maximum in self._types:
             matrix = np.tile([np.nan, 1, np.inf, -np.inf], 8).astype(np.float32)
-            matrix = matrix.reshape(4, 8)
+            matrix_2d = matrix.reshape(4, 8)
             for value in (
                 np.array(np.nan, dtype=np.float32),
                 np.array([np.nan], dtype=np.float32),
-                matrix,
-                matrix.T,
-                matrix[:, ::2],
+                matrix_2d,
+                matrix_2d.T,
+                matrix_2d[:, ::2],
             ):
                 with self.subTest(dtype=name, shape=value.shape, strides=value.strides):
                     # NumPy's NaN cast can depend on the full array's layout.
                     # Compare with the original full-array clip/cast operation.
                     with np.errstate(invalid="ignore"):
-                        expected = np.asarray(
+                        expected: np.ndarray = np.asarray(
                             np.clip(value, minimum, maximum).astype(dtype)
                         )
                     expected[value >= maximum] = maximum

@@ -542,12 +542,12 @@ def _nearest_axis(
     ) * np.float32(scale)
     if align_corners:
         # TfLiteRound rounds half away from zero.
-        indices = np.where(
+        rounded = np.where(
             positions >= 0, np.floor(positions + 0.5), np.ceil(positions - 0.5)
         )
     else:
-        indices = np.floor(positions)
-    indices = np.minimum(indices.astype(np.int64), in_size - 1)
+        rounded = np.floor(positions)
+    indices = np.minimum(rounded.astype(np.int64), in_size - 1)
     if half_pixel:
         indices = np.maximum(indices, 0)
     return indices

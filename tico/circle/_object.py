@@ -109,7 +109,7 @@ def _freeze_object(value: Any, *, active: set[int]) -> FrozenValue:
         )
     if isinstance(value, np.ndarray):
         array = np.ascontiguousarray(value)
-        shape = tuple(int(dimension) for dimension in array.shape)
+        shape: tuple[int, ...] = array.shape
         if array.dtype.hasobject:
             identity = id(value)
             if identity in active:
