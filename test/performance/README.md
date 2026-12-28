@@ -243,7 +243,11 @@ per-cluster test error can be attributed to a specific calibration cluster;
 `independent` draws the test centers with a different seed and measures the
 distribution-shift behavior. `--tied-pair` gives two clusters one center with
 different noise scales, the regime where mean-pooled and RMS-pooled clustering
-features diverge.
+features diverge. The floating-point model is initialized from a dedicated
+seeded generator once before the center-mode loop and reused by both modes, so
+repeated runs with the same `--seed` reproduce identical Hessian metrics and
+switching `--center-mode` leaves the calibration Hessians unchanged (only the
+test distribution shifts).
 
 ```bash
 python3 -m test.performance.benchmark_calibration_compression \

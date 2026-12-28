@@ -39,6 +39,13 @@ requested in the T11b review of PR #1209:
   total sample weight), while cluster-size-weighted estimates already carry
   the full-set scale (``weights.sum() == N``).
 
+Reproducibility: one floating-point model is initialized from a dedicated
+seeded generator before the center-mode loop and reused by every mode (the
+per-run GPTQ deep-copies it), and all sample generation uses dedicated
+generators, so repeated runs with the same ``--seed`` produce identical
+Hessian metrics, and switching ``--center-mode`` leaves the calibration
+Hessians unchanged (only the test distribution shifts).
+
 Weight quantization runs through the production GPTQ core
 (``GPTQConfig`` + ``prepare``/``convert``) so the reported output errors
 reflect the shipped algorithm, not a simplified proxy.
@@ -342,6 +349,20 @@ def main() -> None:
         }
     }
 
+    # One floating-point model shared by every center mode, initialized from
+    # a dedicated seeded generator (the module-constructor default init is
+    # fully overwritten below): `_run_gptq()` deep-copies the model per run,
+    # so all modes and all runs quantize the identical FP model and the
+    # calibration Hessians depend only on --seed, not on the mode order or
+    # on the process-global RNG state (which is never seeded here).
+    init_gen = torch.Generator().manual_seed(args.seed)
+    fp_model = _Mlp(args.dim, args.layers)
+    with torch.no_grad():
+        for linear in fp_model.m:
+            assert isinstance(linear, torch.nn.Linear)
+            torch.nn.init.normal_(linear.weight, std=0.1, generator=init_gen)
+            torch.nn.init.zeros_(linear.bias)
+
     for mode in (
         ["shared", "independent"] if args.center_mode == "both" else [args.center_mode]
     ):
@@ -373,13 +394,6 @@ def main() -> None:
         test, test_labels = _make_samples(
             test_sizes, test_centers, noise=scales, dim=args.dim, generator=gen
         )
-
-        fp_model = _Mlp(args.dim, args.layers)
-        with torch.no_grad():
-            for linear in fp_model.m:
-                assert isinstance(linear, torch.nn.Linear)
-                torch.nn.init.normal_(linear.weight, std=0.1)
-                torch.nn.init.zeros_(linear.bias)
 
         t0 = time.perf_counter()
         h_full = collect_hessians(fp_model, calib, None)
