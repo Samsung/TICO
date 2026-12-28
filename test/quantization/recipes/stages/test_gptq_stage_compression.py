@@ -1335,8 +1335,8 @@ class TestGPTQStageCompression(unittest.TestCase):
             cache = os.path.join(tmp, "sens.pt")
             with open(cache, "wb") as f:
                 torch.save({"existing": torch.ones(1)}, f)
-            with open(cache, "rb") as f:
-                cached_before = f.read()
+            with open(cache, "rb") as reader:
+                cached_before = reader.read()
             with mock.patch.object(_TwoLinearModel, "forward", counting_forward):
                 with mock.patch.object(GPTQStage, "_resolve_sensitivity") as smse_mock:
                     with self.assertRaises(ValueError) as cm:
@@ -1362,8 +1362,8 @@ class TestGPTQStageCompression(unittest.TestCase):
                                 },
                             )
                 smse_mock.assert_not_called()
-            with open(cache, "rb") as f:
-                self.assertEqual(f.read(), cached_before)
+            with open(cache, "rb") as reader:
+                self.assertEqual(reader.read(), cached_before)
         self.assertIn("m.999", str(cm.exception))
         self.assertIn("gptq.compression.layers", str(cm.exception))
         # Zero model forwards: neither the sensitivity passes nor the
