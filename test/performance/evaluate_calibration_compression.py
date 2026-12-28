@@ -38,7 +38,14 @@ Per method the harness reports:
   drift). Unweighted subsets are rescaled by ``N / k`` so every estimate is
   compared at the common full-set scale (PR #1200 convention);
 - end-to-end calibration time (K-Means selection, GPTQ stage, PTQ stage);
-- peak GPU memory of the quantization pipeline.
+- peak GPU memory measured separately for each phase (selection, GPTQ, PTQ):
+  CUDA is synchronized and the peak-memory statistics are reset at every
+  phase boundary, the phase peak is read after a final synchronize, and the
+  JSON record carries the per-phase peaks plus their maximum. The Hessian
+  diagnostics and the perplexity evaluation are excluded from the
+  measurement windows, so the per-method GPU requirements stay comparable
+  (every method pays the same model load; the km_* methods additionally
+  surface their feature-collection forwards inside the selection peak).
 
 The GPTQ and PTQ stages run through the production recipe machinery
 (``GPTQStage``/``PTQStage`` + ``LlamaAdapter``); compression selection uses
@@ -305,6 +312,24 @@ def _recorded_seed(args: argparse.Namespace, method: str, seed: int) -> int | No
     return None
 
 
+def _begin_gpu_phase() -> None:
+    """Start a per-phase GPU peak-memory measurement window.
+
+    Synchronizes CUDA (so asynchronous work of the previous phase cannot
+    spill into this window) and resets the peak-memory statistics, so the
+    phase peak measures only the memory allocated on top of the state this
+    phase starts from (identical fp model across methods).
+    """
+    torch.cuda.synchronize()
+    torch.cuda.reset_peak_memory_stats()
+
+
+def _end_gpu_phase() -> int:
+    """Close a per-phase measurement window and return its peak in bytes."""
+    torch.cuda.synchronize()
+    return int(torch.cuda.max_memory_allocated())
+
+
 def _run_method(
     args: argparse.Namespace,
     method: str,
@@ -315,17 +340,22 @@ def _run_method(
     """One full pipeline run (fp Hessian, GPTQ, PTQ, PPL) for one method."""
     ctx, _adapter = _fresh_context(args, calib_inputs)
     args.fp_model = ctx.model
-    torch.cuda.reset_peak_memory_stats()
     timings: dict[str, float] = {}
 
     # Selection (trivial for full/even/random; feature collection + K-Means
     # + silhouette scan for the km_* methods — the compression overhead).
+    # Measured phase: its forwards and the K-Means kernel allocations.
+    _begin_gpu_phase()
     t0 = time.perf_counter()
     spec = _method_spec(args, method, seed, calib_inputs)
     timings["selection"] = time.perf_counter() - t0
     del args.fp_model
+    phase_peaks = {"selection": _end_gpu_phase()}
 
     # Hessian of the method's replay set on the fp model (pre-quantization).
+    # Diagnostic only: excluded from the per-phase GPU peak measurement (its
+    # float32 Hessian accumulators stay on the device until the final
+    # float64 CPU transfer and would otherwise inflate every later phase).
     if spec["rescale"] == 1.0 and spec["weights"] is None and method == "full":
         h_hat = None  # the replay set IS the reference set
     else:
@@ -342,13 +372,16 @@ def _run_method(
     # production compression scope).
     saved_inputs = ctx.calibration_inputs
     ctx.calibration_inputs = spec["replay"]
+    _begin_gpu_phase()
     t0 = time.perf_counter()
     GPTQStage().run(
         ctx, {"name": "gptq", "enabled": True, "show_progress": False, **gptq_payload}
     )
     timings["gptq"] = time.perf_counter() - t0
     ctx.calibration_inputs = saved_inputs
+    phase_peaks["gptq"] = _end_gpu_phase()
 
+    _begin_gpu_phase()
     t0 = time.perf_counter()
     PTQStage().run(
         ctx,
@@ -360,7 +393,9 @@ def _run_method(
         },
     )
     timings["ptq"] = time.perf_counter() - t0
+    phase_peaks["ptq"] = _end_gpu_phase()
 
+    # Perplexity evaluation is diagnostic too: excluded from the measurement.
     t0 = time.perf_counter()
     ppl = evaluate_perplexity(
         model=ctx.model,
@@ -371,7 +406,7 @@ def _run_method(
     )
     timings["ppl"] = time.perf_counter() - t0
 
-    peak_gpu = torch.cuda.max_memory_allocated()
+    peak_gpu = {**phase_peaks, "max": max(phase_peaks.values())}
     errors = hessian_errors(h_full, h_hat, rescale=spec["rescale"])
     _free_context(ctx)
     return {
@@ -456,7 +491,10 @@ def main() -> None:
                 f"{run['hessian']['mean']:.4f} max {run['hessian']['max']:.4f}, "
                 f"gptq {run['timings']['gptq']:.1f}s, ptq "
                 f"{run['timings']['ptq']:.1f}s, peak gpu "
-                f"{run['peak_gpu_bytes'] / 2**30:.1f} GiB"
+                f"sel {run['peak_gpu_bytes']['selection'] / 2**30:.2f} / "
+                f"gptq {run['peak_gpu_bytes']['gptq'] / 2**30:.2f} / "
+                f"ptq {run['peak_gpu_bytes']['ptq'] / 2**30:.2f} GiB "
+                f"(max {run['peak_gpu_bytes']['max'] / 2**30:.1f})"
             )
             with open(args.output, "w", encoding="utf-8") as f:
                 json.dump(results, f, indent=2)

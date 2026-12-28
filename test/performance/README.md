@@ -265,7 +265,12 @@ At a fixed budget `k` out of `N` calibration samples it reports WikiText-2
 perplexity of the fake-quantized model (plus the floating-point reference),
 the per-layer relative Hessian Frobenius error accumulated on the
 floating-point model at the common full-set scale, the phase timings
-(selection / GPTQ / PTQ) and the peak GPU memory.
+(selection / GPTQ / PTQ) and the peak GPU memory measured per phase:
+CUDA is synchronized and the peak statistics are reset at every phase
+boundary, and the record carries the per-phase peaks plus their maximum.
+The Hessian diagnostics and the perplexity evaluation are excluded from
+the measurement windows, keeping the per-method GPU requirements
+comparable.
 
 ```bash
 python3 -m test.performance.evaluate_calibration_compression \
