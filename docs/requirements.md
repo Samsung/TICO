@@ -74,8 +74,9 @@ Passes that alter graph structure shall preserve valid graph-signature bindings 
 provide correct tensor metadata for downstream passes and serialization.
 
 For `==`, `!=`, `<`, `<=`, `>` and `>=`, the converter accepts integer and
-floating-point scalars as well as tensor operands. Scalar comparisons follow
-PyTorch promotion rules and produce boolean tensors.
+floating-point scalars as well as tensor operands. Comparisons follow PyTorch
+promotion rules and produce boolean tensors. For example, comparing an `int8`
+tensor with a `uint8` tensor promotes both operands to `int16`.
 
 ### FR-4: Reject unsupported or training graphs clearly
 
