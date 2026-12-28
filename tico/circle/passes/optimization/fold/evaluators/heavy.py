@@ -273,10 +273,10 @@ class FullyConnectedEvaluator(ConstantEvaluator):
         if bias_contract is not None:
             bias = np.asarray(context.input_value(2).data, dtype=np.float32)
             result = np.add(result, bias.reshape(1, units), dtype=np.float32)
-        result = _apply_fused_activation(result, context.options)
-        if result is None:
+        activated = _apply_fused_activation(result, context.options)
+        if activated is None:
             return None
-        result = np.asarray(result, dtype=np.float32).reshape(output_contract.shape)
+        result = np.asarray(activated, dtype=np.float32).reshape(output_contract.shape)
         return ConstantEvaluation(
             outputs=(
                 TensorValue(

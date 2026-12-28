@@ -309,7 +309,11 @@ class IntegerDivisionKernelTest(unittest.TestCase):
                 self._assert_division(lhs, rhs, expected)
 
     def test_float_division_keeps_fractional_and_special_values(self):
-        for dtype in (np.float16, np.float32):
+        dtypes: tuple[np.dtype[np.floating[Any]], ...] = (
+            np.dtype(np.float16),
+            np.dtype(np.float32),
+        )
+        for dtype in dtypes:
             lhs = np.array([7, -7, 0, 1, -1, np.inf, np.nan, -0.0], dtype)
             rhs = np.array([2, 2, 0, 0, 0, 2, 1, 1], dtype)
             with self.subTest(dtype=dtype), np.errstate(all="ignore"):
@@ -460,8 +464,8 @@ class SelectKernelTest(unittest.TestCase):
                 np.testing.assert_array_equal(
                     self._runtime(*inputs).run(inputs).outputs[0], expected
                 )
-        inputs = (np.array(False), np.array(True), np.array(False))
-        result = self._runtime(*inputs).run(inputs).outputs[0]
+        scalar_inputs = (np.array(False), np.array(True), np.array(False))
+        result = self._runtime(*scalar_inputs).run(scalar_inputs).outputs[0]
         self.assertEqual(result.shape, ())
         self.assertEqual(result.dtype, np.bool_)
         np.testing.assert_array_equal(result, False)
