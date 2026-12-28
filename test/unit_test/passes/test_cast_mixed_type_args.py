@@ -30,6 +30,11 @@ class _Compare(torch.nn.Module):
         return self.op(x, 256), self.op(x, 0.5)
 
 
+class _CompareTensors(torch.nn.Module):
+    def forward(self, x, y):
+        return tuple(getattr(torch, name)(x, y) for name in COMPARISONS)
+
+
 class CastMixedTypeArgsTest(unittest.TestCase):
     def test_scalar_promotion(self):
         for name in COMPARISONS:
@@ -79,13 +84,66 @@ class CastMixedTypeArgsTest(unittest.TestCase):
                 actual = torch.fx.Interpreter(ep.graph_module).run(x)
                 torch.testing.assert_close(actual, model(x), atol=0, rtol=0)
 
-    def test_same_dtype_tensor_comparisons_are_unchanged(self):
-        class CompareTensors(torch.nn.Module):
-            def forward(self, x, y):
-                return tuple(getattr(torch, name)(x, y) for name in COMPARISONS)
+    def test_both_tensor_operands_need_casts(self):
+        args = (
+            torch.tensor([-1, 0, 1, 127], dtype=torch.int8),
+            torch.tensor([0, 0, 1, 255], dtype=torch.uint8),
+        )
+        model = _CompareTensors()
+        for strict in (True, False):
+            with self.subTest(strict=strict):
+                ep = torch.export.export(model, args)
+                cast = CastMixedTypeArgs(strict)
+                self.assertTrue(cast.call(ep).modified)
+                ep.validate()
+                inputs = [n for n in ep.graph.nodes if n.op == "placeholder"]
+                for name in COMPARISONS:
+                    with self.subTest(op=name):
+                        target = getattr(torch.ops.aten, name).Tensor
+                        comparison = next(
+                            n for n in ep.graph.nodes if n.target == target
+                        )
+                        for i, operand in enumerate(comparison.args):
+                            self.assertEqual(
+                                operand.target, torch.ops.aten._to_copy.default
+                            )
+                            self.assertIs(operand.args[0], inputs[i])
+                            self.assertEqual(operand.meta["val"].dtype, torch.int16)
+                        self.assertEqual(comparison.meta["val"].dtype, torch.bool)
+                self.assertFalse(cast.call(ep).modified)
+                torch.testing.assert_close(
+                    ep.module()(*args), model(*args), atol=0, rtol=0
+                )
 
+    def test_mixed_dtype_constant_buffers(self):
+        class CompareBuffers(torch.nn.Module):
+            a: torch.Tensor
+            b: torch.Tensor
+
+            def __init__(self):
+                super().__init__()
+                self.register_buffer(
+                    "a", torch.tensor([-1, 0, 1, 127], dtype=torch.int8)
+                )
+                self.register_buffer(
+                    "b", torch.tensor([0, 0, 1, 255], dtype=torch.uint8)
+                )
+
+            def forward(self, x):
+                return x * (self.a < self.b).float()
+
+        x = torch.tensor([1.0, 2.0, 3.0, 4.0])
+        converted = tico.convert(CompareBuffers().eval(), (x,))
+        torch.testing.assert_close(
+            torch.from_numpy(converted(x)),
+            torch.tensor([1.0, 0.0, 0.0, 4.0]),
+            atol=0,
+            rtol=0,
+        )
+
+    def test_same_dtype_tensor_comparisons_are_unchanged(self):
         args = (torch.tensor([1, 2]), torch.tensor([2, 2]))
-        ep = torch.export.export(CompareTensors(), args)
+        ep = torch.export.export(_CompareTensors(), args)
         before = str(ep.graph)
         for strict in (True, False):
             self.assertFalse(CastMixedTypeArgs(strict).call(ep).modified)
