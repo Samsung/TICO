@@ -229,7 +229,8 @@ commit when reproducing results. Outputs belong outside the repository.
 compression (T11b) on a deterministic six-layer MLP with cluster-structured
 synthetic data. It is CPU-only, requires no model download and completes in
 seconds to minutes. It runs the fixed-calibration-budget comparison: full set, evenly spaced
-subsampling, true random subsampling over several seeds (mean ± std), and
+subsampling, true random subsampling over several seeds (mean ± std; `std`
+is `null` for a single trial), and
 mean-/RMS-pooled weighted and unweighted K-Means selection. Metrics are the
 layer-wise relative Hessian Frobenius error at the common full-set scale
 (unweighted subsets are rescaled by `N/k`), the relative output error of the

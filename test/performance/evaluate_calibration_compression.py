@@ -22,7 +22,8 @@ calibration sample budget ``k`` out of ``N`` calibration samples:
 - ``full`` — the whole calibration set, no weighting (reference);
 - ``even`` — deterministic evenly spaced subsampling (``torch.linspace``);
 - ``random`` — true random subsampling (``torch.randperm``) over several
-  seeds, reported as mean ± standard deviation;
+  seeds, reported as mean ± standard deviation (``std`` is ``null`` for a
+  single trial, which is enough for a smoke run);
 - ``km_mean_u`` / ``km_mean_w`` — mean-pooled K-Means representatives without
   and with cluster-size weights;
 - ``km_rms_w`` — RMS-pooled K-Means representatives with cluster-size weights
@@ -64,7 +65,6 @@ Example:
 import argparse
 import gc
 import json
-import statistics
 import time
 from typing import Any
 
@@ -512,24 +512,24 @@ def main() -> None:
         run["hessian_max"] = run["hessian"]["max"]
         del run["hessian"]
 
-    # Aggregate the random baseline across seeds.
+    # Aggregate the random baseline across seeds. A single trial has no
+    # defined sample std: report null instead of crashing so one-trial smoke
+    # runs still complete.
     random_runs = [r for r in results["runs"] if r["method"] == "random"]
     if random_runs:
 
-        def _agg(key: str) -> dict[str, float]:
-            values = [r[key] for r in random_runs]
+        def _mean_std(values: list[float]) -> dict[str, float | None]:
             mean = sum(values) / len(values)
-            std = (sum((v - mean) ** 2 for v in values) / (len(values) - 1)) ** 0.5
+            std: float | None = None
+            if len(values) > 1:
+                std = (sum((v - mean) ** 2 for v in values) / (len(values) - 1)) ** 0.5
             return {"mean": mean, "std": std}
 
         results["random_summary"] = {
-            "ppl": _agg("ppl"),
-            "hessian_mean": _agg("hessian_mean"),
-            "hessian_max": _agg("hessian_max"),
-            "gptq_time": {
-                "mean": statistics.mean(r["timings"]["gptq"] for r in random_runs),
-                "std": statistics.stdev(r["timings"]["gptq"] for r in random_runs),
-            },
+            "ppl": _mean_std([r["ppl"] for r in random_runs]),
+            "hessian_mean": _mean_std([r["hessian_mean"] for r in random_runs]),
+            "hessian_max": _mean_std([r["hessian_max"] for r in random_runs]),
+            "gptq_time": _mean_std([r["timings"]["gptq"] for r in random_runs]),
         }
     with open(args.output, "w", encoding="utf-8") as f:
         json.dump(results, f, indent=2)

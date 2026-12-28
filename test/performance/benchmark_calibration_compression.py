@@ -23,7 +23,8 @@ requested in the T11b review of PR #1209:
   benefit of the *selection algorithm* is isolated from the benefit of
   reducing the sample count;
 - a true random-sampling baseline (``torch.randperm``) repeated over several
-  seeds, reported as mean ± standard deviation;
+  seeds, reported as mean ± standard deviation (``std`` is ``null`` for a
+  single trial, which is enough for a smoke run);
 - mean-pooled vs RMS-pooled clustering features under the identical
   cluster-size weighting policy;
 - two data regimes selected by ``--center-mode``:
@@ -409,7 +410,8 @@ def main() -> None:
                 f"{entry['output']['mean']:.6f}, gptq {gptq_time:.1f}s"
             )
 
-        # True random subsampling over several seeds: mean ± std.
+        # True random subsampling over several seeds: mean ± std (null std
+        # for a single trial).
         random_runs: list[dict[str, Any]] = []
         for seed in range(args.seeds):
             generator = torch.Generator().manual_seed(seed)
@@ -432,11 +434,15 @@ def main() -> None:
                 f"{run_entry['output']['mean']:.6f}"
             )
 
-        def _mean_std(key: str) -> dict[str, float]:
+        def _mean_std(key: str) -> dict[str, float | None]:
             values = [run[key]["mean"] for run in random_runs]
             mean = sum(values) / len(values)
-            std = (sum((v - mean) ** 2 for v in values) / (len(values) - 1)) ** 0.5
-            summary: dict[str, float] = {"mean": mean, "std": std}
+            # A single trial has no defined sample std: report null instead
+            # of crashing so one-trial smoke runs still complete.
+            std: float | None = None
+            if len(values) > 1:
+                std = (sum((v - mean) ** 2 for v in values) / (len(values) - 1)) ** 0.5
+            summary: dict[str, float | None] = {"mean": mean, "std": std}
             if all("max" in run[key] for run in random_runs):
                 maximums = [run[key]["max"] for run in random_runs]
                 summary["mean_max"] = sum(maximums) / len(maximums)
