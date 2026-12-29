@@ -281,6 +281,15 @@ to the run) and every method pays an identical one, keeping the per-method
 GPU requirements comparable. The Hessian diagnostics and the perplexity
 evaluation are excluded from the measurement windows.
 
+Metric interpretation: the `max` Hessian metric is the worst per-module
+reconstruction error across linear modules. A lower maximum improves the
+mean and worst-case per-module reconstruction on the evaluated dataset, but
+it does not directly measure coverage of minority clusters or
+underrepresented calibration samples — it can improve through better
+reconstruction of the dominant input distribution alone. Whether the
+improvement translates into better minority-cluster coverage or downstream
+accuracy on heterogeneous datasets remains an open question.
+
 ```bash
 python3 -m test.performance.evaluate_calibration_compression \
   --model TinyLlama/TinyLlama-1.1B-Chat-v1.0 \
@@ -292,4 +301,13 @@ The GPTQ and PTQ payloads mirror `examples/configs/llama_quantize.yaml` with
 the spinquant and sensitivity steps disabled, so the comparison isolates the
 calibration replay set. PTQ activation calibration always keeps the full
 calibration set, matching the production compression scope.
+
+Cross-run comparability: every method within one harness run shares the
+identical GPTQ and PTQ payload, including `decode_calibration_steps: 0`.
+Numbers from differently configured runs are not comparable and must not be
+mixed: decode calibration adds teacher-forced decode-pass statistics to the
+activation observers and therefore changes the activation quantization
+parameters (and the fake-quantized perplexity). A full-set baseline taken
+from an earlier run with decode calibration enabled, for example, is
+indicative only unless this difference is documented alongside it.
 
