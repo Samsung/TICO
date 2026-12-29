@@ -40,7 +40,7 @@ import sys
 import tempfile
 import types
 import unittest
-from dataclasses import fields
+from dataclasses import dataclass, fields
 from typing import Any
 from unittest import mock
 
@@ -48,6 +48,7 @@ import tico.quantization.recipes.stages.gptq as gptq_mod
 import tico.quantization.recipes.stages.gptq_compression as gptq_compression_mod
 import torch
 from tico.quantization.algorithm.gptq.gptq import GPTQ
+from tico.quantization.config.base import BaseConfig
 from tico.quantization.config.fpi_gptq import FPIGPTQConfig
 from tico.quantization.config.gemma4_gptq import Gemma4GPTQConfig
 from tico.quantization.config.gptq import GPTQConfig, UniversalGPTQConfig
@@ -1443,6 +1444,75 @@ class TestGPTQStageCompression(unittest.TestCase):
         self.assertEqual(captured["sample_weights"], [4.0, 4.0])
         assert adapter.forwarded is not None
         self.assertEqual(len(adapter.forwarded[2]), 2)
+
+    def test_custom_config_class_receives_resolved_sensitivity(self):
+        # Reviewer round #21 (compression DISABLED): the SMSE resolution moved
+        # below the config construction when the compression gates moved up
+        # front, and the follow-up assignment was gated on
+        # isinstance(gptq_config, GPTQConfig). A registered adapter config
+        # class that declares `sensitivity` but does not inherit from
+        # GPTQConfig therefore lost the resolved tensors: implicit computation
+        # left sensitivity=None and load leaked the raw {mode, path} mapping
+        # into the final config. The stage now rebuilds the final config from
+        # the payload after the resolution, so constructor-time propagation
+        # delivers the tensors to any config class declaring the field —
+        # independent of the config class.
+        @dataclass
+        class _SensitivityConfig(BaseConfig):
+            sensitivity: dict[str, torch.Tensor] | None = None
+
+            @property
+            def name(self) -> str:
+                return "custom_sensitivity"
+
+        resolved = {"m.0": torch.ones(1)}
+        raw_section = {"mode": "load", "path": "unused.pt"}
+        for sensitivity_cfg, label in (
+            (None, "implicit compute"),
+            (raw_section, "load"),
+        ):
+            with self.subTest(mode=label):
+                torch.manual_seed(123)
+                adapter = _ReplayAdapter()
+                ctx = RecipeContext(
+                    cfg={},
+                    adapter=adapter,
+                    model=_TwoLinearModel().eval(),
+                    calibration_inputs=_clustered_inputs([4, 4]),
+                )
+                captured: dict[str, Any] = {}
+
+                def prepare_spy(model, quant_config=None, **kwargs):
+                    # A non-GPTQConfig class is not registered with any
+                    # quantizer: capture the config the stage built and skip
+                    # the real wrapping.
+                    captured["config"] = quant_config
+                    return model
+
+                payload: dict[str, Any] = {"show_progress": False, "mse": "smse"}
+                if sensitivity_cfg is not None:
+                    payload["sensitivity"] = sensitivity_cfg
+                with mock.patch.object(
+                    GPTQStage, "_resolve_sensitivity", return_value=resolved
+                ) as smse_mock:
+                    with mock.patch.object(gptq_mod, "prepare", prepare_spy):
+                        with mock.patch.object(
+                            gptq_mod, "convert", lambda model, inplace=False: model
+                        ):
+                            with (
+                                contextlib.redirect_stdout(io.StringIO()),
+                                _stub_adapters_module(
+                                    lambda adapter: _SensitivityConfig
+                                ),
+                            ):
+                                GPTQStage().run(ctx, {"name": "gptq", **payload})
+                smse_mock.assert_called_once()
+                # The config handed to prepare() carries the resolved tensors
+                # (identity with the resolver's return): never None (implicit
+                # compute) and never the raw {mode, path} mapping (load).
+                self.assertIs(captured["config"].sensitivity, resolved)
+                self.assertIsNot(captured["config"].sensitivity, raw_section)
+                assert adapter.forwarded is not None
 
     def test_universal_variant_rejects_compression_loudly(self):
         # The universal quantizer drops sample_weights; the stage must fail

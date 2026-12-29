@@ -468,20 +468,34 @@ class GPTQStage(Stage):
             preflight_compression(
                 ctx.require_model(), ctx.calibration_inputs, compression_spec
             )
-            weighted_config = gptq_config
 
         if self._is_smse_mode(payload):
             sensitivity = self._resolve_sensitivity(ctx, payload)
+            # The gating config above was built before the tensors were
+            # resolved (the compression gates must run first, so a doomed
+            # config cannot pay the forward/backward sensitivity passes), so
+            # the constructor could not have carried them. Rebuild the final
+            # config from the payload that now carries the resolved tensors:
+            # constructor-time propagation then delivers them to ANY config
+            # class that declares the field — not only GPTQConfig. The
+            # previous isinstance(gptq_config, GPTQConfig)-gated attribute
+            # assignment regressed registered BaseConfig subclasses with a
+            # sensitivity field: implicit computation left sensitivity=None
+            # and load leaked the raw {mode, path} mapping into the final
+            # config instead of the resolved tensors (the construction-order
+            # behavior of main).
             payload["sensitivity"] = sensitivity
-            # The config was built above, before the sensitivity was
-            # resolved, so the payload->filter_dataclass_kwargs propagation
-            # cannot carry it (the key was absent at construction time).
-            # Assign the resolved tensors explicitly, or the SMSE-weighted
-            # grid search would lose them: the quantizer would see
-            # sensitivity=None and crash (or run unweighted) despite the
-            # resolved cache.
-            if isinstance(gptq_config, GPTQConfig):
-                gptq_config.sensitivity = sensitivity
+            gptq_config = config_cls(**filter_dataclass_kwargs(config_cls, payload))
+
+        # The rebuild above swapped the instance; rebind the weighted replay
+        # target to the final config. The isinstance is statically implied by
+        # the compression gates (they rejected non-GPTQConfig classes and
+        # dropped-capability classes); it narrows the type here.
+        weighted_config = (
+            gptq_config
+            if compression_spec is not None and isinstance(gptq_config, GPTQConfig)
+            else None
+        )
 
         replay_inputs = ctx.calibration_inputs
         if weighted_config is not None and compression_spec is not None:
