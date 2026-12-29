@@ -18,8 +18,11 @@ from typing import ClassVar
 
 import torch
 
-from tico.quantization.config.gptq import GPTQConfig
-from tico.quantization.config.utils import torch_dtype_from_name
+from tico.quantization.config.gptq import (
+    _normalize_gptq_dtype,
+    _validate_gptq_dtype,
+    GPTQConfig,
+)
 
 
 @dataclass
@@ -92,6 +95,8 @@ class Qwen3VLGPTQConfig(GPTQConfig):
     # ------------------------------------------------------------------
     # Hessian dtype
     # ------------------------------------------------------------------
+    _preflight_smse_dtypes: ClassVar[bool] = True
+
     # Dtype used for Hessian (H) and dXXT accumulation.
     # Defaults to FP32 for speed and lower memory. Set to torch.float64
     # for higher-precision accumulation.
@@ -177,10 +182,8 @@ class Qwen3VLGPTQConfig(GPTQConfig):
 
     def __post_init__(self) -> None:
         """Convert string dtype options (from YAML) to torch.dtype."""
-        if isinstance(self.hessian_dtype, str):
-            self.hessian_dtype = torch_dtype_from_name(self.hessian_dtype)
-        if isinstance(self.inp_dtype, str):
-            self.inp_dtype = torch_dtype_from_name(self.inp_dtype)
+        self.hessian_dtype = _normalize_gptq_dtype(self.hessian_dtype)
+        self.inp_dtype = _normalize_gptq_dtype(self.inp_dtype)
         if isinstance(self.percdamp_mode, str):
             self.percdamp_mode = self.percdamp_mode.strip().lower()
 
@@ -212,17 +215,8 @@ class Qwen3VLGPTQConfig(GPTQConfig):
             knobs=("mse_tolerance", "actorder_precision", "sample_weights"),
         )
 
-        for dtype_field in ("hessian_dtype", "inp_dtype"):
-            dtype_value = getattr(self, dtype_field)
-            if not isinstance(dtype_value, torch.dtype):
-                raise TypeError(
-                    f"{dtype_field} must be a torch.dtype. got {type(dtype_value)}"
-                )
-            if dtype_value not in (torch.float32, torch.float64):
-                raise ValueError(
-                    f"{dtype_field} must be torch.float32 or torch.float64. "
-                    f"got {dtype_value}"
-                )
+        _validate_gptq_dtype("hessian_dtype", self.hessian_dtype)
+        _validate_gptq_dtype("inp_dtype", self.inp_dtype)
 
         if self.model_type != "qwen3_vl":
             raise ValueError(f"model_type must be 'qwen3_vl'. got {self.model_type!r}")

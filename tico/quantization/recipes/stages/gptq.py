@@ -22,7 +22,11 @@ from tico.quantization import convert, prepare
 from tico.quantization.algorithm.gptq.quantizer import GPTQQuantizer
 from tico.quantization.algorithm.gptq.utils import SensitivityCalibrator
 from tico.quantization.config.base import BaseConfig
-from tico.quantization.config.gptq import GPTQConfig, UniversalGPTQConfig
+from tico.quantization.config.gptq import (
+    GPTQConfig,
+    preflight_gptq_dtypes,
+    UniversalGPTQConfig,
+)
 from tico.quantization.public_interface import QUANTIZER_ATTRIBUTE_NAME
 from tico.quantization.recipes.context import RecipeContext
 from tico.quantization.recipes.data.dataset_config import (
@@ -457,6 +461,8 @@ class GPTQStage(Stage):
         # their constructor. Reuse the preliminary config only for non-SMSE.
         smse = self._is_smse_mode(payload)
         if smse:
+            if compression_spec is None:
+                preflight_gptq_dtypes(config_cls, payload)
             payload["sensitivity"] = self._resolve_sensitivity(ctx, payload)
         if gptq_config is None or smse:
             gptq_config = config_cls(**filter_dataclass_kwargs(config_cls, payload))
