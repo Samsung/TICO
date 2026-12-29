@@ -115,6 +115,20 @@ class CastMixedTypeArgsTest(unittest.TestCase):
                     ep.module()(*args), model(*args), atol=0, rtol=0
                 )
 
+    def test_mixed_integer_true_division(self):
+        class Divide(torch.nn.Module):
+            def forward(self, x, y):
+                return x / y
+
+        model = Divide().eval()
+        x = torch.tensor([-3, 3], dtype=torch.int8)
+        y = torch.tensor([2, 2], dtype=torch.uint8)
+        expected = model(x, y)
+        converted = tico.convert(model, (x, y))
+        actual = torch.from_numpy(converted(x, y))
+        self.assertEqual(actual.dtype, expected.dtype)
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
     def test_mixed_dtype_constant_buffers(self):
         class CompareBuffers(torch.nn.Module):
             a: torch.Tensor
