@@ -73,6 +73,14 @@ matching conditions.
 Passes that alter graph structure shall preserve valid graph-signature bindings and
 provide correct tensor metadata for downstream passes and serialization.
 
+For `==`, `!=`, `<`, `<=`, `>` and `>=`, the converter accepts integer and
+floating-point scalars as well as tensor operands. Comparisons follow PyTorch
+promotion rules and produce boolean tensors. For example, comparing an `int8`
+tensor with a `uint8` tensor promotes both operands to `int16`.
+
+For true division of tensors with different integer dtypes, TICO promotes both
+operands to the default floating-point dtype before division, matching PyTorch.
+
 ### FR-4: Reject unsupported or training graphs clearly
 
 Before Circle serialization, TICO shall reject remaining function targets without a

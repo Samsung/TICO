@@ -29,7 +29,10 @@ from tico.utils.validate_args_kwargs import LtArgs
 
 @register_node_visitor
 class LtVisitor(NodeVisitor):
-    target: List[torch._ops.OpOverload] = [torch.ops.aten.lt.Tensor]
+    target: List[torch._ops.OpOverload] = [
+        torch.ops.aten.lt.Scalar,
+        torch.ops.aten.lt.Tensor,
+    ]
 
     def __init__(self, op_codes: Dict[OpCode, int], graph: CircleSubgraph):
         super().__init__(op_codes, graph)

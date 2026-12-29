@@ -740,11 +740,12 @@ class LogicalNotArgs:
 @dataclass
 class LtArgs:
     """
+    lt.Scalar(Tensor self, Scalar other) -> Tensor
     lt.Tensor(Tensor self, Tensor other) -> Tensor
     """
 
     input: torch.fx.Node
-    other: torch.fx.Node
+    other: Union[torch.fx.Node, torch.Tensor, float, int]
 
 
 @enforce_type
