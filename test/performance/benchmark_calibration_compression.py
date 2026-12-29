@@ -39,12 +39,15 @@ requested in the T11b review of PR #1209:
   total sample weight), while cluster-size-weighted estimates already carry
   the full-set scale (``weights.sum() == N``).
 
-Reproducibility: one floating-point model is initialized from a dedicated
-seeded generator before the center-mode loop and reused by every mode (the
-per-run GPTQ deep-copies it), and all sample generation uses dedicated
-generators, so repeated runs with the same ``--seed`` produce identical
-Hessian metrics, and switching ``--center-mode`` leaves the calibration
-Hessians unchanged (only the test distribution shifts).
+Reproducibility: model initialization, calibration data and independent test
+data each use their own deterministic generator seeded from ``--seed``
+(model: ``--seed``, calibration: ``--seed + 1``, independent test centers and
+noise: ``--seed + 2``), so the streams never share random values. One
+floating-point model is initialized from its generator before the center-mode
+loop and reused by every mode (the per-run GPTQ deep-copies it), so repeated
+runs with the same ``--seed`` produce identical Hessian metrics, and
+switching ``--center-mode`` leaves the calibration Hessians unchanged (only
+the test distribution shifts).
 
 Weight quantization runs through the production GPTQ core
 (``GPTQConfig`` + ``prepare``/``convert``) so the reported output errors
@@ -363,19 +366,28 @@ def main() -> None:
     # so all modes and all runs quantize the identical FP model and the
     # calibration Hessians depend only on --seed, not on the mode order or
     # on the process-global RNG state (which is never seeded here).
-    init_gen = torch.Generator().manual_seed(args.seed)
+    # Dedicated RNG streams per data role (model init: --seed, calibration:
+    # --seed + 1, independent test data: --seed + 2): identically seeded
+    # streams made the calibration centers replay the first layer's weight
+    # rows and the calibration noise share values with the remaining model
+    # weights, an artificial model-dataset correlation that would bias the
+    # clustering and quantization interpretation.
+    model_gen = torch.Generator().manual_seed(args.seed)
     fp_model = _Mlp(args.dim, args.layers)
     with torch.no_grad():
         for linear in fp_model.m:
             assert isinstance(linear, torch.nn.Linear)
-            torch.nn.init.normal_(linear.weight, std=0.1, generator=init_gen)
+            torch.nn.init.normal_(linear.weight, std=0.1, generator=model_gen)
             torch.nn.init.zeros_(linear.bias)
 
     for mode in (
         ["shared", "independent"] if args.center_mode == "both" else [args.center_mode]
     ):
-        gen = torch.Generator().manual_seed(args.seed)
-        centers = torch.randn(len(args.cluster_sizes), args.dim, generator=gen) * 10.0
+        calib_gen = torch.Generator().manual_seed(args.seed + 1)
+        test_gen = torch.Generator().manual_seed(args.seed + 2)
+        centers = (
+            torch.randn(len(args.cluster_sizes), args.dim, generator=calib_gen) * 10.0
+        )
         if args.tied_pair:
             centers[1] = centers[0]
         scales = (
@@ -389,18 +401,21 @@ def main() -> None:
             test_centers = centers
             test_sizes = args.test_sizes or [20] * len(args.cluster_sizes)
         else:
-            shift = torch.Generator().manual_seed(999)
+            # Independent test centers come from the test stream, not a fixed
+            # seed: a fixed seed collides when the user passes it as --seed
+            # (e.g. --seed 999 made calibration and test centers identical).
             test_centers = (
-                torch.randn(len(args.cluster_sizes), args.dim, generator=shift) * 10.0
+                torch.randn(len(args.cluster_sizes), args.dim, generator=test_gen)
+                * 10.0
             )
             if args.tied_pair:
                 test_centers[1] = test_centers[0]
             test_sizes = args.test_sizes or list(args.cluster_sizes)
         calib, _ = _make_samples(
-            args.cluster_sizes, centers, noise=scales, dim=args.dim, generator=gen
+            args.cluster_sizes, centers, noise=scales, dim=args.dim, generator=calib_gen
         )
         test, test_labels = _make_samples(
-            test_sizes, test_centers, noise=scales, dim=args.dim, generator=gen
+            test_sizes, test_centers, noise=scales, dim=args.dim, generator=test_gen
         )
 
         t0 = time.perf_counter()
