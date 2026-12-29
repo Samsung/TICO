@@ -40,7 +40,7 @@ import sys
 import tempfile
 import types
 import unittest
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, field, fields
 from typing import Any
 from unittest import mock
 
@@ -817,9 +817,11 @@ class TestGPTQStageCompression(unittest.TestCase):
 
     def test_without_compression_stage_is_unchanged(self):
         inputs = _clustered_inputs([4, 4])
-        adapter, ctx, captured, expected = self._run_stage(
-            {"name": "gptq", "show_progress": False}, inputs
-        )
+        with mock.patch.object(GPTQStage, "_resolve_sensitivity") as smse_mock:
+            adapter, ctx, captured, expected = self._run_stage(
+                {"name": "gptq", "show_progress": False}, inputs
+            )
+        smse_mock.assert_not_called()
         self.assertIsNone(expected)
         assert adapter.forwarded is not None
         # The full set is replayed and no weights reach the kernel.
@@ -1493,32 +1495,37 @@ class TestGPTQStageCompression(unittest.TestCase):
         self.assertEqual(len(adapter.forwarded[2]), 2)
 
     def test_custom_config_class_receives_resolved_sensitivity(self):
-        # Reviewer round #21 (compression DISABLED): the SMSE resolution moved
-        # below the config construction when the compression gates moved up
-        # front, and the follow-up assignment was gated on
-        # isinstance(gptq_config, GPTQConfig). A registered adapter config
-        # class that declares `sensitivity` but does not inherit from
-        # GPTQConfig therefore lost the resolved tensors: implicit computation
-        # left sensitivity=None and load leaked the raw {mode, path} mapping
-        # into the final config. The stage now rebuilds the final config from
-        # the payload after the resolution, so constructor-time propagation
-        # delivers the tensors to any config class declaring the field —
-        # independent of the config class.
         @dataclass
         class _SensitivityConfig(BaseConfig):
             sensitivity: dict[str, torch.Tensor] | None = None
+
+            def __post_init__(self):
+                constructed_with.append(self.sensitivity)
+                if self.sensitivity is not None and not all(
+                    isinstance(v, torch.Tensor) for v in self.sensitivity.values()
+                ):
+                    raise ValueError("Expected resolved sensitivity tensors")
 
             @property
             def name(self) -> str:
                 return "custom_sensitivity"
 
+        @dataclass
+        class _RequiredSensitivityConfig(_SensitivityConfig):
+            sensitivity: dict[str, torch.Tensor] = field()
+
         resolved = {"m.0": torch.ones(1)}
         raw_section = {"mode": "load", "path": "unused.pt"}
-        for sensitivity_cfg, label in (
-            (None, "implicit compute"),
-            (raw_section, "load"),
+        for config_cls, mse, sensitivity_cfg in (
+            (_SensitivityConfig, "smse", None),
+            (_SensitivityConfig, "smse", raw_section),
+            (_RequiredSensitivityConfig, "smse", None),
+            (_SensitivityConfig, "smse_for_gptq", raw_section),
         ):
-            with self.subTest(mode=label):
+            with self.subTest(
+                config=config_cls.__name__, mse=mse, mode=sensitivity_cfg
+            ):
+                constructed_with: list[dict[str, torch.Tensor] | None] = []
                 torch.manual_seed(123)
                 adapter = _ReplayAdapter()
                 ctx = RecipeContext(
@@ -1536,7 +1543,7 @@ class TestGPTQStageCompression(unittest.TestCase):
                     captured["config"] = quant_config
                     return model
 
-                payload: dict[str, Any] = {"show_progress": False, "mse": "smse"}
+                payload: dict[str, Any] = {"show_progress": False, "mse": mse}
                 if sensitivity_cfg is not None:
                     payload["sensitivity"] = sensitivity_cfg
                 with mock.patch.object(
@@ -1548,12 +1555,12 @@ class TestGPTQStageCompression(unittest.TestCase):
                         ):
                             with (
                                 contextlib.redirect_stdout(io.StringIO()),
-                                _stub_adapters_module(
-                                    lambda adapter: _SensitivityConfig
-                                ),
+                                _stub_adapters_module(lambda adapter: config_cls),
                             ):
                                 GPTQStage().run(ctx, {"name": "gptq", **payload})
                 smse_mock.assert_called_once()
+                self.assertEqual(len(constructed_with), 1)
+                self.assertIs(constructed_with[0], resolved)
                 # The config handed to prepare() carries the resolved tensors
                 # (identity with the resolver's return): never None (implicit
                 # compute) and never the raw {mode, path} mapping (load).

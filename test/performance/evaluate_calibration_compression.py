@@ -33,7 +33,7 @@ Per method the harness reports:
 
 - quantization quality: WikiText-2 perplexity of the GPTQ+PTQ fake-quant
   model (plus the floating-point reference);
-- Hessian preservation: per-layer relative Frobenius error
+- Hessian preservation: per-module relative Frobenius error
   ``||H - H_hat||_F / ||H||_F`` of the linear-input Hessians accumulated on
   the *floating-point* model (isolating sample selection from quantization
   drift). Unweighted subsets are rescaled by ``N / k`` so every estimate is
@@ -137,7 +137,7 @@ def hessian_errors(
     *,
     rescale: float,
 ) -> dict[str, Any]:
-    """Layer-aggregated relative Frobenius errors at the common scale.
+    """Mean and maximum relative Frobenius errors across linear modules.
 
     ``estimate is None`` means the estimate *is* the reference (full set).
     Module errors are grouped per decoder layer (``model.layers.<i>.…``);
@@ -359,9 +359,9 @@ def _run_method(
     _begin_gpu_phase()
     t0 = time.perf_counter()
     spec = _method_spec(args, method, seed, calib_inputs)
+    phase_peaks["selection"] = _end_gpu_phase()
     timings["selection"] = time.perf_counter() - t0
     del args.fp_model
-    phase_peaks["selection"] = _end_gpu_phase()
 
     # Hessian of the method's replay set on the fp model (pre-quantization).
     # Diagnostic only: excluded from the per-phase GPU peak measurement (its
@@ -388,9 +388,9 @@ def _run_method(
     GPTQStage().run(
         ctx, {"name": "gptq", "enabled": True, "show_progress": False, **gptq_payload}
     )
+    phase_peaks["gptq"] = _end_gpu_phase()
     timings["gptq"] = time.perf_counter() - t0
     ctx.calibration_inputs = saved_inputs
-    phase_peaks["gptq"] = _end_gpu_phase()
 
     _begin_gpu_phase()
     t0 = time.perf_counter()
@@ -403,8 +403,8 @@ def _run_method(
             **_ptq_payload(),
         },
     )
-    timings["ptq"] = time.perf_counter() - t0
     phase_peaks["ptq"] = _end_gpu_phase()
+    timings["ptq"] = time.perf_counter() - t0
 
     # Perplexity evaluation is diagnostic too: excluded from the measurement.
     t0 = time.perf_counter()
