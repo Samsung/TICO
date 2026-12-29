@@ -334,6 +334,14 @@ def main() -> None:
         "--output", type=str, default=None, help="Optional path for the JSON report."
     )
     args = parser.parse_args()
+    # Fail fast: the random-sampling baseline is a fixed part of the
+    # comparison matrix and is aggregated as mean ± std, which needs at
+    # least one trial (zero trials would crash later on the aggregation).
+    if args.seeds < 1:
+        parser.error(
+            "--seeds must be positive: the random-sampling baseline is part "
+            "of the fixed comparison matrix and needs at least one trial."
+        )
 
     n = sum(args.cluster_sizes)
     results: dict[str, Any] = {

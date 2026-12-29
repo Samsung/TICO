@@ -443,6 +443,14 @@ def main() -> None:
     parser.add_argument("--output", type=str, required=True)
     args = parser.parse_args()
     methods = [m.strip() for m in args.methods.split(",") if m.strip()]
+    # Fail fast: an explicitly requested random baseline with zero trials
+    # would silently skip the method (range(0) yields no runs) after the
+    # model load and the full-set Hessian were already paid for.
+    if "random" in methods and args.random_seeds < 1:
+        parser.error(
+            "--random-seeds must be positive when the random baseline is "
+            "requested: zero trials would silently skip the 'random' method."
+        )
 
     # Shared calibration set (built once; identical for every method).
     probe_ctx, _adapter = _fresh_context(args, [])
