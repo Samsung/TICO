@@ -1,1 +1,1 @@
-torch==2.16.0.dev20261007+cpu
+torch==2.17.0.dev20261228+cpu
