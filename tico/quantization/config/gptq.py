@@ -52,13 +52,23 @@ def _validate_gptq_dtype(name: str, value: torch.dtype) -> None:
         raise ValueError(f"{name} must be torch.float32 or torch.float64. got {value}")
 
 
+def _uses_gptq_dtype_preflight(config_cls: type[BaseConfig]) -> bool:
+    # Follow the MRO so preflight is inherited with the dtype parser.
+    # A new __post_init__ may accept custom aliases, so it must opt in again.
+    for cls in config_cls.__mro__:
+        namespace = vars(cls)
+        if "_preflight_smse_dtypes" in namespace:
+            return bool(namespace["_preflight_smse_dtypes"])
+        if "__post_init__" in namespace:
+            return False
+    return False
+
+
 def preflight_gptq_dtypes(
     config_cls: type[BaseConfig], payload: Mapping[str, Any]
 ) -> None:
     """Check GPTQ dtype options before SMSE can write a cache."""
-    # Opt in per class. Adapter subclasses can accept their own dtype aliases
-    # or use the same field names with different semantics.
-    if not vars(config_cls).get("_preflight_smse_dtypes", False):
+    if not _uses_gptq_dtype_preflight(config_cls):
         return
     for name in ("hessian_dtype", "inp_dtype"):
         if name in payload:

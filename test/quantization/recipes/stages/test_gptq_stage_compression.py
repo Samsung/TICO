@@ -43,7 +43,7 @@ import unittest
 from dataclasses import dataclass, field, fields
 from itertools import product
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 from unittest import mock
 
 import tico.quantization.recipes.stages.gptq as gptq_mod
@@ -53,7 +53,11 @@ from tico.quantization.algorithm.gptq.gptq import GPTQ
 from tico.quantization.config.base import BaseConfig
 from tico.quantization.config.fpi_gptq import FPIGPTQConfig
 from tico.quantization.config.gemma4_gptq import Gemma4GPTQConfig
-from tico.quantization.config.gptq import GPTQConfig, UniversalGPTQConfig
+from tico.quantization.config.gptq import (
+    GPTQConfig,
+    preflight_gptq_dtypes,
+    UniversalGPTQConfig,
+)
 from tico.quantization.config.qwen3_vl_gptq import Qwen3VLGPTQConfig
 from tico.quantization.recipes.context import RecipeContext
 from tico.quantization.recipes.stages.gptq import GPTQStage
@@ -1504,14 +1508,35 @@ class TestGPTQStageCompression(unittest.TestCase):
         def compute(ctx):
             return {"m.0": ctx.require_model()(ctx.calibration_inputs[0])}
 
-        for variant, key, mode, value in product(
-            ("universal", "default"),
+        @dataclass
+        class _ExternalQwenConfig(Qwen3VLGPTQConfig):
+            external_knob: int = 1
+
+        @dataclass
+        class _LeafConfig(_ExternalQwenConfig):
+            another_option: int = 2
+
+        @dataclass
+        class _ExternalUniversalConfig(UniversalGPTQConfig):
+            external_knob: int = 1
+
+        for config_cls, mse, key, mode, value in product(
+            (
+                UniversalGPTQConfig,
+                Qwen3VLGPTQConfig,
+                _ExternalQwenConfig,
+                _LeafConfig,
+                _ExternalUniversalConfig,
+            ),
+            ("smse", "smse_for_gptq"),
             ("hessian_dtype", "inp_dtype"),
             ("compute", "save", "cache"),
             ("typo", "fp16"),
         ):
             with (
-                self.subTest(variant=variant, key=key, mode=mode, value=value),
+                self.subTest(
+                    config=config_cls.__name__, mse=mse, key=key, mode=mode, value=value
+                ),
                 tempfile.TemporaryDirectory() as tmp,
             ):
                 cache = Path(tmp) / "sensitivity.pt"
@@ -1523,6 +1548,10 @@ class TestGPTQStageCompression(unittest.TestCase):
                     cache.write_bytes(b"existing sensitivity")
                     manifest.write_bytes(b"existing manifest")
 
+                # Only the built-in universal variant bypasses adapter selection.
+                variant = (
+                    "universal" if config_cls is UniversalGPTQConfig else "default"
+                )
                 model = torch.nn.Identity()
                 ctx = RecipeContext(
                     cfg={},
@@ -1537,7 +1566,7 @@ class TestGPTQStageCompression(unittest.TestCase):
                 )
                 with (
                     contextlib.redirect_stdout(io.StringIO()),
-                    _stub_adapters_module(lambda adapter: Qwen3VLGPTQConfig),
+                    _stub_adapters_module(lambda adapter: config_cls),
                     mock.patch.object(
                         GPTQStage,
                         "_resolve_sensitivity",
@@ -1547,6 +1576,11 @@ class TestGPTQStageCompression(unittest.TestCase):
                     mock.patch.object(
                         GPTQStage, "_compute_sensitivity", side_effect=compute
                     ) as compute_mock,
+                    mock.patch.object(
+                        gptq_mod,
+                        "prepare",
+                        side_effect=AssertionError("Invalid dtype reached prepare"),
+                    ),
                     self.assertRaisesRegex(ValueError, message),
                 ):
                     GPTQStage().run(
@@ -1554,7 +1588,7 @@ class TestGPTQStageCompression(unittest.TestCase):
                         {
                             "name": "gptq",
                             "variant": variant,
-                            "mse": "smse",
+                            "mse": mse,
                             "sensitivity": sensitivity,
                             key: value,
                         },
@@ -1587,11 +1621,16 @@ class TestGPTQStageCompression(unittest.TestCase):
                     self.hessian_dtype = torch.float64
                 super().__post_init__()
 
+        @dataclass
+        class _InheritedAliasConfig(_CustomAliasConfig):
+            external_knob: int = 1
+
         for variant, config_cls, hessian, inp in (
             ("universal", UniversalGPTQConfig, "FP64", "float"),
             ("default", Qwen3VLGPTQConfig, "double", "fp32"),
             ("default", _CustomConfig, "custom", "ignored"),
             ("default", _CustomAliasConfig, "custom", "fp32"),
+            ("default", _InheritedAliasConfig, "custom", "fp32"),
         ):
             model = torch.nn.Identity()
             ctx = RecipeContext(cfg={}, adapter=_ReplayAdapter(), model=model)
@@ -1621,6 +1660,38 @@ class TestGPTQStageCompression(unittest.TestCase):
                 else:
                     self.assertIs(config.hessian_dtype, torch.float64)
                     self.assertIs(config.inp_dtype, torch.float32)
+
+    def test_nearest_explicit_dtype_preflight_declaration_wins(self):
+        @dataclass
+        class _OptOut(Qwen3VLGPTQConfig):
+            _preflight_smse_dtypes: ClassVar[bool] = False
+
+        @dataclass
+        class _OptIn(_OptOut):
+            _preflight_smse_dtypes: ClassVar[bool] = True
+
+            def __post_init__(self):
+                super().__post_init__()
+
+        class _OptOutLeaf(_OptOut):
+            pass
+
+        class _OptInLeaf(_OptIn):
+            pass
+
+        for config_cls in (_OptOut, _OptIn):
+            self.assertNotIn(
+                "_preflight_smse_dtypes", {f.name for f in fields(config_cls)}
+            )
+
+        for config_cls in (_OptOut, _OptOutLeaf):
+            preflight_gptq_dtypes(config_cls, {"inp_dtype": "typo"})
+        for config_cls in (_OptIn, _OptInLeaf):
+            with self.subTest(config=config_cls.__name__):
+                with self.assertRaisesRegex(
+                    ValueError, "Unsupported torch dtype: typo"
+                ):
+                    preflight_gptq_dtypes(config_cls, {"inp_dtype": "typo"})
 
     def test_custom_config_class_receives_resolved_sensitivity(self):
         @dataclass
