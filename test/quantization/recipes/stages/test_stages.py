@@ -38,6 +38,7 @@ import tico.quantization.recipes.stages.ptq as ptq_mod
 
 import torch
 
+from tico.quantization.config.gemma4_gptq import Gemma4GPTQConfig
 from tico.quantization.config.gptq import GPTQConfig, UniversalGPTQConfig
 from tico.quantization.config.ptq import PTQConfig
 from tico.quantization.config.qwen3_vl_gptq import Qwen3VLGPTQConfig
@@ -88,6 +89,13 @@ class Qwen3VLGPTQAdapter(DummyAdapter):
 
     def get_gptq_config_class(self):
         return Qwen3VLGPTQConfig
+
+
+class Gemma4GPTQAdapter(DummyAdapter):
+    """Adapter fake selecting the Gemma4 GPTQ config class."""
+
+    def get_gptq_config_class(self):
+        return Gemma4GPTQConfig
 
 
 def _two_layer_llama_model() -> SimpleNamespace:
@@ -704,6 +712,55 @@ class TestRecipeStages(unittest.TestCase):
                 {},
             )
             self.assertEqual(config.auto_percdamp_ref_observations, 0)
+
+    def test_gptq_stage_gemma4_auto_percdamp_fields(self):
+        """Gemma4 auto-damping fields must survive recipe config filtering."""
+        ctx = RecipeContext(
+            cfg={
+                "calibration": {
+                    "datasets": "vqav2:128,wikitext:128",
+                    "seq_len": 2048,
+                }
+            },
+            adapter=Gemma4GPTQAdapter(),
+            model=torch.nn.Linear(2, 2),
+            calibration_inputs=[torch.randn(1, 2)],
+        )
+        calls = {}
+
+        def fake_prepare(model_arg, config, inplace=False):
+            calls["config"] = config
+            return model_arg
+
+        with (
+            patch.object(gptq_mod, "prepare", fake_prepare),
+            patch.object(
+                gptq_mod, "convert", lambda model_arg, inplace=False: model_arg
+            ),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            GPTQStage().run(
+                ctx,
+                {
+                    "name": "gptq",
+                    "weight_bits": 4,
+                    "percdamp_mode": "auto",
+                    "auto_percdamp_min": 0.003,
+                    "auto_percdamp_max": 0.1,
+                    "auto_percdamp_retry_max": 0.6,
+                    "auto_percdamp_ref_batches": 128,
+                },
+            )
+
+        config = calls["config"]
+        self.assertIsInstance(config, Gemma4GPTQConfig)
+        self.assertEqual(config.percdamp_mode, "auto")
+        self.assertEqual(config.auto_percdamp_min, 0.003)
+        self.assertEqual(config.auto_percdamp_max, 0.1)
+        self.assertEqual(config.auto_percdamp_retry_max, 0.6)
+        self.assertEqual(config.auto_percdamp_ref_batches, 128)
+        self.assertEqual(config.auto_percdamp_ref_observations, 2 * 128 * 2048)
+        config.validate()
 
     def test_gptq_stage_loads_sensitivity_from_nested_path(self):
         """GPTQStage should load sensitivity tensors with mode=load."""
