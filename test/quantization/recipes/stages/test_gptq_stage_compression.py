@@ -330,6 +330,53 @@ class TestPreflightCompression(unittest.TestCase):
         )
         preflight_compression(_TwoLinearModel(), _clustered_inputs([4, 4]), spec)
 
+    def test_noop_without_linear_layers_keeps_implicit_discovery_noop(self):
+        # Reviewer round #23: implicit candidate discovery (layers omitted)
+        # must not run on the k >= N no-op path — a model without any
+        # nn.Linear submodule (e.g. Conv-only) takes the documented no-op
+        # path instead of failing in the preflight with "No layers matched".
+        model = torch.nn.Sequential(torch.nn.Conv2d(1, 2, 1, bias=False))
+        inputs = [torch.randn(1, 1, 3, 3) for _ in range(2)]
+        spec = parse_compression_config({"n_clusters": 2, "seed": 0})
+        preflight_compression(model, inputs, spec)
+        # The no-op also flows through the replay resolution: zero model
+        # forwards and no compressed set (the full set is kept unweighted).
+        forwards: list[Any] = []
+        original_forward = torch.nn.Sequential.forward
+
+        def counting_forward(self, *args, **kwargs):
+            forwards.append(args)
+            return original_forward(self, *args, **kwargs)
+
+        with mock.patch.object(torch.nn.Sequential, "forward", counting_forward):
+            replay = resolve_compressed_replay(model, inputs, spec)
+        self.assertIsNone(replay)
+        self.assertEqual(forwards, [])
+
+    def test_noop_without_linear_layers_still_validates_explicit_names(self):
+        # The no-op relaxation covers implicit discovery only: an explicit
+        # layer name that does not resolve in a Conv-only model is still a
+        # config error on the k >= N path (a typo is never silently ignored).
+        model = torch.nn.Sequential(torch.nn.Conv2d(1, 2, 1, bias=False))
+        inputs = [torch.randn(1, 1, 3, 3) for _ in range(2)]
+        spec = parse_compression_config(
+            {"n_clusters": 99, "seed": 0, "layers": ["0.999"]}
+        )
+        with self.assertRaises(ValueError) as cm:
+            preflight_compression(model, inputs, spec)
+        self.assertIn("0.999", str(cm.exception))
+        self.assertIn("gptq.compression.layers", str(cm.exception))
+
+    def test_unreliable_counts_without_linear_layers_defer_rejection(self):
+        # Unreliable counts (mapping-style entries) defer the no-op decision
+        # into the replay resolution, so the preflight must not reject a
+        # Conv-only model on implicit discovery for them either (matching the
+        # pre-regression behavior where the preflight returned early).
+        model = torch.nn.Sequential(torch.nn.Conv2d(1, 2, 1, bias=False))
+        inputs = [{"x": torch.randn(1, 3, 3)} for _ in range(2)]
+        spec = parse_compression_config({"n_clusters": 2, "seed": 0})
+        preflight_compression(model, inputs, spec)
+
 
 class TestResolveCompressedReplay(unittest.TestCase):
     def test_batch1_replay_selects_weighted_representatives(self):

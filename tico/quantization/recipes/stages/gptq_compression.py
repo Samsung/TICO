@@ -413,21 +413,38 @@ def preflight_compression(
     An explicit ``layers`` name that does not match any model submodule is a
     config error and fails here even on the ``k >= N`` no-op path — a typo
     must not be silently ignored just because compression would skip the
-    layer. Unreliable counts (mapping-style entries, 1-D entries) keep the
-    deferred rejection inside :func:`resolve_compressed_replay`, which needs
-    the collected feature rows.
+    layer. Implicit discovery (``layers`` omitted) is skipped when
+    compression will not run (reliable counts and ``k >= N``): a model
+    without any ``nn.Linear`` submodule still takes the documented no-op
+    path instead of failing in the preflight. Unreliable counts (mapping-style
+    entries, 1-D entries) skip discovery too — their no-op decision is
+    deferred into :func:`resolve_compressed_replay`, which needs the
+    collected feature rows.
     """
     if not calibration_inputs:
         raise ValueError(
             "Calibration-set compression requires calibration inputs; got none."
         )
+    rows = [_entry_row_count(entry) for entry in calibration_inputs]
+    n_samples = sum(rows)
+    counts_reliable = all(
+        _entry_row_count_is_reliable(entry) for entry in calibration_inputs
+    )
+    will_run = counts_reliable and spec.n_clusters < n_samples
+    if not will_run and spec.layers is None:
+        # Unreliable counts defer the rejection into the replay resolution
+        # (after feature collection); k >= N is a valid no-op. Neither pays
+        # implicit candidate discovery, so the no-op path keeps working for
+        # models without any nn.Linear submodule.
+        return
     # Resolve the candidates exactly like the feature collector does (its
     # public resolver): without this, an unknown explicit layer name sailed
     # through the preflight, paid the SMSE sensitivity forward/backward
     # passes (and any cache write) and the feature-collection setup, and only
-    # then died with the collector's KeyError. The distinct resolved count
-    # (duplicates deduplicate, matching the collector's per-name hooks) also
-    # feeds the silhouette k >= 2 requirement below.
+    # then died with the collector's KeyError. Explicit names are validated
+    # even on the no-op path; the distinct resolved count (duplicates
+    # deduplicate, matching the collector's per-name hooks) also feeds the
+    # silhouette k >= 2 requirement below.
     try:
         resolved = resolve_layers(
             model,
@@ -439,14 +456,9 @@ def preflight_compression(
             f"gptq.compression.layers: {exc.args[0]}. Layer names must be "
             "fully-qualified submodule names of the model."
         ) from exc
-    rows = [_entry_row_count(entry) for entry in calibration_inputs]
-    n_samples = sum(rows)
-    counts_reliable = all(
-        _entry_row_count_is_reliable(entry) for entry in calibration_inputs
-    )
-    if not counts_reliable or spec.n_clusters >= n_samples:
-        # Unreliable counts defer the rejection into the replay resolution
-        # (after feature collection); k >= N is a valid no-op.
+    if not will_run:
+        # Explicit names validated above; nothing else to check on the
+        # no-op path (unreliable counts are deferred to the replay).
         return
     _reject_k_one_best(spec, len(resolved))
 

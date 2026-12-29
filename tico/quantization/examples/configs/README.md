@@ -885,7 +885,10 @@ Behavior and scope:
   resolution, before the feature-collection replay and before the
   `n_clusters >= N` no-op decision — a typo is never silently ignored — and
   the silhouette `k >= 2` requirement counts distinct resolved layers
-  (duplicated names deduplicate). Explicit `sample_weights` cannot be combined with
+  (duplicated names deduplicate). Implicit candidate discovery (omitting
+  `layers`) is skipped when compression will not run (reliable counts and
+  `n_clusters >= N`), so a model without any `nn.Linear` submodule still
+  takes the documented no-op path. Explicit `sample_weights` cannot be combined with
   `compression`: the compressed replay replaces them with the selected
   representatives' cluster sizes, while the no-op path would keep them, so
   the combination is rejected before any replay. For entry shapes whose
