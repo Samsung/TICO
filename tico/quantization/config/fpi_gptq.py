@@ -14,6 +14,8 @@
 
 from dataclasses import dataclass
 
+from typing import ClassVar
+
 from tico.quantization.config.gptq import GPTQConfig
 
 
@@ -22,6 +24,12 @@ class FPIGPTQConfig(GPTQConfig):
     """
     Configuration for FPIGPTQ (Fixed Point Iteration).
     """
+
+    # The FPI quantizer collects Hessians via add_batch(inp, out) without a
+    # weight; it cannot apply sample_weights. Declared here so the flag
+    # stays correct even though FPI is not stage-reachable today (see the
+    # base-class flag).
+    supports_sample_weights: ClassVar[bool] = False
 
     def __init__(self, verbose: bool = False, show_progress: bool = True):
         self.verbose = verbose

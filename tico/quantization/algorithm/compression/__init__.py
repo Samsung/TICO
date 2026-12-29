@@ -10,6 +10,7 @@ from tico.quantization.algorithm.compression.collector import (
     collect_activation_features,
     concatenate_layer_features,
     PoolingMode,
+    resolve_layers,
 )
 from tico.quantization.algorithm.compression.selection import (
     ProjectionMode,
@@ -28,6 +29,7 @@ __all__ = [
     "SelectionResult",
     "collect_activation_features",
     "concatenate_layer_features",
+    "resolve_layers",
     "select_best_layer",
     "select_representatives",
 ]

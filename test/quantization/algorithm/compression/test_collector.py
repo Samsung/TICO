@@ -15,6 +15,7 @@
 """Tests for the model-agnostic activation-feature collector."""
 
 import unittest
+from unittest.mock import patch
 
 import torch
 from tico.quantization.algorithm.compression.collector import (
@@ -522,23 +523,26 @@ class TestActivationFeatureCollector(unittest.TestCase):
         model = _two_layer_model()
         # The fixture is constructed in eval mode; compare against that.
         flags_before = [m.training for m in model.modules()]
-        original = nn.Linear.register_forward_hook
-        state = {"calls": 0}
 
         def flaky(self, hook, *args, **kwargs):
             state["calls"] += 1
             if state["calls"] == 2:
                 raise RuntimeError("boom")
-            return original(self, hook, *args, **kwargs)
+            return nn.Module.register_forward_hook(self, hook, *args, **kwargs)
 
+        state = {"calls": 0}
         # Patch at the class level: both captured layers are nn.Linear.
-        setattr(nn.Linear, "register_forward_hook", flaky)
-        try:
+        # mock.patch.object (with create: the attribute is inherited, not
+        # nn.Linear-local) restores the exact pre-test state on exit — a
+        # manual setattr of the inherited method would leave a permanent
+        # nn.Linear-local shadow that bypasses later nn.Module-level patches
+        # (it made the debug-trace hook-lifetime tests fail on CI).
+        with patch.object(nn.Linear, "register_forward_hook", flaky, create=True):
             with self.assertRaisesRegex(RuntimeError, "boom"):
                 with ActivationFeatureCollector(model, layer_names=["0", "2"]):
                     pass
-        finally:
-            setattr(nn.Linear, "register_forward_hook", original)
+        # The class-level patch left no nn.Linear-local shadow behind.
+        self.assertNotIn("register_forward_hook", vars(nn.Linear))
         # No hooks remain attached ...
         self.assertEqual(len(model[0]._forward_hooks), 0)
         self.assertEqual(len(model[2]._forward_hooks), 0)

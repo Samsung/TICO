@@ -19,8 +19,9 @@ per selected layer, one pooled feature vector of the layer *inputs* (the
 space the GPTQ Hessian is computed in; ``capture="output"`` switches to layer
 outputs). Layer selection uses the generic
 :func:`tico.quantization.algorithm.gptq.utils.find_layers` matcher, so
-the collector contains no model-family names or branches; family-specific
-layer lists arrive later via configuration (T11b).
+the collector contains no model-family names or branches; the GPTQ recipe
+stage passes family-specific layer lists through the ``gptq.compression.layers``
+config key (T11b).
 
 Memory discipline (ported from the reference draft's "saving resources" /
 "batching" commits): raw activation tensors are never stored. Each forward
@@ -73,12 +74,35 @@ PoolingMode = Literal["mean", "rms"]
 """
 
 
-def _resolve_layers(
+def resolve_layers(
     model: nn.Module,
     layer_names: Sequence[str] | None,
     layer_types: tuple[type[nn.Module], ...],
 ) -> dict[str, nn.Module]:
-    """Return ``{fqn: module}`` for the requested layer set."""
+    """Resolve the requested capture layers to ``{fqn: module}``.
+
+    This is the layer-resolution step of :class:`ActivationFeatureCollector`,
+    exposed so callers can validate a ``layers`` configuration against the
+    model structure without running any forward (e.g. the GPTQ stage's
+    compression preflight).
+
+    Args:
+        model: The model whose submodules are matched.
+        layer_names: Fully-qualified submodule names to resolve; ``None``
+            resolves every submodule matching ``layer_types``.
+        layer_types: Module types used by the generic matcher when
+            ``layer_names`` is ``None``.
+
+    Returns:
+        ``{fqn: module}`` in the requested order (duplicated names resolve to
+        one entry).
+
+    Raises:
+        KeyError: If a requested ``layer_names`` entry is absent from the
+            model.
+        ValueError: If ``layer_names`` is ``None`` and no submodule matches
+            ``layer_types``.
+    """
     if layer_names is None:
         found = find_layers(model, layers=list(layer_types))
         if not found:
@@ -215,7 +239,7 @@ class ActivationFeatureCollector:
                 f"Unknown pooling mode: {pooling!r}. Expected 'mean' or 'rms'"
             )
         self._model = model
-        self._layers = _resolve_layers(model, layer_names, layer_types)
+        self._layers = resolve_layers(model, layer_names, layer_types)
         self._capture = capture
         self._pooling = pooling
         if device is not None:

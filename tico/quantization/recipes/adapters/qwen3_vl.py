@@ -81,6 +81,9 @@ _VISION_LINEAR_MODULES = (
 
 class Qwen3VLAdapter(ModelAdapter):
     family = "qwen3_vl"
+    # forward_calibration() runs one model() call per calibration entry, in
+    # order (each call is captured as one batch by the GPTQ catcher).
+    preserves_calibration_replay = True
     evaluation_targets = frozenset(
         {
             "vqa",
