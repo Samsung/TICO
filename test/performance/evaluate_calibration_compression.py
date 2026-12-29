@@ -39,14 +39,16 @@ Per method the harness reports:
   drift). Unweighted subsets are rescaled by ``N / k`` so every estimate is
   compared at the common full-set scale (PR #1200 convention);
 - end-to-end calibration time (K-Means selection, GPTQ stage, PTQ stage);
-- peak GPU memory measured separately for each phase (selection, GPTQ, PTQ):
-  CUDA is synchronized and the peak-memory statistics are reset at every
-  phase boundary, the phase peak is read after a final synchronize, and the
-  JSON record carries the per-phase peaks plus their maximum. The Hessian
-  diagnostics and the perplexity evaluation are excluded from the
-  measurement windows, so the per-method GPU requirements stay comparable
-  (every method pays the same model load; the km_* methods additionally
-  surface their feature-collection forwards inside the selection peak).
+- peak GPU memory measured separately for each phase (load, selection, GPTQ,
+  PTQ): CUDA is synchronized and the peak-memory statistics are reset at
+  every phase boundary, the phase peak is read after a final synchronize,
+  and the JSON record carries the per-phase peaks plus their maximum. The
+  model load is measured too (every run reloads the fp model, so its
+  allocation transient belongs to the run) and every method pays an
+  identical one, keeping the per-method GPU requirements comparable. The
+  Hessian diagnostics and the perplexity evaluation are excluded from the
+  measurement windows (the km_* methods additionally surface their
+  feature-collection forwards inside the selection peak).
 
 The GPTQ and PTQ stages run through the production recipe machinery
 (``GPTQStage``/``PTQStage`` + ``LlamaAdapter``); compression selection uses
@@ -317,8 +319,9 @@ def _begin_gpu_phase() -> None:
 
     Synchronizes CUDA (so asynchronous work of the previous phase cannot
     spill into this window) and resets the peak-memory statistics, so the
-    phase peak measures only the memory allocated on top of the state this
-    phase starts from (identical fp model across methods).
+    phase peak cannot be inflated by allocation spikes of the phases before
+    it (the resident baseline the phase starts from — e.g. the loaded fp
+    model, identical across methods — is part of the peak).
     """
     torch.cuda.synchronize()
     torch.cuda.reset_peak_memory_stats()
@@ -338,9 +341,17 @@ def _run_method(
     h_full: dict[str, torch.Tensor],
 ) -> dict[str, Any]:
     """One full pipeline run (fp Hessian, GPTQ, PTQ, PPL) for one method."""
+    # The model load is a per-method cost (every run reloads the fp model,
+    # including every random-seed trial) and its allocation transient used to
+    # be captured by the whole-pipeline peak: measure it as its own phase, so
+    # peak_gpu_bytes["max"] bounds the whole run instead of silently dropping
+    # the load spike (every method pays an identical load, so the phases stay
+    # comparable).
+    _begin_gpu_phase()
     ctx, _adapter = _fresh_context(args, calib_inputs)
     args.fp_model = ctx.model
     timings: dict[str, float] = {}
+    phase_peaks = {"load": _end_gpu_phase()}
 
     # Selection (trivial for full/even/random; feature collection + K-Means
     # + silhouette scan for the km_* methods — the compression overhead).
@@ -350,7 +361,7 @@ def _run_method(
     spec = _method_spec(args, method, seed, calib_inputs)
     timings["selection"] = time.perf_counter() - t0
     del args.fp_model
-    phase_peaks = {"selection": _end_gpu_phase()}
+    phase_peaks["selection"] = _end_gpu_phase()
 
     # Hessian of the method's replay set on the fp model (pre-quantization).
     # Diagnostic only: excluded from the per-phase GPU peak measurement (its
@@ -499,6 +510,7 @@ def main() -> None:
                 f"{run['hessian']['mean']:.4f} max {run['hessian']['max']:.4f}, "
                 f"gptq {run['timings']['gptq']:.1f}s, ptq "
                 f"{run['timings']['ptq']:.1f}s, peak gpu "
+                f"load {run['peak_gpu_bytes']['load'] / 2**30:.2f} / "
                 f"sel {run['peak_gpu_bytes']['selection'] / 2**30:.2f} / "
                 f"gptq {run['peak_gpu_bytes']['gptq'] / 2**30:.2f} / "
                 f"ptq {run['peak_gpu_bytes']['ptq'] / 2**30:.2f} GiB "
