@@ -19,6 +19,7 @@ if TYPE_CHECKING:
     import torch.fx
 import torch
 from torch.export import ExportedProgram
+from torch.fx.experimental.symbolic_shapes import statically_known_true, sym_eq
 
 from tico.passes import ops
 from tico.serialize.circle_mapping import extract_shape, extract_torch_dtype
@@ -228,11 +229,11 @@ class RemoveRedundantReshapePattern2(PassBase):
 class RemoveRedundantReshapePattern3(PassBase):
     @staticmethod
     def _aligned_axes(lhs: torch.Size, rhs: torch.Size) -> list[tuple[int, int]]:
-        """Right-align operands and ignore axes that are singleton on both sides."""
+        """Ignore only axes known to be singleton on both sides."""
         return [
             (a, b)
             for a, b in zip_longest(reversed(lhs), reversed(rhs), fillvalue=1)
-            if a != 1 or b != 1
+            if not (statically_known_true(a == 1) and statically_known_true(b == 1))
         ]
 
     def call(self, exported_program: ExportedProgram) -> PassResult:
@@ -307,19 +308,21 @@ class RemoveRedundantReshapePattern3(PassBase):
             lhs = extract_shape(reshape_2_input)
             rhs = extract_shape(reshape_3_input)
             reshape_1_shape = extract_shape(reshape_1)
-            if (
-                not broadcastable(lhs, rhs)
-                or torch.broadcast_shapes(lhs, rhs) != reshape_1_shape
+            if not broadcastable(lhs, rhs) or not statically_known_true(
+                sym_eq(torch.broadcast_shapes(lhs, rhs), reshape_1_shape)
             ):
                 continue
             # Equal-sized inputs add elementwise in flat order. With broadcasting,
             # moving a singleton can change which rows receive each bias.
-            if lhs != rhs and self._aligned_axes(lhs, rhs) != self._aligned_axes(
-                extract_shape(reshape_2), extract_shape(reshape_3)
-            ):
-                continue
+            if not statically_known_true(sym_eq(lhs, rhs)):
+                before = self._aligned_axes(
+                    extract_shape(reshape_2), extract_shape(reshape_3)
+                )
+                after = self._aligned_axes(lhs, rhs)
+                if not statically_known_true(sym_eq(before, after)):
+                    continue
             # Make sure the softmax axis length is unchanged.
-            if softmax_shape[-1] != reshape_1_shape[-1]:
+            if not statically_known_true(softmax_shape[-1] == reshape_1_shape[-1]):
                 continue
             # Assume `aten.add` and `aten.softmax` have only one user.
             if len(add.users) != 1:
@@ -327,11 +330,13 @@ class RemoveRedundantReshapePattern3(PassBase):
             if len(softmax.users) != 1:
                 continue
 
-            # A reshape to or from a scalar can change the promotion priority
-            # of a mixed-dtype operand even when broadcasting is unchanged.
-            if torch.result_type(
-                reshape_2_input.meta["val"], reshape_3_input.meta["val"]
-            ) != extract_torch_dtype(add):
+            # A CPU scalar may be added to a tensor on another device. Removing
+            # its reshape can turn it into an invalid non-scalar operand.
+            lhs_val, rhs_val = reshape_2_input.meta["val"], reshape_3_input.meta["val"]
+            if lhs_val.device != rhs_val.device:
+                continue
+            # A scalar reshape can also change type promotion.
+            if torch.result_type(lhs_val, rhs_val) != extract_torch_dtype(add):
                 continue
 
             # Update add

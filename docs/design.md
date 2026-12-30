@@ -300,9 +300,11 @@ the original final reshape must remain to preserve the graph's output rank.
 softmax only when the new broadcast result matches the final shape and the
 softmax axis keeps its length. For broadcast operands, the aligned dimensions
 must also agree after ignoring shared singleton axes. Otherwise the same output
-shape can hide a change in which rows receive a bias. The addition must also
-retain its exported dtype because reshaping a scalar into a higher-rank tensor
-can change PyTorch type promotion.
+shape can hide a change in which rows receive a bias. The pass checks symbolic
+dimensions without specializing them to example sizes. Both inputs must be on
+the same device and the addition must retain its exported dtype. Reshaping a
+CPU scalar into a higher-rank tensor can change type promotion or invalidate
+an addition on another device.
 
 `LowerPow2ToMul` squares in the original power's exported result dtype. If scalar
 promotion changes the base dtype, it casts before multiplying: integer `x.pow(2.0)`

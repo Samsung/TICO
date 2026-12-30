@@ -31,6 +31,7 @@ from tico.passes.remove_redundant_reshape import (
     RemoveRedundantReshapePattern5,
 )
 from tico.utils.passes import PassManager
+from torch._dynamo.decorators import mark_unbacked
 
 from test.modules.op.softmax import SoftMaxWithReshapedBias, SoftMaxWithScalarBias
 from test.support.helper import num_of_ops
@@ -302,6 +303,62 @@ class RemoveRedundantReshapePattern3BroadcastedTest(SinglePassValueTest):
                     n for n in ep.graph.nodes if n.target == torch.ops.aten.add.Tensor
                 )
                 self.assertEqual(add.meta["val"].dtype, dtype)
+
+    def test_unbacked_broadcast_axis_circle(self):
+        class Softmax(torch.nn.Module):
+            def __init__(self, reverse):
+                super().__init__()
+                self.reverse = reverse
+
+            def forward(self, x, bias):
+                scores = x.reshape(1, 4, -1, 3)
+                offset = bias.reshape(1, 4, 1, 3)
+                result = offset + scores if self.reverse else scores + offset
+                return result.softmax(-1).reshape(4, -1, 3)
+
+        bias = torch.arange(12, dtype=torch.float32).cos().reshape(4, 1, 3)
+        for reverse in (False, True):
+            with self.subTest(reverse=reverse):
+                model = Softmax(reverse).eval()
+                x = torch.ones(4, 5, 3)
+                mark_unbacked(x, 1)
+                converted = tico.convert(model, (x, bias), strict=True)
+                document = CircleDocument.from_bytes(converted.circle_binary)
+                self.assertTrue(document.verify().ok)
+                graph = document.model.subgraphs[0]
+                self.assertEqual(
+                    list(graph.tensors[graph.inputs[0]].shapeSignature), [4, -1, 3]
+                )
+                for length in (1, 3, 7):
+                    data = (
+                        torch.arange(12 * length, dtype=torch.float32)
+                        .sin()
+                        .reshape(4, length, 3)
+                    )
+                    np.testing.assert_allclose(
+                        converted(data, bias),
+                        model(data, bias).numpy(),
+                        atol=1e-6,
+                        rtol=1e-5,
+                    )
+
+    def test_preserve_cpu_scalar_across_devices(self):
+        class Softmax(torch.nn.Module):
+            def forward(self, x, bias):
+                scores = x.reshape(2, 1, 3) + bias.reshape(())
+                return torch._softmax(scores, -1, False).reshape(1, 2, 3)
+
+        model = Softmax().eval()
+        x = torch.arange(6, dtype=torch.float32).reshape(2, 3)
+        bias = torch.ones(1, 1, 1)
+        self._check_rewrite(model, (x, bias), True)
+        # A meta input exercises the CPU scalar exception without a GPU.
+        args = (x.to("meta"), bias)
+        self._check_rewrite(model, args, False)
+        converted = tico.convert(model, args)
+        np.testing.assert_allclose(
+            converted(x, bias), model(x, bias).numpy(), atol=1e-6, rtol=1e-5
+        )
 
     def test_preserve_softmax_broadcast(self):
         model = SoftMaxWithReshapedBias().eval()

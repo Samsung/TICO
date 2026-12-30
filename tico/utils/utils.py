@@ -24,6 +24,7 @@ import torch
 from circle_schema import circle
 from torch._guards import detect_fake_mode
 from torch.export import ExportedProgram
+from torch.fx.experimental.symbolic_shapes import statically_known_true
 from torch.utils import _pytree as pytree
 
 from tico.serialize.quant_param import QuantParam
@@ -431,7 +432,7 @@ def broadcastable(
 ) -> bool:
     """
     Return **True** if two shapes are broadcast-compatible under the standard
-    NumPy/PyTorch rules.
+    NumPy/PyTorch rules. Symbolic sizes must be compatible without adding guards.
 
     Broadcasting rule
     --------------------------------
@@ -457,7 +458,11 @@ def broadcastable(
     for i in range(1, max_len + 1):
         dim_a = shape_a[-i] if i <= len_a else 1
         dim_b = shape_b[-i] if i <= len_b else 1
-        if dim_a != 1 and dim_b != 1 and dim_a != dim_b:
+        if not (
+            statically_known_true(dim_a == 1)
+            or statically_known_true(dim_b == 1)
+            or statically_known_true(dim_a == dim_b)
+        ):
             return False
     return True
 
