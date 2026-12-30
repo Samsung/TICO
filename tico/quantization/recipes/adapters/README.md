@@ -441,6 +441,33 @@ The config type still has to map to a quantizer through the quantizer registry
 (`register_quantizer`); selecting a config class is not by itself GPTQ support
 for that family.
 
+### SMSE config construction and dtype preflight
+
+Without calibration-set compression, the stage resolves sensitivity for
+`smse` and `smse_for_gptq`, then calls the config constructor once. Custom
+constructors can require or validate the resolved tensors.
+
+With compression, the stage builds a preliminary config before resolving
+sensitivity to check sample-weight support and adapter replay order. A config
+that supports compression must allow the `sensitivity` field to be absent
+or contain the raw recipe mapping at this point. The final SMSE config
+receives resolved tensors.
+
+For uncompressed SMSE, `UniversalGPTQConfig` and `Qwen3VLGPTQConfig` opt into
+early validation of [`hessian_dtype` and `inp_dtype`](../../examples/configs/README.md#gptq-precision).
+Invalid values fail before sensitivity computation or cache writes.
+Subclasses that inherit the built-in `__post_init__()` unchanged inherit
+this check through any number of levels.
+
+The stage stops at the first class in the method resolution order (MRO)
+that declares `_preflight_smse_dtypes` or defines `__post_init__()`. An
+explicit flag takes precedence on that class. Without it, an override stops
+automatic inheritance because it may support custom aliases or different
+dtype rules. If your override keeps the built-in rules, redeclare
+`_preflight_smse_dtypes: ClassVar[bool] = True` on that class to retain
+early validation. Set it to `False` to opt out explicitly. This internal
+config class flag is unavailable in YAML.
+
 ## PTQ selector override structure
 
 Selector-based `override_policies` (see
@@ -550,6 +577,9 @@ Before merging a new adapter:
   the GPTQ stage's compression walks the MRO to the defining class and
   rejects an adapter whose defining class only inherits the declaration
   (direct and intermediate overrides alike).
+- If your GPTQ config overrides `__post_init__()` and keeps the built-in dtype
+  rules, redeclare `_preflight_smse_dtypes = True` to retain
+  [early validation](#smse-config-construction-and-dtype-preflight).
 - `build_ptq_config` does not mutate global state.
 - Evaluation targets are registered with canonical names and have no aliases.
 - Evaluation and export are optional and respect `enabled: false` when no exclusive selector is configured.

@@ -769,6 +769,38 @@ pipeline:
     enabled: true
 ```
 
+### GPTQ precision
+
+The `gptq` stage accepts two precision settings with
+[`Qwen3VLGPTQConfig`](../../algorithm/qwen3_vl_gptq/README.md#gptqv2-and-fp-input-caching)
+(the Qwen3-VL default) and
+[`UniversalGPTQConfig`](../../algorithm/gptq/README.md#choosing-the-gptq-core-and-precision)
+(`variant: universal`).
+
+| Option | Default | Controls |
+|---|---|---|
+| `hessian_dtype` | `torch.float32` | Storage and accumulation of the Hessian and GPTQv2 cross-term, plus Hessian factorization. |
+| `inp_dtype` | `torch.float32` | Input Gram products (`X @ X.T`) and GPTQv2 cross-term products (`dX @ X.T`) before accumulation. |
+
+Both options support only `torch.float32` (YAML `float32`, `fp32`, or `float`)
+and `torch.float64` (YAML `float64`, `fp64`, or `double`). GPTQ rejects
+recognized names such as `fp16` and `bf16` for these options.
+These settings are independent of model execution dtype, weight bit width,
+and activation quantization dtype.
+
+Universal GPTQ validates both options even though its default classic core
+ignores them. To use both settings, select a core that accepts them via
+`gptq_factory`.
+
+```yaml
+pipeline:
+  - name: gptq
+    variant: universal
+    gptq_factory: tico.quantization.algorithm.qwen3_vl_gptq.gptq.GPTQ
+    hessian_dtype: float64
+    inp_dtype: float32
+```
+
 ### GPTQ SMSE sensitivity
 
 When GPTQ uses sensitivity-aware MSE, set `pipeline.<index>.mse: smse` and

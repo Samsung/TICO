@@ -15,7 +15,7 @@
 import inspect
 import math
 from dataclasses import dataclass, field, fields
-from typing import Any, Callable, ClassVar, Sequence, TYPE_CHECKING, Union
+from typing import Any, Callable, ClassVar, Mapping, Sequence, TYPE_CHECKING, Union
 
 import torch
 import torch.nn as nn
@@ -39,6 +39,40 @@ Accepts either:
 - A fully-qualified class path string: `"tico.quantization.algorithm.qwen3_vl_gptq.gptq.GPTQ"`
 - None (uses default classic GPTQ v1)
 """
+
+
+def _normalize_gptq_dtype(value: str | torch.dtype) -> torch.dtype:
+    return torch_dtype_from_name(value) if isinstance(value, str) else value
+
+
+def _validate_gptq_dtype(name: str, value: torch.dtype) -> None:
+    if not isinstance(value, torch.dtype):
+        raise TypeError(f"{name} must be a torch.dtype. got {type(value)}")
+    if value not in (torch.float32, torch.float64):
+        raise ValueError(f"{name} must be torch.float32 or torch.float64. got {value}")
+
+
+def _uses_gptq_dtype_preflight(config_cls: type[BaseConfig]) -> bool:
+    # Follow the MRO so preflight is inherited with the dtype parser.
+    # A new __post_init__ may accept custom aliases, so it must opt in again.
+    for cls in config_cls.__mro__:
+        namespace = vars(cls)
+        if "_preflight_smse_dtypes" in namespace:
+            return bool(namespace["_preflight_smse_dtypes"])
+        if "__post_init__" in namespace:
+            return False
+    return False
+
+
+def _preflight_gptq_dtypes(
+    config_cls: type[BaseConfig], payload: Mapping[str, Any]
+) -> None:
+    """Check GPTQ dtype options before SMSE can write a cache."""
+    if not _uses_gptq_dtype_preflight(config_cls):
+        return
+    for name in ("hessian_dtype", "inp_dtype"):
+        if name in payload:
+            _validate_gptq_dtype(name, _normalize_gptq_dtype(payload[name]))
 
 
 @dataclass
@@ -382,6 +416,8 @@ class UniversalGPTQConfig(GPTQConfig):
     # Note that in this case you should also use the appropriate gptq_factory supporting GPTAQ.
     collect_native_inputs: bool = False
 
+    _preflight_smse_dtypes: ClassVar[bool] = True
+
     # Dtype used for Hessian (H) and dXXT accumulation.
     # Defaults to FP32 for speed and lower memory. Set to torch.float64
     # for higher-precision accumulation.
@@ -405,10 +441,8 @@ class UniversalGPTQConfig(GPTQConfig):
 
     def __post_init__(self) -> None:
         """Convert string dtype options (from YAML) to torch.dtype."""
-        if isinstance(self.hessian_dtype, str):
-            self.hessian_dtype = torch_dtype_from_name(self.hessian_dtype)
-        if isinstance(self.inp_dtype, str):
-            self.inp_dtype = torch_dtype_from_name(self.inp_dtype)
+        self.hessian_dtype = _normalize_gptq_dtype(self.hessian_dtype)
+        self.inp_dtype = _normalize_gptq_dtype(self.inp_dtype)
 
     @property
     def name(self) -> str:
@@ -497,17 +531,8 @@ class UniversalGPTQConfig(GPTQConfig):
             if not hasattr(gptq, "native_inp"):
                 raise ValueError(f"{type(gptq)} does not have 'native_inp' attribute.")
 
-        for dtype_field in ("hessian_dtype", "inp_dtype"):
-            dtype_value = getattr(self, dtype_field)
-            if not isinstance(dtype_value, torch.dtype):
-                raise TypeError(
-                    f"{dtype_field} must be a torch.dtype. got {type(dtype_value)}"
-                )
-            if dtype_value not in (torch.float32, torch.float64):
-                raise ValueError(
-                    f"{dtype_field} must be torch.float32 or torch.float64. "
-                    f"got {dtype_value}"
-                )
+        _validate_gptq_dtype("hessian_dtype", self.hessian_dtype)
+        _validate_gptq_dtype("inp_dtype", self.inp_dtype)
 
         # use_orig_model_inference is incompatible with frontier-based execution
         if self.use_orig_model_inference:

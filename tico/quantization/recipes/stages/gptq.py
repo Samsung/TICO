@@ -22,7 +22,11 @@ from tico.quantization import convert, prepare
 from tico.quantization.algorithm.gptq.quantizer import GPTQQuantizer
 from tico.quantization.algorithm.gptq.utils import SensitivityCalibrator
 from tico.quantization.config.base import BaseConfig
-from tico.quantization.config.gptq import GPTQConfig, UniversalGPTQConfig
+from tico.quantization.config.gptq import (
+    _preflight_gptq_dtypes,
+    GPTQConfig,
+    UniversalGPTQConfig,
+)
 from tico.quantization.public_interface import QUANTIZER_ATTRIBUTE_NAME
 from tico.quantization.recipes.context import RecipeContext
 from tico.quantization.recipes.data.dataset_config import (
@@ -301,13 +305,9 @@ class GPTQStage(Stage):
     def run(self, ctx: RecipeContext, stage_cfg: Mapping[str, Any]) -> RecipeContext:
         payload = stage_payload(stage_cfg)
 
-        # Opt-in calibration-set compression (T11b): replace the GPTQ replay
-        # set with weighted K-Means representatives. The section is parsed
-        # and validated up front — before the SMSE sensitivity resolution
-        # further below — so an invalid or unsupported section fails before
-        # any expensive work: sensitivity runs forward and backward passes
-        # and may write a sensitivity cache file, and the compressed replay
-        # itself must run on the floating-point model, before prepare().
+        # Parse compression early to catch invalid settings before sensitivity
+        # computation or cache writes. Collect features on the floating-point
+        # model before prepare() wraps it.
         compression_cfg = payload.pop("compression", None)
         compression_spec = (
             parse_compression_config(compression_cfg)
@@ -368,21 +368,12 @@ class GPTQStage(Stage):
             from tico.quantization.recipes.adapters import resolve_gptq_config_class
 
             config_cls = resolve_gptq_config_class(ctx.adapter) or GPTQConfig
-        gptq_config = config_cls(**filter_dataclass_kwargs(config_cls, payload))
 
-        # Reject configs whose quantizer cannot apply sample_weights
-        # (capability flag; every built-in config subclasses GPTQConfig, so
-        # validate() alone cannot be relied on — e.g. the FPI quantizer
-        # inherits GPTQConfig.validate() but drops the weight in add_batch)
-        # BEFORE the SMSE sensitivity resolution and the feature-collection
-        # replay: doomed configs must not pay forward/backward passes, a
-        # sensitivity cache write, N collection forwards, clustering and the
-        # silhouette scan just to fail afterwards. Configs that carry the
-        # knob but drop it in the quantizer are still rejected by validate()
-        # below.
-        weighted_config: GPTQConfig | None = None
-        expected_batches: int | None = None
+        # Only compression needs a preliminary config. Check weight support
+        # and replay order before sensitivity passes or cache writes.
+        gptq_config: BaseConfig | None = None
         if compression_spec is not None:
+            gptq_config = config_cls(**filter_dataclass_kwargs(config_cls, payload))
             if (
                 not isinstance(gptq_config, GPTQConfig)
                 or not gptq_config.supports_sample_weights
@@ -469,43 +460,26 @@ class GPTQStage(Stage):
                 ctx.require_model(), ctx.calibration_inputs, compression_spec
             )
 
-        if self._is_smse_mode(payload):
-            sensitivity = self._resolve_sensitivity(ctx, payload)
-            # The gating config above was built before the tensors were
-            # resolved (the compression gates must run first, so a doomed
-            # config cannot pay the forward/backward sensitivity passes), so
-            # the constructor could not have carried them. Rebuild the final
-            # config from the payload that now carries the resolved tensors:
-            # constructor-time propagation then delivers them to ANY config
-            # class that declares the field — not only GPTQConfig. The
-            # previous isinstance(gptq_config, GPTQConfig)-gated attribute
-            # assignment regressed registered BaseConfig subclasses with a
-            # sensitivity field: implicit computation left sensitivity=None
-            # and load leaked the raw {mode, path} mapping into the final
-            # config instead of the resolved tensors (the construction-order
-            # behavior of main).
-            payload["sensitivity"] = sensitivity
+        # Adapter configs may require or validate sensitivity tensors in
+        # their constructor. Reuse the preliminary config only for non-SMSE.
+        smse = self._is_smse_mode(payload)
+        if smse:
+            if compression_spec is None:
+                _preflight_gptq_dtypes(config_cls, payload)
+            payload["sensitivity"] = self._resolve_sensitivity(ctx, payload)
+        if gptq_config is None or smse:
             gptq_config = config_cls(**filter_dataclass_kwargs(config_cls, payload))
 
-        # The rebuild above swapped the instance; rebind the weighted replay
-        # target to the final config. The isinstance is statically implied by
-        # the compression gates (they rejected non-GPTQConfig classes and
-        # dropped-capability classes); it narrows the type here.
-        weighted_config = (
-            gptq_config
-            if compression_spec is not None and isinstance(gptq_config, GPTQConfig)
-            else None
-        )
-
+        expected_batches: int | None = None
         replay_inputs = ctx.calibration_inputs
-        if weighted_config is not None and compression_spec is not None:
+        if compression_spec is not None and isinstance(gptq_config, GPTQConfig):
             compressed = resolve_compressed_replay(
                 ctx.require_model(), ctx.calibration_inputs, compression_spec
             )
             if compressed is not None:
                 replay_inputs = compressed.inputs
-                weighted_config.sample_weights = compressed.sample_weights
-                weighted_config.validate()
+                gptq_config.sample_weights = compressed.sample_weights
+                gptq_config.validate()
                 expected_batches = len(compressed.sample_weights)
 
         print(f"Applying {gptq_config.name} …")

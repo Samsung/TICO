@@ -40,8 +40,10 @@ import sys
 import tempfile
 import types
 import unittest
-from dataclasses import dataclass, fields
-from typing import Any
+from dataclasses import dataclass, field, fields
+from itertools import product
+from pathlib import Path
+from typing import Any, ClassVar
 from unittest import mock
 
 import tico.quantization.recipes.stages.gptq as gptq_mod
@@ -51,7 +53,11 @@ from tico.quantization.algorithm.gptq.gptq import GPTQ
 from tico.quantization.config.base import BaseConfig
 from tico.quantization.config.fpi_gptq import FPIGPTQConfig
 from tico.quantization.config.gemma4_gptq import Gemma4GPTQConfig
-from tico.quantization.config.gptq import GPTQConfig, UniversalGPTQConfig
+from tico.quantization.config.gptq import (
+    _preflight_gptq_dtypes,
+    GPTQConfig,
+    UniversalGPTQConfig,
+)
 from tico.quantization.config.qwen3_vl_gptq import Qwen3VLGPTQConfig
 from tico.quantization.recipes.context import RecipeContext
 from tico.quantization.recipes.stages.gptq import GPTQStage
@@ -817,9 +823,11 @@ class TestGPTQStageCompression(unittest.TestCase):
 
     def test_without_compression_stage_is_unchanged(self):
         inputs = _clustered_inputs([4, 4])
-        adapter, ctx, captured, expected = self._run_stage(
-            {"name": "gptq", "show_progress": False}, inputs
-        )
+        with mock.patch.object(GPTQStage, "_resolve_sensitivity") as smse_mock:
+            adapter, ctx, captured, expected = self._run_stage(
+                {"name": "gptq", "show_progress": False}, inputs
+            )
+        smse_mock.assert_not_called()
         self.assertIsNone(expected)
         assert adapter.forwarded is not None
         # The full set is replayed and no weights reach the kernel.
@@ -1492,33 +1500,231 @@ class TestGPTQStageCompression(unittest.TestCase):
         assert adapter.forwarded is not None
         self.assertEqual(len(adapter.forwarded[2]), 2)
 
+    def test_invalid_dtype_precedes_smse_and_cache_writes(self):
+        class _ContractAdapter(_ReplayAdapter):
+            def get_calibration_contract(self, ctx):
+                return {"input": "synthetic"}
+
+        def compute(ctx):
+            return {"m.0": ctx.require_model()(ctx.calibration_inputs[0])}
+
+        @dataclass
+        class _ExternalQwenConfig(Qwen3VLGPTQConfig):
+            external_knob: int = 1
+
+        @dataclass
+        class _LeafConfig(_ExternalQwenConfig):
+            another_option: int = 2
+
+        @dataclass
+        class _ExternalUniversalConfig(UniversalGPTQConfig):
+            external_knob: int = 1
+
+        for config_cls, mse, key, mode, value in product(
+            (
+                UniversalGPTQConfig,
+                Qwen3VLGPTQConfig,
+                _ExternalQwenConfig,
+                _LeafConfig,
+                _ExternalUniversalConfig,
+            ),
+            ("smse", "smse_for_gptq"),
+            ("hessian_dtype", "inp_dtype"),
+            ("compute", "save", "cache"),
+            ("typo", "fp16"),
+        ):
+            with (
+                self.subTest(
+                    config=config_cls.__name__, mse=mse, key=key, mode=mode, value=value
+                ),
+                tempfile.TemporaryDirectory() as tmp,
+            ):
+                cache = Path(tmp) / "sensitivity.pt"
+                manifest = GPTQStage._sensitivity_manifest_path(cache)
+                sensitivity = {"mode": mode}
+                if mode != "compute":
+                    sensitivity["path"] = str(cache)
+                if mode == "save":
+                    cache.write_bytes(b"existing sensitivity")
+                    manifest.write_bytes(b"existing manifest")
+
+                # Only the built-in universal variant bypasses adapter selection.
+                variant = (
+                    "universal" if config_cls is UniversalGPTQConfig else "default"
+                )
+                model = torch.nn.Identity()
+                ctx = RecipeContext(
+                    cfg={},
+                    adapter=_ContractAdapter(),
+                    model=model,
+                    calibration_inputs=[torch.ones(1)],
+                )
+                message = (
+                    "Unsupported torch dtype: typo"
+                    if value == "typo"
+                    else f"{key} must be torch.float32 or torch.float64"
+                )
+                with (
+                    contextlib.redirect_stdout(io.StringIO()),
+                    _stub_adapters_module(lambda adapter: config_cls),
+                    mock.patch.object(
+                        GPTQStage,
+                        "_resolve_sensitivity",
+                        wraps=GPTQStage._resolve_sensitivity,
+                    ) as resolve,
+                    mock.patch.object(model, "forward", wraps=model.forward) as forward,
+                    mock.patch.object(
+                        GPTQStage, "_compute_sensitivity", side_effect=compute
+                    ) as compute_mock,
+                    mock.patch.object(
+                        gptq_mod,
+                        "prepare",
+                        side_effect=AssertionError("Invalid dtype reached prepare"),
+                    ),
+                    self.assertRaisesRegex(ValueError, message),
+                ):
+                    GPTQStage().run(
+                        ctx,
+                        {
+                            "name": "gptq",
+                            "variant": variant,
+                            "mse": mse,
+                            "sensitivity": sensitivity,
+                            key: value,
+                        },
+                    )
+
+                if mode == "save":
+                    self.assertEqual(cache.read_bytes(), b"existing sensitivity")
+                    self.assertEqual(manifest.read_bytes(), b"existing manifest")
+                else:
+                    self.assertFalse(cache.exists())
+                    self.assertFalse(manifest.exists())
+                self.assertNotIn("gptq_sensitivity_path", ctx.artifacts)
+                resolve.assert_not_called()
+                compute_mock.assert_not_called()
+                forward.assert_not_called()
+
+    def test_smse_normalizes_only_supported_dtype_fields(self):
+        @dataclass
+        class _CustomConfig(BaseConfig):
+            hessian_dtype: str
+
+            @property
+            def name(self) -> str:
+                return "custom_dtype"
+
+        @dataclass
+        class _CustomAliasConfig(Qwen3VLGPTQConfig):
+            def __post_init__(self):
+                if self.hessian_dtype == "custom":
+                    self.hessian_dtype = torch.float64
+                super().__post_init__()
+
+        @dataclass
+        class _InheritedAliasConfig(_CustomAliasConfig):
+            external_knob: int = 1
+
+        for variant, config_cls, hessian, inp in (
+            ("universal", UniversalGPTQConfig, "FP64", "float"),
+            ("default", Qwen3VLGPTQConfig, "double", "fp32"),
+            ("default", _CustomConfig, "custom", "ignored"),
+            ("default", _CustomAliasConfig, "custom", "fp32"),
+            ("default", _InheritedAliasConfig, "custom", "fp32"),
+        ):
+            model = torch.nn.Identity()
+            ctx = RecipeContext(cfg={}, adapter=_ReplayAdapter(), model=model)
+            with (
+                self.subTest(config=config_cls.__name__),
+                contextlib.redirect_stdout(io.StringIO()),
+                _stub_adapters_module(lambda adapter: config_cls),
+                mock.patch.object(GPTQStage, "_compute_sensitivity", return_value={}),
+                mock.patch.object(gptq_mod, "prepare", return_value=model) as prepare,
+                mock.patch.object(gptq_mod, "convert", return_value=model),
+            ):
+                GPTQStage().run(
+                    ctx,
+                    {
+                        "name": "gptq",
+                        "variant": variant,
+                        "mse": "smse_for_gptq",
+                        "hessian_dtype": hessian,
+                        "inp_dtype": inp,
+                    },
+                )
+                config = prepare.call_args.args[1]
+                self.assertIsInstance(config, config_cls)
+                if config_cls is _CustomConfig:
+                    self.assertEqual(config.hessian_dtype, "custom")
+                    self.assertFalse(hasattr(config, "inp_dtype"))
+                else:
+                    self.assertIs(config.hessian_dtype, torch.float64)
+                    self.assertIs(config.inp_dtype, torch.float32)
+
+    def test_nearest_explicit_dtype_preflight_declaration_wins(self):
+        @dataclass
+        class _OptOut(Qwen3VLGPTQConfig):
+            _preflight_smse_dtypes: ClassVar[bool] = False
+
+        @dataclass
+        class _OptIn(_OptOut):
+            _preflight_smse_dtypes: ClassVar[bool] = True
+
+            def __post_init__(self):
+                super().__post_init__()
+
+        class _OptOutLeaf(_OptOut):
+            pass
+
+        class _OptInLeaf(_OptIn):
+            pass
+
+        for config_cls in (_OptOut, _OptIn):
+            self.assertNotIn(
+                "_preflight_smse_dtypes", {f.name for f in fields(config_cls)}
+            )
+
+        for config_cls in (_OptOut, _OptOutLeaf):
+            _preflight_gptq_dtypes(config_cls, {"inp_dtype": "typo"})
+        for config_cls in (_OptIn, _OptInLeaf):
+            with self.subTest(config=config_cls.__name__):
+                with self.assertRaisesRegex(
+                    ValueError, "Unsupported torch dtype: typo"
+                ):
+                    _preflight_gptq_dtypes(config_cls, {"inp_dtype": "typo"})
+
     def test_custom_config_class_receives_resolved_sensitivity(self):
-        # Reviewer round #21 (compression DISABLED): the SMSE resolution moved
-        # below the config construction when the compression gates moved up
-        # front, and the follow-up assignment was gated on
-        # isinstance(gptq_config, GPTQConfig). A registered adapter config
-        # class that declares `sensitivity` but does not inherit from
-        # GPTQConfig therefore lost the resolved tensors: implicit computation
-        # left sensitivity=None and load leaked the raw {mode, path} mapping
-        # into the final config. The stage now rebuilds the final config from
-        # the payload after the resolution, so constructor-time propagation
-        # delivers the tensors to any config class declaring the field —
-        # independent of the config class.
         @dataclass
         class _SensitivityConfig(BaseConfig):
             sensitivity: dict[str, torch.Tensor] | None = None
+
+            def __post_init__(self):
+                constructed_with.append(self.sensitivity)
+                if self.sensitivity is not None and not all(
+                    isinstance(v, torch.Tensor) for v in self.sensitivity.values()
+                ):
+                    raise ValueError("Expected resolved sensitivity tensors")
 
             @property
             def name(self) -> str:
                 return "custom_sensitivity"
 
+        @dataclass
+        class _RequiredSensitivityConfig(_SensitivityConfig):
+            sensitivity: dict[str, torch.Tensor] = field()
+
         resolved = {"m.0": torch.ones(1)}
         raw_section = {"mode": "load", "path": "unused.pt"}
-        for sensitivity_cfg, label in (
-            (None, "implicit compute"),
-            (raw_section, "load"),
+        for config_cls, mse, sensitivity_cfg in (
+            (_SensitivityConfig, "smse", None),
+            (_SensitivityConfig, "smse", raw_section),
+            (_RequiredSensitivityConfig, "smse", None),
+            (_SensitivityConfig, "smse_for_gptq", raw_section),
         ):
-            with self.subTest(mode=label):
+            with self.subTest(
+                config=config_cls.__name__, mse=mse, mode=sensitivity_cfg
+            ):
+                constructed_with: list[dict[str, torch.Tensor] | None] = []
                 torch.manual_seed(123)
                 adapter = _ReplayAdapter()
                 ctx = RecipeContext(
@@ -1536,7 +1742,7 @@ class TestGPTQStageCompression(unittest.TestCase):
                     captured["config"] = quant_config
                     return model
 
-                payload: dict[str, Any] = {"show_progress": False, "mse": "smse"}
+                payload: dict[str, Any] = {"show_progress": False, "mse": mse}
                 if sensitivity_cfg is not None:
                     payload["sensitivity"] = sensitivity_cfg
                 with mock.patch.object(
@@ -1548,12 +1754,12 @@ class TestGPTQStageCompression(unittest.TestCase):
                         ):
                             with (
                                 contextlib.redirect_stdout(io.StringIO()),
-                                _stub_adapters_module(
-                                    lambda adapter: _SensitivityConfig
-                                ),
+                                _stub_adapters_module(lambda adapter: config_cls),
                             ):
                                 GPTQStage().run(ctx, {"name": "gptq", **payload})
                 smse_mock.assert_called_once()
+                self.assertEqual(len(constructed_with), 1)
+                self.assertIs(constructed_with[0], resolved)
                 # The config handed to prepare() carries the resolved tensors
                 # (identity with the resolver's return): never None (implicit
                 # compute) and never the raw {mode, path} mapping (load).

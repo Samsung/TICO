@@ -270,7 +270,7 @@ causal LM through the production recipe machinery (`GPTQStage`, `PTQStage`,
 `datasets`, a GPU and a cached checkpoint; it is not part of any test suite.
 At a fixed budget `k` out of `N` calibration samples it reports WikiText-2
 perplexity of the fake-quantized model (plus the floating-point reference),
-the per-layer relative Hessian Frobenius error accumulated on the
+the per-module relative Hessian Frobenius error accumulated on the
 floating-point model at the common full-set scale, the phase timings
 (selection / GPTQ / PTQ) and the peak GPU memory measured per phase
 (load / selection / GPTQ / PTQ): CUDA is synchronized and the peak
@@ -281,14 +281,14 @@ to the run) and every method pays an identical one, keeping the per-method
 GPU requirements comparable. The Hessian diagnostics and the perplexity
 evaluation are excluded from the measurement windows.
 
-Metric interpretation: the `max` Hessian metric is the worst per-module
-reconstruction error across linear modules. A lower maximum improves the
-mean and worst-case per-module reconstruction on the evaluated dataset, but
-it does not directly measure coverage of minority clusters or
-underrepresented calibration samples — it can improve through better
-reconstruction of the dominant input distribution alone. Whether the
-improvement translates into better minority-cluster coverage or downstream
-accuracy on heterogeneous datasets remains an open question.
+Across the evaluated linear modules, `mean` is the average relative Hessian
+reconstruction error and `max` is the worst error. Interpret them independently.
+A lower maximum does not imply a lower mean. The `per_layer_max` entries
+give the worst module error within each decoder layer.
+
+Neither metric directly measures coverage of minority clusters or
+underrepresented calibration samples. Better Hessian reconstruction does
+not guarantee higher downstream accuracy or lower perplexity.
 
 ```bash
 python3 -m test.performance.evaluate_calibration_compression \

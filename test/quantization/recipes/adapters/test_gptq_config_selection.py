@@ -491,6 +491,17 @@ class TestAdapterGPTQConfigHook(unittest.TestCase):
         )
         self.assertIs(run.calls[0][2], run.config)
 
+    def test_external_config_inherits_dtype_preflight_before_smse(self):
+        with (
+            patch.object(GPTQStage, "_resolve_sensitivity", return_value={}) as resolve,
+            self.assertRaisesRegex(ValueError, "Unsupported torch dtype: typo"),
+        ):
+            _run_gptq_stage(
+                _ExternalQwenAdapter(),
+                {"name": "gptq", "mse": "smse", "hessian_dtype": "typo"},
+            )
+        resolve.assert_not_called()
+
     def test_external_override_on_direct_adapter_wins_over_family_default(self):
         """An explicit selection beats the registered family default."""
         adapter = _CountingDirectAdapter("gemma4", result=_ExternalGPTQConfig)
