@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from itertools import zip_longest
 from typing import List, TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -225,8 +226,14 @@ class RemoveRedundantReshapePattern2(PassBase):
 
 @trace_graph_diff_on_pass
 class RemoveRedundantReshapePattern3(PassBase):
-    def __init__(self):
-        super().__init__()
+    @staticmethod
+    def _aligned_axes(lhs: torch.Size, rhs: torch.Size) -> list[tuple[int, int]]:
+        """Right-align operands and ignore axes that are singleton on both sides."""
+        return [
+            (a, b)
+            for a, b in zip_longest(reversed(lhs), reversed(rhs), fillvalue=1)
+            if a != 1 or b != 1
+        ]
 
     def call(self, exported_program: ExportedProgram) -> PassResult:
         """
@@ -296,15 +303,19 @@ class RemoveRedundantReshapePattern3(PassBase):
             reshape_3_input = reshape_3_args.input
             assert isinstance(reshape_3_input, torch.fx.Node), type(reshape_3_input)
 
-            # Check condition
-            reshape_2_input_shape = extract_shape(reshape_2_input)
-            reshape_3_input_shape = extract_shape(reshape_3_input)
-            if not broadcastable(reshape_2_input_shape, reshape_3_input_shape):
-                continue
+            # A broadcast-compatible bias can still restore a removed dimension.
+            lhs = extract_shape(reshape_2_input)
+            rhs = extract_shape(reshape_3_input)
             reshape_1_shape = extract_shape(reshape_1)
             if (
-                reshape_2_input_shape != reshape_1_shape
-                and reshape_3_input_shape != reshape_1_shape
+                not broadcastable(lhs, rhs)
+                or torch.broadcast_shapes(lhs, rhs) != reshape_1_shape
+            ):
+                continue
+            # Equal-sized inputs add elementwise in flat order. With broadcasting,
+            # moving a singleton can change which rows receive each bias.
+            if lhs != rhs and self._aligned_axes(lhs, rhs) != self._aligned_axes(
+                extract_shape(reshape_2), extract_shape(reshape_3)
             ):
                 continue
             # Make sure the softmax axis length is unchanged.

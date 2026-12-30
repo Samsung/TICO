@@ -30,7 +30,9 @@ from tico.passes.remove_redundant_reshape import (
     RemoveRedundantReshapePattern4,
     RemoveRedundantReshapePattern5,
 )
+from tico.utils.passes import PassManager
 
+from test.modules.op.softmax import SoftMaxWithReshapedBias
 from test.support.helper import num_of_ops
 from test.support.pass_value_test import SinglePassValueTest
 
@@ -278,6 +280,29 @@ class RedundantReshapePattern3Broadcasted(torch.nn.Module):
 
 
 class RemoveRedundantReshapePattern3BroadcastedTest(SinglePassValueTest):
+    def test_preserve_softmax_broadcast(self):
+        model = SoftMaxWithReshapedBias().eval()
+        (logits, bias), _ = model.get_example_inputs()
+        for shape, can_fuse in (
+            ((1, 1, 2, 3), False),  # Would restore the leading dimension.
+            ((2, 1, 3), False),  # Same output shape, different bias per row.
+            ((1, 2, 3), True),
+            ((2, 3), True),
+        ):
+            with self.subTest(shape=shape):
+                args = (logits, bias.reshape(shape))
+                ep = torch.export.export(model, args)
+                PassManager([ConvertLayoutOpToReshape()]).run(ep)
+                self.assertEqual(num_of_ops(ep, ops.aten.reshape), 3)
+                rewrite = RemoveRedundantReshapePattern3()
+                PassManager([rewrite]).run(ep)
+                self.assertEqual(num_of_ops(ep, ops.aten.reshape), 0 if can_fuse else 3)
+                self.assertFalse(rewrite.call(ep).modified)
+                ep.validate()
+                torch.testing.assert_close(
+                    ep.module()(*args), model(*args), atol=0, rtol=0
+                )
+
     def test_pass(self):
         self.setup(RedundantReshapePattern3Broadcasted())
 

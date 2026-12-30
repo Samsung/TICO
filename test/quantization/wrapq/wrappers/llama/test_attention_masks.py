@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Binary Llama masks preserve causality and padding across integer dtypes."""
+"""Llama keep masks and additive biases across attention layouts."""
 
 import unittest
 from typing import cast
@@ -41,6 +41,7 @@ from tico.quantization.wrapq.wrappers.llama.quant_model import QuantLlamaModel
 from tico.quantization.wrapq.wrappers.quant_module_base import QuantModuleBase
 
 from test.quantization.quant_spec_helpers import make_affine_ptq_config
+from test.support.quantization.llama_kv_cache import rope
 
 
 @unittest.skipUnless(has_transformers_for("llama"), "requires Transformers Llama")
@@ -49,7 +50,6 @@ class TestLlamaAttentionMasks(unittest.TestCase):
     def _wrapper(kind: str, profile: str) -> QuantModuleBase:
         from transformers import LlamaConfig, LlamaModel
 
-        torch.manual_seed(0)
         config = LlamaConfig(
             hidden_size=8,
             intermediate_size=16,
@@ -62,10 +62,12 @@ class TestLlamaAttentionMasks(unittest.TestCase):
             max_position_embeddings=8,
         )
         config._attn_implementation = "eager"
-        model = QuantLlamaModel(
-            LlamaModel(config),
-            qcfg=make_affine_ptq_config(model_args={"profile": profile}),
-        ).eval()
+        with torch.random.fork_rng(devices=[]):
+            torch.manual_seed(0)
+            model = QuantLlamaModel(
+                LlamaModel(config),
+                qcfg=make_affine_ptq_config(model_args={"profile": profile}),
+            ).eval()
         layer = cast(QuantLlamaDecoderLayer, model.layers[0].wrapped)
         if kind == "attention":
             return cast(QuantLlamaAttention, layer.self_attn.wrapped)
@@ -220,30 +222,66 @@ class TestLlamaAttentionMasks(unittest.TestCase):
                     )
                     self.assertTrue((weights.masked_select(allowed) > 0).all())
 
-    def test_integer_mask_circle_matches_boolean_mask(self):
+    def _check_mask_circle(self, mask: torch.Tensor, reference_mask: torch.Tensor):
         wrapper = cast(QuantLlamaAttention, self._wrapper("attention", "npu_export"))
         adapter = wrapper.as_export_module("prefill", return_kv=False).eval()
         hidden = torch.sin(torch.arange(24).float() * 0.17).reshape(1, 3, 8)
-        phase = torch.arange(12).float().reshape(1, 3, 4) * 0.1
-        sin = phase.sin()
-        sin[..., :2] = -sin[..., :2]
-        rope = (phase.cos(), sin)
-        mask = torch.tensor([[3, -1, 0]], dtype=torch.int32)
+        positions = rope(3)
         with torch.no_grad():
-            expected = adapter(hidden, rope, mask.bool()).numpy()
-        converted = tico.convert(adapter, (hidden, rope, mask), strict=False)
+            expected = adapter(hidden, positions, reference_mask).numpy()
+        converted = tico.convert(adapter, (hidden, positions, mask), strict=False)
         document = CircleDocument.from_bytes(converted.circle_binary)
-        document.verify()
+        self.assertTrue(document.verify().ok)
         runtime = CircleReferenceRuntime(document)
         mask_tensor = runtime.program.tensor(runtime.program.inputs[-1])
-        self.assertEqual(mask_tensor.dtype, np.dtype("int32"))
-        self.assertEqual(tuple(mask_tensor.shape), (1, 3))
+        self.assertEqual(mask_tensor.dtype, mask.numpy().dtype)
+        self.assertEqual(tuple(mask_tensor.shape), tuple(mask.shape))
         self.assertIsNone(mask_tensor.contract.quantization)
         result = runtime.run(
-            [hidden.numpy(), rope[0].numpy(), rope[1].numpy(), mask.numpy()]
+            [hidden.numpy(), positions[0].numpy(), positions[1].numpy(), mask.numpy()]
         )
         # Float-only attention accumulates in float32 in both implementations.
         np.testing.assert_allclose(result.outputs[0], expected, atol=1e-6, rtol=1e-5)
+
+    def test_integer_mask_circle_matches_boolean_mask(self):
+        mask = torch.tensor([[3, -1, 0]], dtype=torch.int32)
+        self._check_mask_circle(mask, mask.bool())
+
+    def test_rank_four_additive_mask_circle(self):
+        # Distinct query biases make a head/query permutation visible after projection.
+        bias = torch.tensor([[[0.0, -2.0, -4.0], [-4.0, 0.0, -2.0], [-2.0, -4.0, 0.0]]])
+        self._check_mask_circle(bias.unsqueeze(1), bias)
+
+    @torch.no_grad()
+    def test_unrolled_additive_mask_prefill_and_decode(self):
+        wrapper = self._wrapper("attention", "npu_export")
+        hidden = torch.sin(torch.arange(48).float() * 0.17).reshape(2, 3, 8)
+        cos, sin = rope(3)
+        bias = torch.tensor([[[0.0, -2.0, -4.0]], [[-4.0, -2.0, 0.0]]])
+        prefill = (hidden[:, :2], (cos[:, :2], sin[:, :2]))
+        decode = (hidden[:, 2:], (cos[:, 2:], sin[:, 2:]))
+        prefill_bias = bias[:, :, :2].expand(2, 2, 2)
+
+        wrapper.enable_calibration()
+        past = wrapper(*prefill, prefill_bias, use_cache=True)[2]
+        wrapper(*decode, bias, past_key_value=past, use_cache=True)
+        wrapper.freeze_qparams()
+
+        expected = wrapper(*prefill, prefill_bias, use_cache=True)
+        actual = wrapper(*prefill, prefill_bias.unsqueeze(1), use_cache=True)
+        self.assertEqual(actual[1].shape, (2, 2, 2, 2))
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+        expected = wrapper(*decode, bias, past_key_value=expected[2], use_cache=True)
+        actual = wrapper(
+            *decode, bias.unsqueeze(1), past_key_value=actual[2], use_cache=True
+        )
+        self.assertEqual(actual[1].shape, (2, 2, 1, 3))
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+    def test_unrolled_rejects_per_head_mask(self):
+        wrapper = self._wrapper("attention", "npu_export")
+        with self.assertRaisesRegex(ValueError, "shared across heads"):
+            self._forward(wrapper, torch.zeros(1, 2, 3, 3))
 
     def test_float_masks_remain_additive(self):
         for kind in ("attention", "layer", "model"):
@@ -251,7 +289,13 @@ class TestLlamaAttentionMasks(unittest.TestCase):
                 with self.subTest(kind=kind, profile=profile):
                     wrapper = self._wrapper(kind, profile)
                     with torch.no_grad():
-                        _, weights = self._forward(wrapper, torch.zeros(1, 3, 3))
+                        bias = torch.zeros(1, 3, 3)
+                        output, weights = self._forward(wrapper, bias)
+                        shared = self._forward(wrapper, bias.unsqueeze(1))
+                    self.assertEqual(shared[1].shape, (1, 2, 3, 3))
+                    torch.testing.assert_close(
+                        shared, (output, weights), atol=0, rtol=0
+                    )
                     # An explicitly supplied additive mask owns causality. Zero
                     # bias permits future and padded positions to receive weight.
                     self.assertGreater(weights[..., 0, 1:].sum().item(), 0)

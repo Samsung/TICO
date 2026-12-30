@@ -296,6 +296,12 @@ permute and multiplication only when every unchanged tensor multiplier has rank 
 most three. A rank-four multiplier can restore that axis through broadcasting, so
 the original final reshape must remain to preserve the graph's output rank.
 
+`RemoveRedundantReshapePattern3` removes reshapes around addition and last-axis
+softmax only when the new broadcast result matches the final shape and the
+softmax axis keeps its length. For broadcast operands, the aligned dimensions
+must also agree after ignoring shared singleton axes. Otherwise the same output
+shape can hide a change in which rows receive a bias.
+
 `LowerPow2ToMul` squares in the original power's exported result dtype. If scalar
 promotion changes the base dtype, it casts before multiplying: integer `x.pow(2.0)`
 and boolean `x.pow(2)` retain their floating and integer result types respectively.

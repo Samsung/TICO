@@ -54,3 +54,14 @@ class SimpleSafeSoftMax(TestModuleBase):
     def get_example_inputs(self):
         torch.manual_seed(1)
         return (torch.randn(4, 4, 3),), {}
+
+
+class SoftMaxWithReshapedBias(TestModuleBase):
+    def forward(self, logits, bias):
+        scores = logits.reshape(1, 2, 2, 3) + bias.reshape(1, 1, 2, 3)
+        return torch._softmax(scores, dim=-1, half_to_float=False).reshape(logits.shape)
+
+    def get_example_inputs(self):
+        logits = torch.arange(12, dtype=torch.float32).reshape(2, 2, 3)
+        bias = torch.tensor([[[[0.0, -1.0, -2.0], [-2.0, -1.0, 0.0]]]])
+        return (logits, bias), {}
