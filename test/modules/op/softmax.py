@@ -65,3 +65,25 @@ class SoftMaxWithReshapedBias(TestModuleBase):
         logits = torch.arange(12, dtype=torch.float32).reshape(2, 2, 3)
         bias = torch.tensor([[[[0.0, -1.0, -2.0], [-2.0, -1.0, 0.0]]]])
         return (logits, bias), {}
+
+
+class SoftMaxWithScalarBias(TestModuleBase):
+    logits: torch.Tensor
+    bias: torch.Tensor
+
+    def __init__(self, logits_dtype: torch.dtype = torch.int8):
+        super().__init__()
+        self.register_buffer(
+            "logits", torch.tensor([[0, 1, 2], [1, 2, 0]], dtype=logits_dtype)
+        )
+        self.register_buffer("bias", torch.full((1, 1, 1), 127, dtype=torch.int32))
+
+    def forward(self, x):
+        # The scalar bias keeps the addition in the logits dtype. With int8,
+        # 127 + 1 wraps before softmax converts the scores to float32.
+        scores = self.logits.reshape(2, 1, 3) + self.bias.reshape(())
+        weights = torch.ops.aten._safe_softmax.default(scores, -1, dtype=torch.float32)
+        return weights.reshape(1, 2, 3) * x
+
+    def get_example_inputs(self):
+        return (torch.ones(1, 2, 3),), {}

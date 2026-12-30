@@ -32,7 +32,7 @@ from tico.passes.remove_redundant_reshape import (
 )
 from tico.utils.passes import PassManager
 
-from test.modules.op.softmax import SoftMaxWithReshapedBias
+from test.modules.op.softmax import SoftMaxWithReshapedBias, SoftMaxWithScalarBias
 from test.support.helper import num_of_ops
 from test.support.pass_value_test import SinglePassValueTest
 
@@ -280,6 +280,29 @@ class RedundantReshapePattern3Broadcasted(torch.nn.Module):
 
 
 class RemoveRedundantReshapePattern3BroadcastedTest(SinglePassValueTest):
+    def _check_rewrite(self, model, args, can_fuse):
+        ep = torch.export.export(model, args)
+        PassManager([ConvertLayoutOpToReshape()]).run(ep)
+        self.assertEqual(num_of_ops(ep, ops.aten.reshape), 3)
+        rewrite = RemoveRedundantReshapePattern3()
+        PassManager([rewrite]).run(ep)
+        self.assertEqual(num_of_ops(ep, ops.aten.reshape), 0 if can_fuse else 3)
+        self.assertFalse(rewrite.call(ep).modified)
+        ep.validate()
+        torch.testing.assert_close(ep.module()(*args), model(*args), atol=0, rtol=0)
+        return ep
+
+    def test_preserve_scalar_bias_promotion(self):
+        for dtype, can_fuse in ((torch.int8, False), (torch.int64, True)):
+            with self.subTest(dtype=dtype):
+                model = SoftMaxWithScalarBias(dtype).eval()
+                args, _ = model.get_example_inputs()
+                ep = self._check_rewrite(model, args, can_fuse)
+                add = next(
+                    n for n in ep.graph.nodes if n.target == torch.ops.aten.add.Tensor
+                )
+                self.assertEqual(add.meta["val"].dtype, dtype)
+
     def test_preserve_softmax_broadcast(self):
         model = SoftMaxWithReshapedBias().eval()
         (logits, bias), _ = model.get_example_inputs()
@@ -290,18 +313,7 @@ class RemoveRedundantReshapePattern3BroadcastedTest(SinglePassValueTest):
             ((2, 3), True),
         ):
             with self.subTest(shape=shape):
-                args = (logits, bias.reshape(shape))
-                ep = torch.export.export(model, args)
-                PassManager([ConvertLayoutOpToReshape()]).run(ep)
-                self.assertEqual(num_of_ops(ep, ops.aten.reshape), 3)
-                rewrite = RemoveRedundantReshapePattern3()
-                PassManager([rewrite]).run(ep)
-                self.assertEqual(num_of_ops(ep, ops.aten.reshape), 0 if can_fuse else 3)
-                self.assertFalse(rewrite.call(ep).modified)
-                ep.validate()
-                torch.testing.assert_close(
-                    ep.module()(*args), model(*args), atol=0, rtol=0
-                )
+                self._check_rewrite(model, (logits, bias.reshape(shape)), can_fuse)
 
     def test_pass(self):
         self.setup(RedundantReshapePattern3Broadcasted())

@@ -21,7 +21,7 @@ import torch
 from torch.export import ExportedProgram
 
 from tico.passes import ops
-from tico.serialize.circle_mapping import extract_shape
+from tico.serialize.circle_mapping import extract_shape, extract_torch_dtype
 from tico.utils import logging
 from tico.utils.graph import create_node
 from tico.utils.passes import PassBase, PassResult
@@ -325,6 +325,13 @@ class RemoveRedundantReshapePattern3(PassBase):
             if len(add.users) != 1:
                 continue
             if len(softmax.users) != 1:
+                continue
+
+            # A reshape to or from a scalar can change the promotion priority
+            # of a mixed-dtype operand even when broadcasting is unchanged.
+            if torch.result_type(
+                reshape_2_input.meta["val"], reshape_3_input.meta["val"]
+            ) != extract_torch_dtype(add):
                 continue
 
             # Update add
