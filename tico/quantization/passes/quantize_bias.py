@@ -71,12 +71,11 @@ def _get_input_weight_bias_for_bias_quantization(
 
 @trace_graph_diff_on_pass
 class QuantizeBias(PassBase):
-    """
-    Quantize bias.
+    """Encode FP32 parameter biases on the folded input and weight grids.
 
-    This pass identifies fp32 biases, quantizes them using scales of input and weights.
-
-    This pass assumes that if bias is fp32, input and weights must have been quantized.
+    Round to nearest even in FP32 and saturate to the signed bias dtype.
+    Only the quantized consumer gets the new constant, so other users retain
+    the original parameter.
     """
 
     def __init__(self):
@@ -131,10 +130,15 @@ class QuantizeBias(PassBase):
             assert len(i_scale) == 1
             assert len(w_scale) == bias_val.shape[0]
 
-            bias_scale = torch.tensor(i_scale) * torch.tensor(w_scale)
-            q_bias = torch.round(bias_val / bias_scale)
-            q_bias = torch.clamp(q_bias, min=type_info.min, max=type_info.max)
-            q_bias = q_bias.to(quant_dtype)
+            bias_scale = bias_val.new_tensor(i_scale) * bias_val.new_tensor(w_scale)
+            rounded = torch.round(bias_val / bias_scale)
+            # FP32 represents the signed minimum exactly, but rounds INT32_MAX
+            # and INT64_MAX up to the first out-of-range value. Keep those lanes
+            # out of the cast and assign the exact maximum in integer storage.
+            at_max = rounded >= type_info.max
+            rounded.masked_fill_(at_max, 0)
+            q_bias = rounded.clamp_min_(type_info.min).to(quant_dtype)
+            q_bias.masked_fill_(at_max, type_info.max)
 
             q_bias_node = add_placeholder(exported_program, q_bias, bias.name)
 
