@@ -54,8 +54,8 @@ from tico.quantization.config.base import BaseConfig
 from tico.quantization.config.fpi_gptq import FPIGPTQConfig
 from tico.quantization.config.gemma4_gptq import Gemma4GPTQConfig
 from tico.quantization.config.gptq import (
+    _preflight_gptq_dtypes,
     GPTQConfig,
-    preflight_gptq_dtypes,
     UniversalGPTQConfig,
 )
 from tico.quantization.config.qwen3_vl_gptq import Qwen3VLGPTQConfig
@@ -1685,13 +1685,13 @@ class TestGPTQStageCompression(unittest.TestCase):
             )
 
         for config_cls in (_OptOut, _OptOutLeaf):
-            preflight_gptq_dtypes(config_cls, {"inp_dtype": "typo"})
+            _preflight_gptq_dtypes(config_cls, {"inp_dtype": "typo"})
         for config_cls in (_OptIn, _OptInLeaf):
             with self.subTest(config=config_cls.__name__):
                 with self.assertRaisesRegex(
                     ValueError, "Unsupported torch dtype: typo"
                 ):
-                    preflight_gptq_dtypes(config_cls, {"inp_dtype": "typo"})
+                    _preflight_gptq_dtypes(config_cls, {"inp_dtype": "typo"})
 
     def test_custom_config_class_receives_resolved_sensitivity(self):
         @dataclass

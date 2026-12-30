@@ -64,7 +64,7 @@ def _uses_gptq_dtype_preflight(config_cls: type[BaseConfig]) -> bool:
     return False
 
 
-def preflight_gptq_dtypes(
+def _preflight_gptq_dtypes(
     config_cls: type[BaseConfig], payload: Mapping[str, Any]
 ) -> None:
     """Check GPTQ dtype options before SMSE can write a cache."""

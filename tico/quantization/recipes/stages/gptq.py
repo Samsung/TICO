@@ -23,8 +23,8 @@ from tico.quantization.algorithm.gptq.quantizer import GPTQQuantizer
 from tico.quantization.algorithm.gptq.utils import SensitivityCalibrator
 from tico.quantization.config.base import BaseConfig
 from tico.quantization.config.gptq import (
+    _preflight_gptq_dtypes,
     GPTQConfig,
-    preflight_gptq_dtypes,
     UniversalGPTQConfig,
 )
 from tico.quantization.public_interface import QUANTIZER_ATTRIBUTE_NAME
@@ -305,6 +305,9 @@ class GPTQStage(Stage):
     def run(self, ctx: RecipeContext, stage_cfg: Mapping[str, Any]) -> RecipeContext:
         payload = stage_payload(stage_cfg)
 
+        # Parse compression early to catch invalid settings before sensitivity
+        # computation or cache writes. Collect features on the floating-point
+        # model before prepare() wraps it.
         compression_cfg = payload.pop("compression", None)
         compression_spec = (
             parse_compression_config(compression_cfg)
@@ -462,7 +465,7 @@ class GPTQStage(Stage):
         smse = self._is_smse_mode(payload)
         if smse:
             if compression_spec is None:
-                preflight_gptq_dtypes(config_cls, payload)
+                _preflight_gptq_dtypes(config_cls, payload)
             payload["sensitivity"] = self._resolve_sensitivity(ctx, payload)
         if gptq_config is None or smse:
             gptq_config = config_cls(**filter_dataclass_kwargs(config_cls, payload))
