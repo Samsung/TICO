@@ -28,6 +28,13 @@ class MaximumWithTwoInputs(TestModuleBase):
         return (torch.randn(1, 3), torch.randn(1, 3)), {}
 
 
+class MaximumWithMixedDtypes(MaximumWithTwoInputs):
+    def get_example_inputs(self):
+        x = torch.tensor([[1], [2]], dtype=torch.int32)
+        y = torch.tensor([1.5, 2.25], dtype=torch.float32)
+        return (x, y), {}
+
+
 class MaximumWithIntConstRight(TestModuleBase):
     def __init__(self):
         super().__init__()
@@ -61,7 +68,7 @@ class MaximumWithTensorLeftConstRight(TestModuleBase):
     def forward(self, x):
         left = torch.add(x, 1.0)
         right = torch.full_like(x, 1.0)
-        return torch.minimum(left, right)
+        return torch.maximum(left, right)
 
     def get_example_inputs(self):
         return (torch.randn(2, 3),), {}
