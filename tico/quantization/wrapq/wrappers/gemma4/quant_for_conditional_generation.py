@@ -69,6 +69,34 @@ class QuantGemma4ForConditionalGeneration(QuantModuleBase, GenerationMixin):
         self.obs_logit_softcapping_tanh = self._make_obs("logit_softcapping_tanh")
         self.obs_logits = self._make_obs("logits")
 
+    def _lm_head_is_tied(self) -> bool:
+        head = self.module.lm_head.weight
+        embedding = self.get_input_embeddings().weight
+        if head is embedding:
+            return True
+        if head.is_meta or embedding.is_meta:
+            return False
+        # load_state_dict(assign=True) can create distinct parameters sharing storage.
+        return head.is_set_to(embedding)
+
+    def get_extra_state(self):
+        state = super().get_extra_state()
+        if not self._lm_head_is_tied():
+            state["independent_lm_head"] = True
+        return state
+
+    def set_extra_state(self, state):
+        super().set_extra_state(state)
+        independent = state.get("independent_lm_head", False)
+        if not isinstance(independent, bool):
+            raise RuntimeError("Invalid Gemma4 independent_lm_head flag.")
+        if independent and self._lm_head_is_tied():
+            # Untie before PyTorch copies either child weight into shared storage.
+            head = self.module.lm_head
+            head.weight = nn.Parameter(
+                head.weight.detach().clone(), requires_grad=False
+            )
+
     def forward(
         self,
         input_ids: torch.LongTensor | None = None,
