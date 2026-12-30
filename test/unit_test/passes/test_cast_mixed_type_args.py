@@ -115,6 +115,36 @@ class CastMixedTypeArgsTest(unittest.TestCase):
                     ep.module()(*args), model(*args), atol=0, rtol=0
                 )
 
+    def test_maximum_promotes_only_mixed_operands(self):
+        class Maximum(torch.nn.Module):
+            def forward(self, x, y, z):
+                return torch.maximum(x, y), torch.maximum(x, z)
+
+        model = Maximum().eval()
+        args = (
+            torch.tensor([[-1], [127]], dtype=torch.int8),
+            torch.tensor([0, 255], dtype=torch.uint8),
+            torch.tensor([0, 1], dtype=torch.int8),
+        )
+        ep = torch.export.export(model, args)
+        x, y, z = (n for n in ep.graph.nodes if n.op == "placeholder")
+        cast = CastMixedTypeArgs()
+        self.assertTrue(cast.call(ep).modified)
+        ep.validate()
+        output = next(n for n in ep.graph.nodes if n.op == "output")
+        mixed, same = output.args[0]
+        self.assertEqual(mixed.target, torch.ops.aten.maximum.default)
+        self.assertEqual(same.target, torch.ops.aten.maximum.default)
+        for operand, source in zip(mixed.args, (x, y)):
+            self.assertEqual(operand.target, torch.ops.aten._to_copy.default)
+            self.assertIs(operand.args[0], source)
+            self.assertEqual(operand.meta["val"].dtype, torch.int16)
+        self.assertEqual(mixed.meta["val"].dtype, torch.int16)
+        self.assertEqual(mixed.meta["val"].shape, (2, 2))
+        self.assertEqual(same.args, (x, z))
+        self.assertFalse(cast.call(ep).modified)
+        torch.testing.assert_close(ep.module()(*args), model(*args), atol=0, rtol=0)
+
     def test_mixed_integer_true_division(self):
         class Divide(torch.nn.Module):
             def forward(self, x, y):

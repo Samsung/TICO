@@ -78,6 +78,10 @@ floating-point scalars as well as tensor operands. Comparisons follow PyTorch
 promotion rules and produce boolean tensors. For example, comparing an `int8`
 tensor with a `uint8` tensor promotes both operands to `int16`.
 
+For `torch.maximum` and `torch.minimum`, TICO casts mixed-dtype operands to
+the PyTorch result dtype so both Circle operands share one dtype. Graph inputs
+and other uses of the original tensors keep their original dtypes.
+
 For true division of tensors with different integer dtypes, TICO promotes both
 operands to the default floating-point dtype before division, matching PyTorch.
 
