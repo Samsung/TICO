@@ -41,6 +41,7 @@ from tico.quantization.wrapq.wrappers.llama.quant_model import QuantLlamaModel
 from tico.quantization.wrapq.wrappers.quant_module_base import QuantModuleBase
 
 from test.quantization.quant_spec_helpers import make_affine_ptq_config
+from test.support.quantization.kv_cache import assert_cache_parity, tensor_qparam
 from test.support.quantization.llama_kv_cache import rope
 
 
@@ -251,6 +252,46 @@ class TestLlamaAttentionMasks(unittest.TestCase):
         # Distinct query biases make a head/query permutation visible after projection.
         bias = torch.tensor([[[0.0, -2.0, -4.0], [-4.0, 0.0, -2.0], [-2.0, -4.0, 0.0]]])
         self._check_mask_circle(bias.unsqueeze(1), bias)
+
+    @torch.no_grad()
+    def test_quantized_rank_four_mask_circle_prefill_and_decode(self):
+        wrapper = cast(QuantLlamaAttention, self._wrapper("attention", "npu_export"))
+        hidden = torch.sin(torch.arange(48).float() * 0.17).reshape(2, 3, 8)
+        cos, sin = (t.expand(2, -1, -1).contiguous() for t in rope(3))
+        prefill_bias = torch.tensor(
+            [[[0.0, -4.0], [-2.0, 0.0]], [[0.0, -3.0], [-4.0, 0.0]]]
+        )
+        decode_bias = torch.tensor([[[0.0, -2.0, -4.0]], [[-4.0, -2.0, 0.0]]])
+        prefill = (hidden[:, :2], (cos[:, :2], sin[:, :2]), prefill_bias.unsqueeze(1))
+        decode = (hidden[:, 2:], (cos[:, 2:], sin[:, 2:]), decode_bias.unsqueeze(1))
+
+        wrapper.enable_calibration()
+        past = wrapper(*prefill, use_cache=True)[2]
+        wrapper(*decode, past_key_value=past, use_cache=True)
+        wrapper.freeze_qparams()
+        frozen = wrapper.obs_attn_mask.require_frozen()
+        assert frozen.scale is not None and frozen.zero_point is not None
+        mask_qparam = (frozen.scale.item(), frozen.zero_point.item())
+
+        def check_stage(mode, args):
+            adapter = wrapper.as_export_module(mode, return_kv=True).eval()
+            converted = tico.convert(adapter, args, strict=False)
+            document = CircleDocument.from_bytes(converted.circle_binary)
+            self.assertTrue(document.verify().ok)
+            runtime = CircleReferenceRuntime(document)
+            # Both stage signatures start with hidden, cos, sin, mask.
+            mask = runtime.program.tensor(runtime.program.inputs[3])
+            self.assertEqual(tuple(mask.shape), tuple(args[2].shape))
+            self.assertEqual(mask.dtype, np.dtype("uint8"))
+            self.assertEqual(tensor_qparam(mask), mask_qparam)
+            return assert_cache_parity(
+                self, wrapper, adapter, args, runtime, label=mode
+            )
+
+        # Feed the serialized prefill cache directly to the Q=1 decode graph.
+        _, key, value = check_stage("prefill", prefill)
+        past = (torch.from_numpy(key.copy()), torch.from_numpy(value.copy()))
+        check_stage("decode", (*decode, past))
 
     @torch.no_grad()
     def test_unrolled_additive_mask_prefill_and_decode(self):
