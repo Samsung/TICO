@@ -1273,8 +1273,13 @@ LLaMA attention, decoder-layer, and model wrappers interpret boolean and integer
 (`uint8`, `int8`, `int16`, `int32`, `int64`) attention masks as keep masks: zero
 masks a position and nonzero keeps it, subject to causality. Token masks of shape
 `(B, K)` and query/key masks of shape `(B, Q, K)` or `(B, 1, Q, K)` share this
-behavior. Floating-point masks remain additive biases; callers supply their
-causal and padding constraints explicitly.
+behavior. Floating-point masks are additive biases. Callers supply their causal
+and padding constraints explicitly.
+
+For both prefill and decode, `(B, Q, K)` and `(B, 1, Q, K)` express the same
+additive bias shared across heads. The unrolled layout removes the singleton
+head axis after observing the mask, preserving the exported input shape and
+the query axis even when `Q = 1`. It rejects masks with separate biases per head.
 
 LLaMA attention keeps persistent KV-cache storage in the `new_k`/`new_v`
 quantization domains for prefill outputs, decode inputs, and both delta and full

@@ -620,7 +620,7 @@ class QuantLlamaAttention(QuantModuleBase):
             device: Device where the mask should live.
 
         Returns:
-            Additive attention mask with shape broadcastable to `(B, S, K)`.
+            Additive bias. Each attention layout aligns its head axis with the logits.
         """
         q_len = hidden_states.size(1)
         past_len = self._get_past_len(past_key_value)
@@ -823,6 +823,16 @@ class QuantLlamaAttention(QuantModuleBase):
         Run the NPU-export-friendly per-head unrolled attention path.
         """
         B, S, _, _ = q.shape
+
+        # Per-head logits are (B, S, K). Keeping a singleton head axis here
+        # would broadcast the batch against itself before stacking the heads.
+        if attn_mask.dim() == 4 and attn_mask.size(1) == 1:
+            attn_mask = attn_mask.squeeze(1)
+        if attn_mask.dim() not in (2, 3):
+            raise ValueError(
+                "Unrolled Llama attention requires a mask shared across heads "
+                f"with shape (Q, K), (B, Q, K) or (B, 1, Q, K), got {tuple(attn_mask.shape)}."
+            )
 
         attn_weights_parts: list[torch.Tensor] = []
         attn_out_parts: list[torch.Tensor] = []

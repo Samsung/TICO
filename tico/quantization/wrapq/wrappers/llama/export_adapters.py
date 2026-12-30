@@ -295,7 +295,7 @@ class LlamaAttentionDecodeExportAdapter(nn.Module):
     --------------
     - hidden_states:        (B, 1, D)
     - position_embeddings:  (B, 1, head_dim)
-    - attention_mask:       (B, 1, K)
+    - attention_mask:       (B, 1, K) or (B, 1, 1, K)
     - past_key_value:       (B, num_kv_heads, K - 1, head_dim)
 
 
