@@ -702,6 +702,14 @@ cleanup, and dtype-bridge insertion.
 These graph passes do not perform calibration and do not select a quantization
 algorithm.
 
+For linear and convolution operators with a per-tensor activation grid and
+per-output-channel weights, `QuantizeBias` encodes FP32 parameter biases using
+the product of the activation and weight scales for each output channel.
+Biases use axis 0 and zero point 0. The pass divides in FP32, rounds ties to
+even and saturates to the exact signed limits of INT32 for UINT8 activations
+or INT64 for INT16 activations. A small scale product can therefore clip the
+magnitude of a bias even when its weight channel is all zeros.
+
 A Circle `CONCATENATION` copies integer codes, so the exported operator uses one
 quantization domain (dtype, scale, zero point) on every input and its output. This
 rule applies to every concat axis and to every module origin, including
