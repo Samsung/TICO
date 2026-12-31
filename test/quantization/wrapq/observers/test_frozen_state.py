@@ -114,6 +114,27 @@ class FrozenObserverStateTest(unittest.TestCase):
                 self.assertEqual(_tensor(obs.require_frozen().scale).item(), 0.25)
                 self.assertEqual(_tensor(obs.require_frozen().zero_point).item(), 3)
 
+    def test_zero_point_validation_precedes_storage_conversion(self):
+        x = torch.tensor([0.0, 1.0])
+        for zp, reason in (
+            (torch.tensor(32768, dtype=torch.float16), "outside"),
+            (torch.tensor(32768, dtype=torch.bfloat16), "outside"),
+            (torch.tensor(2**32 + 3), "outside"),
+            (torch.tensor(3 + 2**-30, dtype=torch.float64), "finite and integer"),
+            (torch.tensor(True), "finite and integer"),
+            (torch.tensor(3 + 0j), "finite and integer"),
+        ):
+            with self.subTest(zp=zp):
+                obs = MinMaxObserver(name="import", dtype=INT16)
+                obs.load_qparams(torch.tensor(0.25), torch.tensor(3))
+                with self.assertRaisesRegex(RuntimeError, reason):
+                    obs.load_qparams(torch.tensor(0.5), zp)
+                state = obs.require_frozen()
+                self.assertTrue(state.locked)
+                self.assertEqual(_tensor(state.scale).item(), 0.25)
+                self.assertEqual(_tensor(state.zero_point).item(), 3)
+                torch.testing.assert_close(obs.fake_quant(x), x, rtol=0, atol=0)
+
     def test_per_channel_import_requires_semantic_extent(self):
         obs = MinMaxObserver(
             name="weight", qscheme=QScheme.PER_CHANNEL_ASYMM, channel_axis=0

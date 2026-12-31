@@ -143,17 +143,17 @@ def _validated_gptq_qparams(
                 f"GPTQ {name} shape {tuple(value.shape)} does not map to "
                 f"{source_channels} output channels (perchannel={perchannel})."
             )
-        if not bool(torch.isfinite(value).all().item()):
-            raise incompatible(f"GPTQ {name} must contain only finite values.")
     assert isinstance(scale, torch.Tensor) and isinstance(zero, torch.Tensor)
-    if not scale.is_floating_point() or not bool((scale > 0).all().item()):
-        raise incompatible("GPTQ scales must be floating-point and strictly positive.")
-    if not bool(((zero >= 0) & (zero <= maxq)).all().item()) or (
-        zero.is_floating_point() and not bool((zero == zero.round()).all().item())
+    if not scale.is_floating_point() or not bool(
+        (torch.isfinite(scale) & (scale > 0)).all()
     ):
         raise incompatible(
-            "GPTQ zero-points must be integral and within the shared range."
+            "GPTQ scales must be floating-point, finite and strictly positive."
         )
+    try:
+        obs.validate_zero_point(zero)
+    except RuntimeError as exc:
+        raise incompatible(str(exc)) from exc
 
     uniform = bool((scale == scale.reshape(-1)[0]).all().item()) and bool(
         (zero == zero.reshape(-1)[0]).all().item()
