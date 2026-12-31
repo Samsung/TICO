@@ -16,8 +16,11 @@ import re
 from collections.abc import Iterable
 from typing import Dict, List
 
+import torch
 from circle_schema import circle
 
+from tico.serialize.circle_graph import CircleSubgraph
+from tico.serialize.circle_mapping import circle_legalize_dtype_to
 from tico.serialize.operators.hashable_opcode import OpCode
 
 
@@ -60,6 +63,52 @@ def create_builtin_operator(
     operator.inputs = [graph.get_tid(input) for input in inputs]
     operator.outputs = [graph.get_tid(output) for output in outputs]
     return operator
+
+
+def get_reduction_axes(dim: list[int] | None, rank: int) -> torch.Tensor:
+    # An empty list means all axes to ATen and no axes to Circle.
+    # Scalars have no Circle axes, even when PyTorch specifies 0 or -1.
+    if not dim or (rank == 0 and dim in ([0], [-1])):
+        dim = list(range(rank))
+    return circle_legalize_dtype_to(dim, dtype=torch.int32)
+
+
+def get_reduction_input(
+    graph: CircleSubgraph,
+    op_codes: Dict[OpCode, int],
+    source: torch.fx.Node | torch.Tensor | float | int,
+    node: torch.fx.Node,
+) -> circle.Tensor.TensorT:
+    """Accumulate in the exported result dtype without changing other users."""
+    operand = graph.tensors[graph.get_tid(source)]
+    result = graph.get_tensor(node)
+    # Quantized storage types belong to the qparam passes. A numeric CAST
+    # between integer codes would ignore their scales and zero points.
+    if (
+        operand.type == result.type
+        or operand.quantization is not None
+        or result.quantization is not None
+    ):
+        return operand
+
+    # Circle accumulates in the input dtype. A cast after a reduction cannot
+    # recover values already lost to overflow or rounding.
+    casted = graph.add_tensor_from_scratch(
+        prefix=f"{operand.name}_cast",
+        dtype=result.type,
+        shape=operand.shape,
+        shape_signature=operand.shapeSignature,
+        source_node=node,
+    )
+    index = get_op_index(circle.BuiltinOperator.BuiltinOperator.CAST, op_codes)
+    cast = create_builtin_operator(graph, index, [operand], [casted])
+    cast.builtinOptionsType = circle.BuiltinOptions.BuiltinOptions.CastOptions
+    options = circle.CastOptions.CastOptionsT()
+    options.inDataType = operand.type
+    options.outDataType = result.type
+    cast.builtinOptions = options
+    graph.add_operator(cast)
+    return casted
 
 
 def get_integer_dtype_min(dtype_str: str):

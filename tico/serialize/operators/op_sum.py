@@ -21,10 +21,14 @@ import torch
 from circle_schema import circle
 
 from tico.serialize.circle_graph import CircleSubgraph
-from tico.serialize.circle_mapping import circle_legalize_dtype_to
 from tico.serialize.operators.hashable_opcode import OpCode
 from tico.serialize.operators.node_visitor import NodeVisitor, register_node_visitor
-from tico.serialize.operators.utils import create_builtin_operator, get_op_index
+from tico.serialize.operators.utils import (
+    create_builtin_operator,
+    get_op_index,
+    get_reduction_axes,
+    get_reduction_input,
+)
 from tico.utils.validate_args_kwargs import SumDimIntListArgs
 
 
@@ -40,18 +44,22 @@ class SumVisitor(NodeVisitor):
         node: torch.fx.Node,
     ) -> circle.Operator.OperatorT:
         args = SumDimIntListArgs(*node.args, **node.kwargs)  # type: ignore[arg-type]
-        input = args.input
-        dim = args.dim
+        operand = get_reduction_input(self.graph, self._op_codes, args.input, node)
         keepdim = args.keepdim
 
-        dim_i32 = circle_legalize_dtype_to(dim, dtype=torch.int32)
+        dim_i32 = get_reduction_axes(args.dim, len(operand.shape))
 
-        inputs = [input, dim_i32]
+        inputs = [operand, dim_i32]
         outputs = [node]
 
-        op_index = get_op_index(
-            circle.BuiltinOperator.BuiltinOperator.SUM, self._op_codes
+        # PyTorch adds in BOOL when requested, so opposite signs cannot cancel.
+        builtin = circle.BuiltinOperator.BuiltinOperator
+        opcode = (
+            builtin.REDUCE_ANY
+            if operand.type == circle.TensorType.TensorType.BOOL
+            else builtin.SUM
         )
+        op_index = get_op_index(opcode, self._op_codes)
         operator = create_builtin_operator(self.graph, op_index, inputs, outputs)
         operator.builtinOptionsType = (
             circle.BuiltinOptions.BuiltinOptions.ReducerOptions

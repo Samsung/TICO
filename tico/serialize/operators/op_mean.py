@@ -20,10 +20,14 @@ if TYPE_CHECKING:
 import torch
 from circle_schema import circle
 
-from tico.serialize.circle_mapping import circle_legalize_dtype_to
 from tico.serialize.operators.hashable_opcode import OpCode
 from tico.serialize.operators.node_visitor import NodeVisitor, register_node_visitor
-from tico.serialize.operators.utils import create_builtin_operator, get_op_index
+from tico.serialize.operators.utils import (
+    create_builtin_operator,
+    get_op_index,
+    get_reduction_axes,
+    get_reduction_input,
+)
 from tico.utils.validate_args_kwargs import MeanDimArgs
 
 
@@ -43,12 +47,11 @@ class MeanVisitor(NodeVisitor):
         )
 
         args = MeanDimArgs(*node.args, **node.kwargs)  # type: ignore[arg-type]
-        input = args.input
-        dim = args.dim
+        operand = get_reduction_input(self.graph, self._op_codes, args.input, node)
         keep_dims = args.keepdim
 
-        dim_i32 = circle_legalize_dtype_to(dim, dtype=torch.int32)
-        inputs = [input, dim_i32]
+        dim_i32 = get_reduction_axes(args.dim, len(operand.shape))
+        inputs = [operand, dim_i32]
         outputs = [node]
 
         operator = create_builtin_operator(self.graph, op_index, inputs, outputs)

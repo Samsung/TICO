@@ -412,6 +412,7 @@ class CumsumArgs:
 
     input: torch.fx.Node
     dim: int
+    dtype: Optional[torch.dtype] = None
 
 
 @enforce_type
@@ -792,7 +793,7 @@ class MeanDimArgs:
     """
 
     input: torch.fx.Node
-    dim: List[int]
+    dim: Optional[List[int]]
     keepdim: bool = False
     dtype: Optional[torch.dtype] = None
 
@@ -1262,7 +1263,7 @@ class SumDimIntListArgs:
     """
 
     input: Union[torch.fx.Node, torch.Tensor, float, int]
-    dim: List[int] = field(default_factory=list)
+    dim: Optional[List[int]] = None
     keepdim: bool = False
     dtype: Optional[torch.dtype] = None
 
