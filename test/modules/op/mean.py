@@ -16,7 +16,13 @@ import torch
 
 from test.modules.base import TestModuleBase
 
-# TODO Add a test for `aten.mean` when the operator is supported.
+
+class SimpleMeanAll(TestModuleBase):
+    def forward(self, x):
+        return torch.mean(x, dtype=torch.float32)
+
+    def get_example_inputs(self):
+        return (torch.tensor([[1, 4], [2, 7]], dtype=torch.int32),), {}
 
 
 class SimpleMean(TestModuleBase):

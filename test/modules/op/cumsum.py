@@ -17,6 +17,14 @@ import torch
 from test.modules.base import TestModuleBase
 
 
+class SimpleCumsumScalar(TestModuleBase):
+    def forward(self, x):
+        return x.cumsum(0), x.cumsum(-1, dtype=torch.float32)
+
+    def get_example_inputs(self):
+        return (torch.tensor(-3, dtype=torch.int32),), {}
+
+
 class SimpleCumsumDim0(TestModuleBase):
     def __init__(self):
         super().__init__()

@@ -412,6 +412,7 @@ class CumsumArgs:
 
     input: torch.fx.Node
     dim: int
+    dtype: Optional[torch.dtype] = None
 
 
 @enforce_type
@@ -788,11 +789,12 @@ class MaxPool2dWithIndicesArgs:
 @dataclass
 class MeanDimArgs:
     """
+    mean(Tensor self, *, ScalarType? dtype=None) -> Tensor
     mean.dim(Tensor self, int[1]? dim, bool keepdim=False, *, ScalarType? dtype=None) -> Tensor
     """
 
     input: torch.fx.Node
-    dim: List[int]
+    dim: Optional[List[int]] = None
     keepdim: bool = False
     dtype: Optional[torch.dtype] = None
 
@@ -1262,7 +1264,7 @@ class SumDimIntListArgs:
     """
 
     input: Union[torch.fx.Node, torch.Tensor, float, int]
-    dim: List[int] = field(default_factory=list)
+    dim: Optional[List[int]] = None
     keepdim: bool = False
     dtype: Optional[torch.dtype] = None
 

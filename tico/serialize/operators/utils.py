@@ -16,8 +16,11 @@ import re
 from collections.abc import Iterable
 from typing import Dict, List
 
+import torch
 from circle_schema import circle
 
+from tico.serialize.circle_graph import CircleSubgraph
+from tico.serialize.circle_mapping import circle_legalize_dtype_to, extract_circle_dtype
 from tico.serialize.operators.hashable_opcode import OpCode
 
 
@@ -60,6 +63,87 @@ def create_builtin_operator(
     operator.inputs = [graph.get_tid(input) for input in inputs]
     operator.outputs = [graph.get_tid(output) for output in outputs]
     return operator
+
+
+def get_reduction_axes(dim: list[int] | None, rank: int) -> torch.Tensor:
+    # An empty list means all axes to ATen and no axes to Circle.
+    # Scalars have no Circle axes, even when PyTorch specifies 0 or -1.
+    if not dim or (rank == 0 and dim in ([0], [-1])):
+        dim = list(range(rank))
+    return circle_legalize_dtype_to(dim, dtype=torch.int32)
+
+
+def get_reduction_input(
+    graph: CircleSubgraph,
+    op_codes: Dict[OpCode, int],
+    source: torch.fx.Node | torch.Tensor | float | int,
+    node: torch.fx.Node,
+) -> circle.Tensor.TensorT:
+    """Accumulate in the exported result dtype without changing other users."""
+    operand = graph.tensors[graph.get_tid(source)]
+    # Never cast quantized storage codes. For a plain input, the ATen result
+    # dtype still determines the arithmetic even if folding assigned a different
+    # storage type (or the same integer type as the input) to the output.
+    dtype = extract_circle_dtype(node)
+    if operand.quantization is not None:
+        if graph.get_tensor(node).quantization is not None:
+            return operand
+    elif operand.type == dtype:
+        return operand
+
+    # Circle accumulates in the input dtype. A cast after a reduction cannot
+    # recover values already lost to overflow or rounding.
+    casted = graph.add_tensor_from_scratch(
+        prefix=f"{operand.name}_cast",
+        dtype=dtype,
+        shape=operand.shape,
+        shape_signature=operand.shapeSignature,
+        source_node=node,
+    )
+    graph.add_operator(create_reduction_cast(graph, op_codes, operand, casted, node))
+    return casted
+
+
+def create_reduction_cast(
+    graph: CircleSubgraph,
+    op_codes: Dict[OpCode, int],
+    operand: circle.Tensor.TensorT,
+    result: circle.Tensor.TensorT,
+    node: torch.fx.Node,
+) -> circle.Operator.OperatorT:
+    """Convert a reduction input to a plain tensor in the requested dtype."""
+    builtin = circle.BuiltinOperator.BuiltinOperator
+    if operand.quantization is not None:
+        # Recover real values before converting to an explicit integer dtype.
+        float_type = circle.TensorType.TensorType.FLOAT32
+        target = result
+        if result.type != float_type:
+            target = graph.add_tensor_from_scratch(
+                prefix=f"{operand.name}_dequant",
+                dtype=float_type,
+                shape=operand.shape,
+                shape_signature=operand.shapeSignature,
+                source_node=node,
+            )
+        index = get_op_index(builtin.DEQUANTIZE, op_codes)
+        dequant = create_builtin_operator(graph, index, [operand], [target])
+        dequant.builtinOptionsType = (
+            circle.BuiltinOptions.BuiltinOptions.DequantizeOptions
+        )
+        dequant.builtinOptions = circle.DequantizeOptions.DequantizeOptionsT()
+        if target is result:
+            return dequant
+        graph.add_operator(dequant)
+        operand = target
+
+    index = get_op_index(builtin.CAST, op_codes)
+    cast = create_builtin_operator(graph, index, [operand], [result])
+    cast.builtinOptionsType = circle.BuiltinOptions.BuiltinOptions.CastOptions
+    options = circle.CastOptions.CastOptionsT()
+    options.inDataType = operand.type
+    options.outDataType = result.type
+    cast.builtinOptions = options
+    return cast
 
 
 def get_integer_dtype_min(dtype_str: str):

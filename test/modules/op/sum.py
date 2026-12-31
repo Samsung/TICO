@@ -16,8 +16,6 @@ import torch
 
 from test.modules.base import TestModuleBase
 
-from test.support.tag import skip
-
 
 class SimpleSumDimMinus1(TestModuleBase):
     def __init__(self):
@@ -55,11 +53,6 @@ class SimpleSumDim2Keepdim(TestModuleBase):
         return (torch.randn(2, 5, 2),), {}
 
 
-@skip(
-    reason="SUM on int32 input produces int32, but PyTorch promotes the output to "
-    "int64 and the serialized tensor requires INT64 "
-    "(tico/circle/runtime/kernels/reduction.py)"
-)
 class SimpleSumDim2Int(TestModuleBase):
     def __init__(self):
         super().__init__()
@@ -69,4 +62,12 @@ class SimpleSumDim2Int(TestModuleBase):
         return result
 
     def get_example_inputs(self):
-        return (torch.randn(2, 5, 2).to(torch.int32),), {}
+        return (torch.tensor([[[2**31 - 1, 1]]], dtype=torch.int32),), {}
+
+
+class SimpleSumAllBool(TestModuleBase):
+    def forward(self, x):
+        return x.sum()
+
+    def get_example_inputs(self):
+        return (torch.tensor([[True, False], [True, True]]),), {}

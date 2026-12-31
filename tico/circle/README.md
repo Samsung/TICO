@@ -815,9 +815,11 @@ values round to the nearer integer, and integral values stay unchanged. FLOAT32
 qparam arithmetic saturates to the exact integer storage endpoints, including
 INT32/UINT32 and INT64/UINT64 limits that FLOAT32 cannot represent exactly.
 
-`CUMSUM` accumulates in the input dtype. With `exclusive=True`, each result is the
-sum before the current element in the selected direction, starting with zero even
-when that element is infinite or NaN.
+`CUMSUM` accumulates in the input dtype. For FLOAT32 inputs
+`[16777216, 1, -16777216]`, the second prefix rounds to `16777216`, so the
+last prefix is `0`. PyTorch CPU can return `1` by keeping a wider running sum.
+With `exclusive=True`, each result is the sum before the current element in the
+selected direction, starting with zero even when that element is infinite or NaN.
 
 Not supported: `STRIDED_SLICE` ellipsis/new-axis masks, `FULLY_CONNECTED` shuffled
 weight formats, MX tensor types (`MXINT8`, `MXFP4`), `ATTENTION` and other unregistered custom or
