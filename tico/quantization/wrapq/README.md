@@ -908,6 +908,13 @@ that shape before it is recorded. Empty uncalibrated tensors still cannot create
 qparams or establish calibration readiness.
 
 Affine observers accept external grids through `load_qparams(scale, zp, lock=True)`.
+Zero points must be finite integers within the observer's quantization range.
+WrapQ checks integrality at the supplied precision and compares against the
+exact limits before storing zero points as INT32. For example, an INT8 tensor
+can supply the value 3 for a UINT8 grid, while an FP16 value of 32768 exceeds
+the INT16 maximum of 32767. A rejected import leaves the previous grid intact.
+GPTQ uses the same check for every matched weight before locking any observer.
+
 Locked grids survive calibration and conversion without requiring local samples,
 including for `PercentileObserver`. The affine base owns this dispatch; range-based
 observers customize the pure `_statistics_bounds()` hook to select their calibration

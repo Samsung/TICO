@@ -160,9 +160,9 @@ class AffineObserverBase(ObserverBase):
         )
         self._validate_grid(state, require_extent=False)
         # Validate zero points before integer conversion; no truncation is allowed.
-        state = replace(state, zero_point=zp.to(torch.int))
+        zp = zp.to(torch.int)
         self._cached_scale = scale
-        self._cached_zp = zp.to(torch.int)
+        self._cached_zp = zp
         self._qparams_locked = bool(lock)
         self._requires_recalibration = False
         self._frozen_policy = state.policy
@@ -208,6 +208,34 @@ class AffineObserverBase(ObserverBase):
             dtype=self.max_val.dtype
         )
 
+    def validate_zero_point(self, zp: torch.Tensor) -> None:
+        """Check zero-point values against this observer's policy without mutation."""
+        if not isinstance(self.dtype.bits, int) or not 2 <= self.dtype.bits <= 16:
+            raise RuntimeError(f"Observer {self.name!r}: unsupported affine bit width.")
+        if (
+            zp.dtype == torch.bool
+            or zp.is_complex()
+            or (
+                zp.is_floating_point()
+                and not bool((torch.isfinite(zp) & (zp == zp.round())).all())
+            )
+        ):
+            raise RuntimeError(
+                f"Observer {self.name!r}: zero point must be finite and integer."
+            )
+        # Tensor comparisons can round or wrap scalar limits in the source dtype.
+        # After checking integrality, FP32 represents every supported endpoint
+        # and its adjacent integers exactly, even for a 16-bit grid.
+        values = zp if zp.dtype in (torch.int32, torch.int64) else zp.float()
+        if not bool(((values >= self.dtype.qmin) & (values <= self.dtype.qmax)).all()):
+            raise RuntimeError(
+                f"Observer {self.name!r}: zero point is outside the quantization range."
+            )
+        if self.qscheme.is_symmetric() and bool((values != 0).any()):
+            raise RuntimeError(
+                f"Observer {self.name!r}: symmetric zero point must be zero."
+            )
+
     def _validate_grid(
         self, state: FrozenObserverState, *, require_extent: bool = True
     ) -> None:
@@ -237,18 +265,7 @@ class AffineObserverBase(ObserverBase):
             raise RuntimeError(
                 f"Observer {self.name!r}: invalid scale/zero-point shape or finite positive scale."
             )
-        if not bool(torch.isfinite(zp).all()) or not bool((zp == zp.round()).all()):
-            raise RuntimeError(
-                f"Observer {self.name!r}: zero point must be finite and integer."
-            )
-        if not bool(((zp >= self.dtype.qmin) & (zp <= self.dtype.qmax)).all()):
-            raise RuntimeError(
-                f"Observer {self.name!r}: zero point is outside the quantization range."
-            )
-        if self.qscheme.is_symmetric() and bool((zp != 0).any()):
-            raise RuntimeError(
-                f"Observer {self.name!r}: symmetric zero point must be zero."
-            )
+        self.validate_zero_point(zp)
         if self.qscheme.is_per_channel():
             if scale.dtype not in (torch.float32, torch.bfloat16):
                 raise RuntimeError(
@@ -279,8 +296,6 @@ class AffineObserverBase(ObserverBase):
             raise RuntimeError(
                 f"Observer {self.name!r}: per-tensor policy requires a scalar grid."
             )
-        if not isinstance(self.dtype.bits, int) or not 2 <= self.dtype.bits <= 16:
-            raise RuntimeError(f"Observer {self.name!r}: unsupported affine bit width.")
         bounds = state.clipping_bounds
         if state.provenance == "calibrated" and bounds is None:
             raise RuntimeError(

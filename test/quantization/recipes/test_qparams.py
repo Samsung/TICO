@@ -139,6 +139,32 @@ class TestRecipeQParams(unittest.TestCase):
                     wrapper.obs_weight.fake_quant(weight), weight, rtol=0, atol=0
                 )
 
+    def test_uint8_accepts_zero_points_stored_in_int8(self):
+        wrapper, quantizer = self._pair(8, 8)
+        quantizer.zero = torch.tensor([[3], [127]], dtype=torch.int8)
+        inject_gptq_qparams(wrapper, {"linear": quantizer})
+        wrapper(torch.ones(1, 4))
+        wrapper.freeze_qparams()
+
+        state = wrapper.obs_weight.require_frozen()
+        self.assertTrue(state.locked)
+        torch.testing.assert_close(
+            state.zero_point, torch.tensor([3, 127], dtype=torch.int32), rtol=0, atol=0
+        )
+
+    def test_out_of_range_bfloat16_zero_point_rejects_entire_handoff(self):
+        first, a = self._pair(name="first")
+        last, b = self._pair(16, 16, name="last")
+        b.zero = torch.tensor([[0], [65536]], dtype=torch.bfloat16)
+
+        with self.assertRaisesRegex(ValueError, "last.*zero"):
+            inject_gptq_qparams(
+                torch.nn.Sequential(first, last), {"first": a, "last": b}
+            )
+        for wrapper in (first, last):
+            self.assertFalse(wrapper.obs_weight.has_qparams)
+            self.assertTrue(wrapper.obs_weight.enabled)
+
     def test_bit_mismatch_rejected_in_both_directions(self):
         """A wider PTQ range must fail just as a narrower range does."""
         for source_bits, target_bits in ((4, 8), (8, 4)):
