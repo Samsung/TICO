@@ -37,13 +37,13 @@ from tico.quantization.wrapq.wrappers.nn.quant_linear import QuantLinear
 
 class TestRecipeQParams(unittest.TestCase):
     @staticmethod
-    def _pair(gptq_bits=4, ptq_bits=4, *, name="linear", symmetric=False):
+    def _pair(gptq_bits=4, ptq_bits=4, *, name="linear", symmetric=False, weight=None):
         """Prepare a tiny real affine GPTQ/PTQ weight pair."""
         linear = torch.nn.Linear(4, 2, bias=False)
+        if weight is None:
+            weight = torch.tensor([[-8.0, -4.0, 0.0, 7.0], [-4.0, -2.0, 0.0, 3.5]])
         with torch.no_grad():
-            linear.weight.copy_(
-                torch.tensor([[-8.0, -4.0, 0.0, 7.0], [-4.0, -2.0, 0.0, 3.5]])
-            )
+            linear.weight.copy_(weight)
         quantizer = Quantizer()
         quantizer.configure(gptq_bits, perchannel=True, sym=symmetric)
         quantizer.find_params(linear.weight, weight=True)
@@ -140,8 +140,10 @@ class TestRecipeQParams(unittest.TestCase):
                 )
 
     def test_uint8_accepts_zero_points_stored_in_int8(self):
-        wrapper, quantizer = self._pair(8, 8)
-        quantizer.zero = torch.tensor([[3], [127]], dtype=torch.int8)
+        # Each row spans 255, so GPTQ produces unit scales and zero points 3 and 127.
+        weight = torch.tensor([[-3.0, -2.0, 0.0, 252.0], [-127.0, -1.0, 0.0, 128.0]])
+        wrapper, quantizer = self._pair(8, 8, weight=weight)
+        quantizer.zero = quantizer.zero.to(torch.int8)
         inject_gptq_qparams(wrapper, {"linear": quantizer})
         wrapper(torch.ones(1, 4))
         wrapper.freeze_qparams()
@@ -150,6 +152,9 @@ class TestRecipeQParams(unittest.TestCase):
         self.assertTrue(state.locked)
         torch.testing.assert_close(
             state.zero_point, torch.tensor([3, 127], dtype=torch.int32), rtol=0, atol=0
+        )
+        torch.testing.assert_close(
+            wrapper.obs_weight.fake_quant(wrapper.module.weight), weight, rtol=0, atol=0
         )
 
     def test_out_of_range_bfloat16_zero_point_rejects_entire_handoff(self):
