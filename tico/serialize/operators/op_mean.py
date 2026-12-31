@@ -33,7 +33,10 @@ from tico.utils.validate_args_kwargs import MeanDimArgs
 
 @register_node_visitor
 class MeanVisitor(NodeVisitor):
-    target: List[torch._ops.OpOverload] = [torch.ops.aten.mean.dim]
+    target: List[torch._ops.OpOverload] = [
+        torch.ops.aten.mean.default,
+        torch.ops.aten.mean.dim,
+    ]
 
     def __init__(self, op_codes: Dict[OpCode, int], graph):
         super().__init__(op_codes, graph)

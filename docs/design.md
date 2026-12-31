@@ -596,13 +596,19 @@ The current serializer:
 A newly added visitor is not useful unless its module is imported by the serializer
 operator package so its registration side effect occurs.
 
-For unquantized `sum`, `cumsum`, and `mean`, Circle accumulates in the input
-dtype. The visitors use the exported result dtype to account for both PyTorch
-promotion and an explicit `dtype`. When the dtypes differ, a `CAST` on the
-reduction input preserves other users and prevents overflow before widening.
-For example, summing INT32 values defaults to INT64, while
-`sum(dtype=torch.int32)` keeps INT32 arithmetic. A boolean result requested
-with `sum(dtype=torch.bool)` uses `REDUCE_ANY`.
+For `sum`, `cumsum`, and `mean`, the exported ATen result dtype determines
+the arithmetic type of an unquantized input, including when the result has
+a quantized storage type. A `CAST` on the reduction input preserves other
+users and prevents overflow before widening. When both sides are quantized,
+the reduction retains both storage grids. A quantized input with a plain
+output is dequantized before any numeric cast. For example, summing INT32
+values defaults to INT64, while `sum(dtype=torch.int32)` keeps INT32
+arithmetic. A boolean result requested with `sum(dtype=torch.bool)` uses
+`REDUCE_ANY`.
+
+Both `mean()` and `mean(dim=None)` reduce all axes. For a scalar input,
+`cumsum` along axis 0 or -1 only needs the requested dtype or quantization
+conversion. Circle `CUMSUM` requires a tensor of rank one or higher.
 
 Multi-axis `repeat` that cannot become a singleton broadcast is serialized as a
 chain of `CONCATENATION` operators. `RepeatVisitor` owns the cumulative shape of

@@ -26,6 +26,7 @@ from tico.serialize.operators.hashable_opcode import OpCode
 from tico.serialize.operators.node_visitor import NodeVisitor, register_node_visitor
 from tico.serialize.operators.utils import (
     create_builtin_operator,
+    create_reduction_cast,
     get_op_index,
     get_reduction_input,
 )
@@ -44,10 +45,26 @@ class CumsumVisitor(NodeVisitor):
         node: torch.fx.Node,
     ) -> circle.Operator.OperatorT:
         args = CumsumArgs(*node.args, **node.kwargs)  # type: ignore[arg-type]
-        operand = get_reduction_input(self.graph, self._op_codes, args.input, node)
-        dim = args.dim
+        # ATen accepts scalar axes 0 and -1. A single prefix is the value
+        # itself, with only the requested dtype or grid conversion.
+        source = self.graph.get_tensor(args.input)
+        result = self.graph.get_tensor(node)
+        if not source.shape and result.quantization is None:
+            return create_reduction_cast(
+                self.graph, self._op_codes, source, result, node
+            )
 
-        dim_i32 = circle_legalize_dtype_to(dim, dtype=torch.int32)
+        operand = get_reduction_input(self.graph, self._op_codes, args.input, node)
+        if not source.shape:
+            index = get_op_index(
+                circle.BuiltinOperator.BuiltinOperator.QUANTIZE, self._op_codes
+            )
+            op = create_builtin_operator(self.graph, index, [operand], [result])
+            op.builtinOptionsType = circle.BuiltinOptions.BuiltinOptions.QuantizeOptions
+            op.builtinOptions = circle.QuantizeOptions.QuantizeOptionsT()
+            return op
+
+        dim_i32 = circle_legalize_dtype_to(args.dim, dtype=torch.int32)
 
         inputs = [operand, dim_i32]
         outputs = [node]

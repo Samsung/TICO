@@ -15,6 +15,7 @@
 """Check accumulation dtypes on the serialized reduction edge."""
 
 import unittest
+from collections.abc import Callable
 
 import numpy as np
 import tico
@@ -42,7 +43,10 @@ class _SharedInput(torch.nn.Module):
 class ReductionSerializationTest(unittest.TestCase):
     def test_reduction_cast_precedes_accumulation(self):
         x = torch.tensor([[1, -1], [1, 0], [0, 0]], dtype=torch.int32)
-        cases = (
+        cases: tuple[
+            tuple[Callable[..., torch.Tensor], torch.Tensor, dict[str, object], str],
+            ...,
+        ] = (
             (torch.sum, x[0, 0], {"dim": 0}, "SUM"),
             (torch.mean, x[0, 0], {"dim": -1, "dtype": torch.float32}, "MEAN"),
             (torch.sum, x.bool(), {"dim": -1}, "SUM"),
@@ -53,6 +57,8 @@ class ReductionSerializationTest(unittest.TestCase):
             (torch.cumsum, x.to(torch.int8), {"dim": -1}, "CUMSUM"),
             (torch.cumsum, x, {"dim": 0, "dtype": torch.int32}, "CUMSUM"),
             (torch.mean, x, {"dim": None, "dtype": torch.float32}, "MEAN"),
+            (torch.mean, x, {"dtype": torch.float32}, "MEAN"),
+            (torch.mean, x.float(), {}, "MEAN"),
         )
         for op, value, kwargs, name in cases:
             with self.subTest(op=name, dtype=value.dtype, kwargs=kwargs):
@@ -71,6 +77,113 @@ class ReductionSerializationTest(unittest.TestCase):
                 self.assertEqual(rt.output_tensors[0].dtype, operand.dtype)
                 torch.testing.assert_close(
                     torch.from_numpy(model(value)), expected, rtol=0, atol=0
+                )
+
+    def test_scalar_cumsum_only_converts_dtype(self):
+        x = torch.tensor(-3, dtype=torch.int32)
+        for dim, dtype in ((0, None), (-1, torch.float32), (0, torch.int32)):
+            with self.subTest(dim=dim, dtype=dtype):
+                module = _Reduce(torch.cumsum, dim=dim, dtype=dtype).eval()
+                model = tico.convert(module, (x,))
+                doc = CircleDocument.from_bytes(model.circle_binary)
+                self.assertTrue(doc.verify().ok)
+                rt = CircleReferenceRuntime(doc)
+                names = [op.name for op in rt.program.operators]
+                self.assertNotIn("CUMSUM", names)
+                if dtype != x.dtype:
+                    self.assertEqual(names, ["CAST"])
+                torch.testing.assert_close(
+                    torch.from_numpy(model(x)), module(x), rtol=0, atol=0
+                )
+
+    def test_scalar_cumsum_converts_quantized_values(self):
+        class Scalar(torch.nn.Module):
+            def forward(self, x):
+                fq = torch.fake_quantize_per_tensor_affine
+                value = fq(x, 0.125, 4, 0, 255)
+                return (
+                    value.cumsum(0),
+                    value.cumsum(-1, dtype=torch.int32),
+                    fq(value.cumsum(-1), 0.5, 0, -32768, 32767),
+                )
+
+        x = torch.tensor(1.375)
+        module = Scalar().eval()
+        model = tico.convert(module, (x,))
+        doc = CircleDocument.from_bytes(model.circle_binary)
+        self.assertTrue(doc.verify().ok)
+        rt = CircleReferenceRuntime(doc)
+        self.assertNotIn("CUMSUM", [op.name for op in rt.program.operators])
+        self.assertEqual(rt.input_tensors[0].dtype, np.dtype("uint8"))
+        result = rt.run([x.numpy()], mode=ExecutionMode.FAKE_QUANTIZE)
+        self.assertEqual(len(result.outputs), 3)
+        for actual, expected in zip(result.outputs, module(x)):
+            torch.testing.assert_close(
+                torch.from_numpy(actual), expected, rtol=0, atol=0
+            )
+
+    def test_integer_reductions_cast_dequantized_values(self):
+        class IntegerReductions(torch.nn.Module):
+            def forward(self, x):
+                value = torch.fake_quantize_per_tensor_affine(x, 0.125, 4, 0, 255)
+                return (
+                    value.cumsum(-1, dtype=torch.int32),
+                    value.sum(-1, dtype=torch.bool),
+                )
+
+        x = torch.tensor([[1.375, 1.75, -0.5], [0.0, 0.0, 0.0]])
+        module = IntegerReductions().eval()
+        model = tico.convert(module, (x,))
+        doc = CircleDocument.from_bytes(model.circle_binary)
+        self.assertTrue(doc.verify().ok)
+        rt = CircleReferenceRuntime(doc)
+        names = [op.name for op in rt.program.operators]
+        self.assertIn("CUMSUM", names)
+        self.assertIn("REDUCE_ANY", names)
+        self.assertIn("DEQUANTIZE", names)
+        for op in rt.program.operators:
+            if op.name == "CAST":
+                self.assertEqual(
+                    rt.program.tensors[op.inputs[0]].dtype, np.dtype("float32")
+                )
+        result = rt.run([x.numpy()], mode=ExecutionMode.FAKE_QUANTIZE)
+        self.assertEqual(len(result.outputs), 2)
+        for actual, expected in zip(result.outputs, module(x)):
+            torch.testing.assert_close(
+                torch.from_numpy(actual), expected, rtol=0, atol=0
+            )
+
+    def test_output_grid_preserves_float_accumulation(self):
+        class OutputGrid(_Reduce):
+            def forward(self, x):
+                value = self.op(x, dim=-1, dtype=torch.float32)
+                return torch.fake_quantize_per_tensor_affine(
+                    value, 0.5, 0, -32768, 32767
+                )
+
+        x = torch.tensor([[1, 2, -3], [0, 0, 1]], dtype=torch.int32)
+        for op, value, name in (
+            (torch.sum, x.bool(), "SUM"),
+            (torch.mean, x, "MEAN"),
+            (torch.cumsum, x, "CUMSUM"),
+            (torch.cumsum, x.short(), "CUMSUM"),
+            (torch.cumsum, x[0, 0], "QUANTIZE"),
+        ):
+            with self.subTest(op=op, dtype=value.dtype, shape=value.shape):
+                module = OutputGrid(op).eval()
+                model = tico.convert(module, (value,))
+                doc = CircleDocument.from_bytes(model.circle_binary)
+                self.assertTrue(doc.verify().ok)
+                rt = CircleReferenceRuntime(doc)
+                ops = rt.program.operators
+                self.assertEqual([op.name for op in ops], ["CAST", name])
+                self.assertEqual(rt.input_tensors[0].dtype, value.numpy().dtype)
+                operand = rt.program.tensors[ops[-1].inputs[0]]
+                self.assertEqual(operand.dtype, np.dtype("float32"))
+                self.assertEqual(rt.output_tensors[0].dtype, np.dtype("int16"))
+                result = rt.run([value.numpy()], mode=ExecutionMode.FAKE_QUANTIZE)
+                torch.testing.assert_close(
+                    torch.from_numpy(result.outputs[0]), module(value), rtol=0, atol=0
                 )
 
     def test_sum_does_not_cast_quantized_storage_codes(self):

@@ -789,11 +789,12 @@ class MaxPool2dWithIndicesArgs:
 @dataclass
 class MeanDimArgs:
     """
+    mean(Tensor self, *, ScalarType? dtype=None) -> Tensor
     mean.dim(Tensor self, int[1]? dim, bool keepdim=False, *, ScalarType? dtype=None) -> Tensor
     """
 
     input: torch.fx.Node
-    dim: Optional[List[int]]
+    dim: Optional[List[int]] = None
     keepdim: bool = False
     dtype: Optional[torch.dtype] = None
 

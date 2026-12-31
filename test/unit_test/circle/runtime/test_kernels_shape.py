@@ -720,6 +720,14 @@ class CumsumPrefixTest(unittest.TestCase):
                         reverse=reverse,
                     )
 
+    def test_float32_cumsum_rounds_each_prefix(self):
+        # At 2**24 the next larger FLOAT32 is 2**24 + 2. The halfway
+        # sum rounds back to 2**24 before the final cancellation.
+        limit = 2**24
+        value = np.array([limit, 1, -limit], dtype=np.float32)
+        self._assert_cumsum(value, [limit, limit, 0])
+        self._assert_cumsum(value[::-1], [0, limit, limit], reverse=True)
+
     def test_integer_overflow_stays_in_input_dtype(self):
         for bits, dtype in ((32, np.int32), (64, np.int64)):
             maximum = (1 << (bits - 1)) - 1
