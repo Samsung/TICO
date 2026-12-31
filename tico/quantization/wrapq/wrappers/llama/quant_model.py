@@ -287,11 +287,11 @@ class QuantLlamaModel(QuantModuleBase):
         cache = self._make_empty_cache()
 
         for layer_idx, layer_kv in enumerate(past_key_values):
-            if layer_kv is None or len(layer_kv) < 2:
+            if layer_kv is None:
                 continue
 
             past_k, past_v = layer_kv
-            if past_k is None or past_v is None:
+            if past_k is None and past_v is None:
                 continue
 
             update = getattr(cache, "update", None)
@@ -374,6 +374,8 @@ class QuantLlamaModel(QuantModuleBase):
         self,
         past_key_values: Optional[Cache | LegacyCache],
         *,
+        active_layers: nn.ModuleList,
+        batch_size: int,
         use_cache: bool,
     ) -> tuple[Optional[Cache], bool]:
         """
@@ -381,6 +383,8 @@ class QuantLlamaModel(QuantModuleBase):
 
         Args:
             past_key_values: Input cache in HF or legacy tuple form.
+            active_layers: Decoder layers executed by this forward pass.
+            batch_size: Batch dimension of the hidden states.
             use_cache: Whether cache should be used in the current forward pass.
 
         Returns:
@@ -393,10 +397,24 @@ class QuantLlamaModel(QuantModuleBase):
                 return self._make_empty_cache(), False
             return None, False
 
+        # Reject malformed buffers in later layers before the first in-place
+        # update or a legacy conversion can change or hide the supplied pairs.
+        for idx, layer in enumerate(active_layers):
+            layer_input: Cache | tuple[torch.Tensor, torch.Tensor]
+            if isinstance(past_key_values, Cache):
+                layer_input = past_key_values
+            elif idx < len(past_key_values):
+                layer_input = past_key_values[idx]
+            else:
+                break
+            decoder = cast("QuantLlamaDecoderLayer", layer.wrapped)
+            attention = cast("QuantLlamaAttention", decoder.self_attn.wrapped)
+            attention.validate_cache_input(layer_input, batch_size=batch_size)
+
         if isinstance(past_key_values, Cache):
             return past_key_values, False
 
-        return self._legacy_to_cache(past_key_values), True
+        return self._legacy_to_cache(past_key_values[: len(active_layers)]), True
 
     def _format_output_cache(
         self,
@@ -566,8 +584,11 @@ class QuantLlamaModel(QuantModuleBase):
             self.require_capability("token_embeddings")
             inputs_embeds = self.embed_tokens(input_ids)
 
+        active_layers = self.layers[: self.config.num_hidden_layers]
         cache, return_legacy_cache = self._normalize_past_key_values(
             past_key_values,
+            active_layers=active_layers,
+            batch_size=inputs_embeds.size(0),
             use_cache=bool(use_cache),
         )
 
@@ -611,7 +632,7 @@ class QuantLlamaModel(QuantModuleBase):
             () if output_attentions else None
         )
 
-        for decoder_layer in self.layers[: self.config.num_hidden_layers]:
+        for decoder_layer in active_layers:
             if output_hidden_states:
                 all_hidden_states += (hidden_states,)  # type: ignore[operator]
 

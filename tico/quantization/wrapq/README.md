@@ -1288,6 +1288,14 @@ additive bias shared across heads. The unrolled layout removes the singleton
 head axis after observing the mask, preserving the exported input shape and
 the query axis even when `Q = 1`. It rejects masks with separate biases per head.
 
+Both LLaMA attention layouts check the raw key and value buffers before
+slicing the occupied prefix or applying storage quantization. Each pair
+must have matching shapes `(B, num_key_value_heads, past_length, head_dim)`,
+with the same batch size as the hidden states. For grouped-query attention,
+supply one entry per KV head. Empty HF slots are allowed. Allocated tensors
+still have to match when the occupied length is zero. The full model checks
+the supplied pairs for all active layers before the first cache update.
+
 LLaMA attention keeps persistent KV-cache storage in the `new_k`/`new_v`
 quantization domains for prefill outputs, decode inputs, and both delta and full
 cache outputs. Attention converts past and current KV tensors independently to

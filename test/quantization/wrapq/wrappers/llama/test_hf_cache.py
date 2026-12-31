@@ -97,7 +97,92 @@ class TestLlamaHFCache(unittest.TestCase):
             return cache
         storage = attention._get_layer_kv_from_cache(cache)
         assert storage is not None
-        return storage
+        length = int(cache.get_seq_length(attention.layer_idx))
+        return tuple(tensor[..., :length, :] for tensor in storage)
+
+    def test_rejects_invalid_past_geometry_in_both_layouts(self):
+        valid = torch.ones(1, 1, 2, 4)
+        for profile in ("npu_export", "reference_eval"):
+            attention, _ = self._attention(profile=profile)
+            args = self._inputs(attention, 2, 1)
+            for issue, pair in (
+                ("rank", (valid[0], valid[0])),
+                ("empty vector", (torch.empty(0), torch.empty(0))),
+                ("batch", (valid.repeat(2, 1, 1, 1),) * 2),
+                ("heads", (valid.repeat(1, 2, 1, 1),) * 2),
+                ("head_dim", (valid[..., :2],) * 2),
+                ("length", (valid, valid[:, :, :1])),
+                ("missing value", (valid, None)),
+                ("extra tensor", (valid, valid, valid)),
+            ):
+                with self.subTest(profile=profile, issue=issue):
+                    with self.assertRaisesRegex(ValueError, "Llama cache"):
+                        attention(*args, past_key_value=pair, use_cache=False)
+
+    def test_checks_raw_hf_buffers_even_with_zero_occupied_length(self):
+        attention, config = self._attention()
+        for kind in ("dynamic", "static"):
+            for heads in (1, 2):
+                with self.subTest(kind=kind, heads=heads):
+                    cache = self._empty_cache(kind, config)
+                    empty = torch.empty(1, heads, 0, 4)
+                    cache.update(
+                        empty,
+                        empty,
+                        1,
+                        cache_kwargs={"cache_position": torch.arange(0)},
+                    )
+                    args = self._inputs(attention, 0, 1)
+                    if heads == 1:
+                        attention(*args, past_key_value=cache, use_cache=False)
+                    else:
+                        with self.assertRaisesRegex(ValueError, "Llama cache"):
+                            attention(*args, past_key_value=cache, use_cache=False)
+
+    def test_early_initialized_cache_accepts_first_write(self):
+        from transformers.cache_utils import Cache, DynamicLayer
+
+        attention, config = self._attention()
+        args = self._inputs(attention, 0, 1)
+        expected = attention(*args, use_cache=True, cache_output_mode="delta")
+        for cache in (
+            self._empty_cache("dynamic", config),
+            self._empty_cache("static", config),
+            Cache(layers=[DynamicLayer(), DynamicLayer()]),
+        ):
+            with self.subTest(kind=type(cache).__name__):
+                cache.early_initialization(1, 1, 4, torch.float32, torch.device("cpu"))
+                actual = attention(
+                    *args,
+                    past_key_value=cache,
+                    use_cache=True,
+                    cache_position=torch.tensor([0]),
+                    cache_output_mode="delta",
+                )
+                torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+                torch.testing.assert_close(
+                    self._storage(attention, cache), expected[2], atol=0, rtol=0
+                )
+
+    def test_rejects_unpaired_value_before_slicing_dynamic_cache(self):
+        attention, config = self._attention()
+        # DynamicCache reports the key length. Slicing first hides the extra value.
+        for length in (0, 2):
+            with self.subTest(length=length):
+                cache = self._empty_cache("dynamic", config)
+                key = torch.ones(1, 1, length, 4)
+                value = -torch.ones(1, 1, length + 1, 4)
+                cache.update(key, value, 1)
+                with self.assertRaisesRegex(ValueError, "Llama cache"):
+                    attention(
+                        *self._inputs(attention, length, 1),
+                        past_key_value=cache,
+                        use_cache=True,
+                    )
+                layer = cache.layers[1]
+                torch.testing.assert_close(
+                    (layer.keys, layer.values), (key, value), atol=0, rtol=0
+                )
 
     def test_tuple_dynamic_static_storage_survives_two_decodes(self):
         for profile in ("npu_export", "reference_eval"):
@@ -223,7 +308,7 @@ class TestLlamaHFCache(unittest.TestCase):
                     cache.update(
                         *raw, 1, cache_kwargs={"cache_position": torch.arange(3)}
                     )
-                normalized = attention._normalize_past_key_value(cache)
+                normalized = attention._normalize_past_key_value(cache, batch_size=1)
                 self.assertIsNotNone(normalized)
                 assert normalized is not None
                 for actual, expected in zip(normalized, raw):
@@ -231,8 +316,7 @@ class TestLlamaHFCache(unittest.TestCase):
                 for actual, expected in zip(self._storage(attention, cache), raw):
                     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
-    def test_full_model_decode_adapter_returns_delta_and_preserves_hf_cache(self):
-        from tico.quantization.wrapq.utils.static_export import prepared_static_export
+    def _full_model(self):
         from tico.quantization.wrapq.wrappers.llama.quant_model_for_causal_lm import (
             QuantLlamaForCausalLM,
         )
@@ -247,6 +331,45 @@ class TestLlamaHFCache(unittest.TestCase):
         with torch.no_grad():
             model(input_ids=torch.tensor([[1, 2, 3]]), use_cache=True)
         model.freeze_qparams()
+        return model, config
+
+    def test_full_model_rejects_bad_second_layer_before_updating_first(self):
+        model, config = self._full_model()
+        valid = torch.ones(1, 1, 2, 4)
+        extra = torch.ones(1, 2, 2, 4)
+        for kind in ("tuple", "dynamic", "static"):
+            with self.subTest(kind=kind):
+                cache: Any = ((valid, -valid), (extra, -extra))
+                if kind != "tuple":
+                    cache = self._empty_cache(kind, config)
+                    for idx, key in enumerate((valid, extra)):
+                        cache.update(
+                            key,
+                            -key,
+                            idx,
+                            cache_kwargs={"cache_position": torch.arange(2)},
+                        )
+                with self.assertRaisesRegex(ValueError, "Llama cache"):
+                    model(
+                        input_ids=torch.tensor([[3]]),
+                        past_key_values=cache,
+                        use_cache=True,
+                    )
+                if kind != "tuple":
+                    self.assertEqual(int(cache.get_seq_length(0)), 2)
+
+        # Legacy conversion can silently skip an incomplete pair.
+        with self.assertRaisesRegex(ValueError, "Llama cache"):
+            model(
+                input_ids=torch.tensor([[3]]),
+                past_key_values=((valid, -valid), (valid, None)),
+                use_cache=True,
+            )
+
+    def test_full_model_decode_adapter_returns_delta_and_preserves_hf_cache(self):
+        from tico.quantization.wrapq.utils.static_export import prepared_static_export
+
+        model, config = self._full_model()
         adapter = model.as_export_module("decode")
         text_model: Any = model.model.wrapped
         for kind in ("tuple", "dynamic", "static"):

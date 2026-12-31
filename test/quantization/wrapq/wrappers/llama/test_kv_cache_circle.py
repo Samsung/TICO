@@ -64,7 +64,7 @@ class TestLlamaKVCacheCircle(unittest.TestCase):
             config=tico.CompileConfigV1(circle_optimize=optimize),
         )
         document = CircleDocument.from_bytes(converted.circle_binary)
-        document.verify()
+        self.assertTrue(document.verify().ok)
         return CircleReferenceRuntime(document)
 
     def _exercise_domains(self, dtype: DType, *, equal: bool = False) -> None:
@@ -108,6 +108,10 @@ class TestLlamaKVCacheCircle(unittest.TestCase):
                         past,
                     )
                     decode = self._convert(decode_module, args, optimize=optimize)
+                    for tensor in decode.input_tensors[-2:]:
+                        self.assertEqual(tuple(tensor.shape), (1, 1, length, 4))
+                    for tensor in decode.output_tensors[-2:]:
+                        self.assertEqual(tuple(tensor.shape), (1, 1, 1, 4))
                     if step == 0 and not equal:
                         assert_llama_decode_topology(self, decode, self.domains)
                     assert_value_preserving_qparams(self, decode.program)
@@ -132,6 +136,15 @@ class TestLlamaKVCacheCircle(unittest.TestCase):
                         torch.cat((previous, torch.from_numpy(delta.copy())), dim=2)
                         for previous, delta in zip(past, outputs[-2:])
                     )
+
+    def test_decode_export_rejects_surplus_kv_heads(self) -> None:
+        attention, _ = make_llama_attention(DType.uint(8))
+        decode = attention.as_export_module("decode", require_npu_profile=True)
+        # Query heads outnumber KV heads in this grouped-query fixture.
+        past = torch.ones(1, 2, 2, 4)
+        args = (hidden(1), rope(1), mask(1, 3), (past, -past))
+        with self.assertRaisesRegex(ValueError, "Llama cache"):
+            tico.convert(decode.eval(), args, strict=False)
 
     def test_noninteger_domains_expose_double_rounding(self) -> None:
         self.attention, self.domains = make_llama_attention(DType.uint(8))

@@ -456,7 +456,7 @@ class TestQuantLlamaAttention(unittest.TestCase):
         current_k = torch.tensor([0.105, -0.105, 0.34, -0.34]).reshape(1, 1, 4)
         current_v = -current_k
 
-        storage_past = qattn._normalize_past_key_value((past_k, past_v))
+        storage_past = qattn._normalize_past_key_value((past_k, past_v), batch_size=1)
         assert storage_past is not None
         past_k_i, past_v_i = qattn._get_past_kv_head(
             past_key_value=storage_past,
@@ -551,7 +551,7 @@ class TestQuantLlamaAttention(unittest.TestCase):
         attention = QuantLlamaAttention(self.fp_attn, layer_idx=0)
         attention.enable_calibration()
         past = self._rand_past(1, 2)
-        normalized = attention._normalize_past_key_value(past)
+        normalized = attention._normalize_past_key_value(past, batch_size=1)
         assert normalized is not None
         for actual, original in zip(normalized, past):
             self.assertIs(actual, original)
