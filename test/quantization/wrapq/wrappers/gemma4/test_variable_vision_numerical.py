@@ -370,6 +370,36 @@ class TestVariableVisionNumerical(unittest.TestCase):
             vision_patch_embed_weight=affine(DType.uint(4)),
         )
 
+    @torch.no_grad()
+    def test_lm_head_state_dict_roundtrip(self):
+        qcfg = self._w4a16()
+        sample = _sample(((2, 4),))
+        source = prepare(copy.deepcopy(self.fp), qcfg).eval()
+        source(**sample, use_cache=False)
+        source = convert(source)
+        head = source.wrapped.get_output_embeddings()
+        embedding = source.wrapped.get_input_embeddings()
+        self.assertIs(head.weight, embedding.weight)
+
+        for independent in (False, True):
+            with self.subTest(independent=independent):
+                if independent:
+                    # Mimic the separate parameter installed by lm_head_gptq.
+                    head.weight = torch.nn.Parameter(-head.weight, requires_grad=False)
+                restored = prepare(copy.deepcopy(self.fp), qcfg).eval()
+                restored.load_state_dict(source.state_dict())
+                table = restored.wrapped.get_input_embeddings().weight
+                projection = restored.wrapped.get_output_embeddings().weight
+                self.assertEqual(projection is not table, independent)
+                self.assertTrue(torch.equal(table, embedding.weight))
+                self.assertTrue(torch.equal(projection, head.weight))
+                self.assertTrue(
+                    torch.equal(
+                        restored(**sample, use_cache=False).logits,
+                        source(**sample, use_cache=False).logits,
+                    )
+                )
+
     def test_w4a16_multi_geometry_calibration_checkpoint_and_generation(self):
         qcfg = self._w4a16()
         prepared = prepare(copy.deepcopy(self.fp), qcfg)

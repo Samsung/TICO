@@ -23,6 +23,7 @@ from torch import nn
 
 from tico.quantization.config.ptq import PTQConfig
 from tico.quantization.wrapq.mode import Mode
+from tico.quantization.wrapq.observers.affine_base import AffineObserverBase
 from tico.quantization.wrapq.observers.base import ObserverBase
 from tico.quantization.wrapq.wrappers.quant_module_base import (
     QuantModuleBase,
@@ -33,6 +34,9 @@ from tico.quantization.wrapq.wrappers.quant_module_base import (
 
 class QuantEmbeddingBase(QuantModuleBase):
     """Observe and quantize the table that a native embedding lookup consumes."""
+
+    # Only opt in for eager inference. Export keeps the full weight site.
+    eager_embedding_rows: bool = False
 
     def __init__(
         self,
@@ -151,6 +155,34 @@ class QuantEmbeddingBase(QuantModuleBase):
                     # Renormalizing after fake quantization leaves its grid.
                     max_norm = None
                 # A bypassed table retains native access-only mutation.
+            if (
+                self.eager_embedding_rows
+                and not self.training
+                and not torch.is_grad_enabled()
+                and not torch.compiler.is_compiling()
+                and self.module.max_norm is None
+                and isinstance(observer, AffineObserverBase)
+                and observer.fake_quant_enabled
+                and observer.channel_axis == 0
+            ):
+                # For a row-wise grid, gather commutes with fake quantization.
+                # Avoid a full dequantized copy of a multi-GiB vocabulary.
+                state = observer.require_frozen()
+                observer.validate_execution(weight.device)
+                scale, zero = state.scale, state.zero_point
+                if scale is None or zero is None or scale.numel() != weight.size(0):
+                    raise ValueError("Embedding rows require a matching frozen grid")
+                ids = input_ids.reshape(-1)
+                rows = F.embedding(ids, weight, self.module.padding_idx)
+                result = torch.fake_quantize_per_channel_affine(
+                    rows,
+                    scale.to(weight.device).index_select(0, ids),
+                    zero.to(weight.device, dtype=torch.int).index_select(0, ids),
+                    0,
+                    observer.dtype.qmin,
+                    observer.dtype.qmax,
+                )
+                return result.reshape(*input_ids.shape, weight.size(1))
             weight = observer.fake_quant(weight)
         elif self._mode is Mode.CALIB and max_norm is not None:
             # Observe before native lookup mutates accessed rows. A full table

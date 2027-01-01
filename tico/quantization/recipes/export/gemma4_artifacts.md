@@ -253,6 +253,12 @@ prepared model/configuration before loading a state dict so shared source
 bindings are rebuilt. A successful `restored.load_state_dict(...)` restores
 quantized mode directly; no recalculation or second freeze is needed. Recipe
 whole-module loads validate the same frozen contract before inference/export.
+
+Gemma4 conditional generation records an independent `lm_head` in its state
+dict so loading separates it from the input embedding before copying weights.
+For older state dicts without this flag, the prepared model must already match
+the saved weight sharing.
+
 Legacy cache-only version 2 state cannot restore non-cache grids exactly and
 is rejected even with `strict=False`, as are old three-domain state dicts and
 serialized module checkpoints. Reprepare the original floating-point

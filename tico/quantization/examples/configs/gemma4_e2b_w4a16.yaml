@@ -1,0 +1,76 @@
+model:
+  family: gemma4
+  name_or_path: google/gemma-4-E2B-it
+  trust_remote_code: false
+
+runtime:
+  device: cuda:0
+  dtype: float32
+  seed: 42
+  show_progress: true
+
+calibration:
+  text_format: chat_prefix
+  datasets:
+    - {dataset: vqav2, split: train, n_samples: 128}
+    - {dataset: wikitext2, split: train, n_samples: 128}
+    - {dataset: mmlu, split: auxiliary_train, n_samples: 64}
+  seq_len: 2048
+  gptq_prefill_only: true
+  decode_steps: 8
+
+model_args:
+  vision:
+    validate_static_layout: false
+
+pipeline:
+  - name: gptq
+    weight_bits: 4
+    perchannel: true
+    groupsize: -1
+    actorder: true
+    percdamp: 0.1
+    mse: mse_for_gptq
+    move_cache_to_cpu: true
+    quantize_lm_head: false
+  - name: ptq
+    enabled: true
+    activation: int16
+    weight: uint4
+    linear_weight: uint4
+    embedding_weight: &table
+      kind: affine
+      dtype: uint4
+      observer: mse
+      num_grid: 16
+      num_zp_grid: 9
+      max_alternating_iters: 1
+      search_chunk_size: 33554432
+    lm_head_weight: *table
+    vision_patch_embed_weight: uint4
+    norm_weight: int16
+    raw_overrides:
+      model.vision_tower.patch_embedder.position_embedding_table:
+        kind: affine
+        dtype: uint4
+        qscheme: per_tensor_asymm
+    strict_wrap: true
+    reuse_gptq_qparams: true
+    print_model: false
+    print_overrides: false
+    eager_embedding_rows: true
+  - name: lm_head_gptq
+    # Prefix counts in the same order as calibration.datasets.
+    samples: [2, 6, 0]
+    rows_per_chunk: 32768
+    percdamp: 0.1
+    actorder: false
+    mse: mse
+
+evaluation:
+  enabled: false
+
+export:
+  enabled: true
+  artifacts: [ptq_checkpoint]
+  output_dir: ./out/gemma4_e2b_w4a16/quantize
