@@ -25,14 +25,16 @@ from dataclasses import dataclass, replace
 import torch
 from torch import nn
 
+from tico.quantization.algorithm.adaround._weight_utils import (
+    _broadcast_qparams,
+    _observer_attribute_names,
+    _replace_observer_attributes,
+)
 from tico.quantization.algorithm.adaround.global_refinement import (
     _absolute_tensor_histogram,
-    _broadcast_qparams,
     _effective_hard_codes,
     _module_device,
-    _observer_attribute_names,
     _output_loss,
-    _replace_observer_attributes,
     _RequiresGradState,
     _TeacherOutputCache,
     _validate_batch_one,

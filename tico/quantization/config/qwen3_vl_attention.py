@@ -13,19 +13,19 @@
 # limitations under the License.
 
 from dataclasses import dataclass, fields, replace
-from typing import Any, cast, Literal, Mapping, Optional
+from typing import Literal, Optional
 
+from tico.quantization.config.execution_profile import (
+    DEFAULT_EXECUTION_PROFILE,
+    ExecutionProfile,
+    normalize_execution_profile as normalize_execution_profile,
+    resolve_attention_profile,
+    SUPPORTED_EXECUTION_PROFILES as SUPPORTED_EXECUTION_PROFILES,
+)
 from tico.quantization.config.ptq import PTQConfig
 
-ExecutionProfile = Literal["reference_eval", "npu_export"]
 ScaleFusion = Literal["none", "k_norm"]
 AttentionLayout = Literal["batched", "unrolled"]
-
-DEFAULT_EXECUTION_PROFILE: ExecutionProfile = "npu_export"
-SUPPORTED_EXECUTION_PROFILES: tuple[ExecutionProfile, ...] = (
-    "reference_eval",
-    "npu_export",
-)
 
 
 @dataclass(frozen=True)
@@ -63,43 +63,6 @@ _PRESETS: dict[ExecutionProfile, Qwen3VLTextAttentionOptions] = {
         layout="unrolled",
     ),
 }
-
-
-def normalize_execution_profile(
-    profile: Any,
-    *,
-    context: str = "profile",
-) -> ExecutionProfile:
-    """
-    Validate and return an execution profile string.
-
-    Parameters
-    ----------
-    profile : Any
-        User-provided profile value.
-    context : str
-        Human-readable location used in error messages.
-
-    Returns
-    -------
-    ExecutionProfile
-        Validated profile value.
-
-    Raises
-    ------
-    TypeError
-        If the profile value is not a string.
-    ValueError
-        If the profile string is not supported.
-    """
-    if not isinstance(profile, str):
-        raise TypeError(f"{context} must be a string, got {type(profile).__name__}.")
-    if profile not in SUPPORTED_EXECUTION_PROFILES:
-        raise ValueError(
-            f"Unsupported execution profile at {context}: {profile!r}. "
-            f"Supported profiles: {list(SUPPORTED_EXECUTION_PROFILES)}."
-        )
-    return cast(ExecutionProfile, profile)
 
 
 def get_qwen3_vl_text_attention_options(
@@ -146,27 +109,7 @@ def get_qwen3_vl_text_attention_options(
     if qcfg is None:
         return _PRESETS[DEFAULT_EXECUTION_PROFILE]
 
-    root_profile = normalize_execution_profile(
-        qcfg.get_model_arg("profile", DEFAULT_EXECUTION_PROFILE),
-        context="PTQConfig.model_args['profile']",
-    )
-
-    raw_attention = qcfg.get_model_arg("attention", {})
-    if raw_attention is None:
-        raw_attention = {}
-    if isinstance(raw_attention, str):
-        raw_attention = {"profile": raw_attention}
-    if not isinstance(raw_attention, Mapping):
-        raise TypeError(
-            "PTQConfig.model_args['attention'] must be a mapping, a string, or None."
-        )
-
-    raw = dict(raw_attention)
-    profile = normalize_execution_profile(
-        raw.pop("profile", root_profile),
-        context="PTQConfig.model_args['attention']['profile']",
-    )
-
+    profile, raw = resolve_attention_profile(qcfg)
     valid_keys = {field.name for field in fields(Qwen3VLTextAttentionOptions)}
     unknown_keys = sorted(set(raw) - valid_keys)
     if unknown_keys:

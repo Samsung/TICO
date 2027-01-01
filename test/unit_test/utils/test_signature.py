@@ -44,14 +44,16 @@ class SimpleModule(torch.nn.Module):
 
 
 class UtilsSignatureTest(unittest.TestCase):
-    def setUp(self):
-        m = SimpleModule()
-        self.torch_model = m
-        self.circle_model = tico.convert(m.eval(), *m.get_example_inputs())
-        return
+    circle_binary: bytes
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        model = SimpleModule().eval()
+        args, kwargs = model.get_example_inputs()
+        cls.circle_binary = tico.convert(model, args, kwargs).circle_binary
 
     def test_bind_check_success(self):
-        spec = ModelInputSpec(self.circle_model.circle_binary)
+        spec = ModelInputSpec(self.circle_binary)
         args = (torch.randn(2, 3, dtype=torch.float32),)
         kwargs = {
             "lin": torch.randn(2, 2, dtype=torch.float32),
@@ -65,7 +67,7 @@ class UtilsSignatureTest(unittest.TestCase):
         assert inputs[2].dtype == torch.float32
 
     def test_bind_type_check_fail(self):
-        spec = ModelInputSpec(self.circle_model.circle_binary)
+        spec = ModelInputSpec(self.circle_binary)
         args = (
             torch.randint(low=0, high=1000, size=(2, 3), dtype=torch.int64),
         )  # dtype mismatch
@@ -79,7 +81,7 @@ class UtilsSignatureTest(unittest.TestCase):
             spec.bind(args, kwargs, check=True)
 
     def test_bind_shape_check_fail(self):
-        spec = ModelInputSpec(self.circle_model.circle_binary)
+        spec = ModelInputSpec(self.circle_binary)
         args = (torch.randn(2, 3, dtype=torch.float32),)
         kwargs = {
             "lin": torch.randn(20, 20, dtype=torch.float32),
@@ -89,7 +91,7 @@ class UtilsSignatureTest(unittest.TestCase):
             spec.bind(args, kwargs, check=True)
 
     def test_bind_missing_arg_fail(self):
-        spec = ModelInputSpec(self.circle_model.circle_binary)
+        spec = ModelInputSpec(self.circle_binary)
         args = (torch.randn(2, 3),)
         kwargs = {
             "x1": torch.randn(2, 3),
@@ -98,7 +100,7 @@ class UtilsSignatureTest(unittest.TestCase):
             spec.bind(args, kwargs, check=True)
 
     def test_bind_too_many_positional_fail(self):
-        spec = ModelInputSpec(self.circle_model.circle_binary)
+        spec = ModelInputSpec(self.circle_binary)
         args = (
             torch.randn(2, 3),
             torch.randn(2, 3),
@@ -109,7 +111,7 @@ class UtilsSignatureTest(unittest.TestCase):
             spec.bind(args, {}, check=True)
 
     def test_bind_multiple_values_fail(self):
-        spec = ModelInputSpec(self.circle_model.circle_binary)
+        spec = ModelInputSpec(self.circle_binary)
         args = (
             torch.randn(2, 3, dtype=torch.float32),  # x0
             torch.randn(2, 3, dtype=torch.float32),  # x1
@@ -122,7 +124,7 @@ class UtilsSignatureTest(unittest.TestCase):
             spec.bind(args, kwargs, check=True)
 
     def test_bind_tuple(self):
-        spec = ModelInputSpec(self.circle_model.circle_binary)
+        spec = ModelInputSpec(self.circle_binary)
         x0 = torch.arange(6, dtype=torch.float32).reshape(2, 3)
         x1 = torch.arange(10, 16, dtype=torch.float32).reshape(2, 3)
         lin = torch.arange(20, 24, dtype=torch.float32).reshape(2, 2)
@@ -140,7 +142,7 @@ class UtilsSignatureTest(unittest.TestCase):
                 self.assertTrue(torch.equal(bound, leaf), "Flattened leaf value/order")
 
     def test_bind_multi_level_tuple(self):
-        spec = ModelInputSpec(self.circle_model.circle_binary)
+        spec = ModelInputSpec(self.circle_binary)
         x0 = torch.arange(6, dtype=torch.float32).reshape(2, 3)
         x1 = torch.arange(10, 16, dtype=torch.float32).reshape(2, 3)
         lin = torch.arange(20, 24, dtype=torch.float32).reshape(2, 2)
@@ -158,7 +160,7 @@ class UtilsSignatureTest(unittest.TestCase):
                 self.assertTrue(torch.equal(bound, leaf), "Flattened leaf value/order")
 
     def test_bind_input_num_mismatch(self):
-        spec = ModelInputSpec(self.circle_model.circle_binary)
+        spec = ModelInputSpec(self.circle_binary)
         args = (torch.randn(2, 3, dtype=torch.float32),)
         kwargs = {
             "lin": torch.randn(2, 2, dtype=torch.float32),

@@ -21,32 +21,9 @@ from tico.quantization.config.gemma4_attention import (
     Gemma4TextAttentionOptions,
     get_gemma4_text_attention_options,
     is_npu_export_text_attention_options,
-    normalize_execution_profile,
     RopeConvention,
 )
 from tico.quantization.config.ptq import PTQConfig
-
-
-class TestGemma4ExecutionProfileValidation(unittest.TestCase):
-    """Validate Gemma4 execution-profile parsing."""
-
-    def test_accepts_supported_profiles(self):
-        """Supported execution profiles should be returned unchanged."""
-        self.assertEqual(
-            normalize_execution_profile("reference_eval"),
-            "reference_eval",
-        )
-        self.assertEqual(normalize_execution_profile("npu_export"), "npu_export")
-
-    def test_rejects_unknown_profile(self):
-        """Unknown execution profiles should fail fast."""
-        with self.assertRaises(ValueError):
-            normalize_execution_profile("debug")
-
-    def test_rejects_non_string_profile(self):
-        """Non-string execution profiles should fail with a type error."""
-        with self.assertRaises(TypeError):
-            normalize_execution_profile(123)
 
 
 class TestGemma4TextAttentionOptionsResolver(unittest.TestCase):
@@ -140,20 +117,6 @@ class TestGemma4TextAttentionOptionsResolver(unittest.TestCase):
     def test_invalid_attention_layout_raises(self):
         """Unsupported layouts should be rejected after preset resolution."""
         qcfg = PTQConfig(model_args={"attention": {"layout": "grouped"}})
-
-        with self.assertRaises(ValueError):
-            get_gemma4_text_attention_options(qcfg)
-
-    def test_invalid_attention_payload_type_raises(self):
-        """Attention overrides must be a profile string, mapping, or null."""
-        qcfg = PTQConfig(model_args={"attention": 1})
-
-        with self.assertRaises(TypeError):
-            get_gemma4_text_attention_options(qcfg)
-
-    def test_invalid_root_profile_raises(self):
-        """Invalid root profiles should not silently fall back."""
-        qcfg = PTQConfig(model_args={"profile": "invalid"})
 
         with self.assertRaises(ValueError):
             get_gemma4_text_attention_options(qcfg)

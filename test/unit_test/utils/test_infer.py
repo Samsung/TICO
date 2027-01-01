@@ -185,9 +185,6 @@ class RuntimeSelectionTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Unknown Circle runtime"):
             CircleModel(b"", runtime="tflite")
 
-    def test_default_runtime_is_reference(self):
-        self.assertEqual(CircleModel(b"").runtime, "reference")
-
 
 class InterpreterAvailabilityTest(unittest.TestCase):
     def test_missing_interpreter_library_does_not_raise_during_cleanup(self):

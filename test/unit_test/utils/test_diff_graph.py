@@ -23,52 +23,6 @@ from torch.export import export
 class TestDiffGraph(unittest.TestCase):
     """Test cases for tico.utils.diff_graph module"""
 
-    def setUp(self):
-        """Set up test fixtures"""
-
-        # Create first test model and graph
-        class TestModule1(nn.Module):
-            def __init__(self):
-                super().__init__()
-                self.l1 = nn.Linear(10, 5)
-                self.relu = nn.ReLU()
-                self.l2 = nn.Linear(5, 1)
-
-            def forward(self, x):
-                x = self.l1(x)
-                x = self.relu(x)
-                x = self.l2(x)
-                return x
-
-        # Create a second, slightly different test model and graph
-        class TestModule2(nn.Module):  # Different class name for clarity
-            def __init__(self):
-                super().__init__()
-                self.l1 = nn.Linear(10, 5)  # Same layer
-                self.relu = nn.ReLU()
-                # Add an extra layer to make the graph different
-                self.extra_linear = nn.Linear(5, 5)
-                self.l2 = nn.Linear(5, 1)
-
-            def forward(self, x):
-                x = self.l1(x)
-                x = self.relu(x)
-                x = self.extra_linear(x)  # Extra operation
-                x = self.l2(x)
-                return x
-
-        self.sample_model1 = TestModule1()
-        self.sample_model2 = TestModule2()
-        self.sample_input = torch.randn(2, 10)
-
-        # Create exported programs for testing
-        self.exported_program1 = export(self.sample_model1, (self.sample_input,))
-        self.exported_program2 = export(self.sample_model2, (self.sample_input,))
-
-        # Create test graphs from different programs
-        self.graph1 = self.exported_program1.graph_module.graph
-        self.graph2 = self.exported_program2.graph_module.graph
-
     def test_strdiff_with_identical_strings(self):
         """Test strdiff function with identical strings"""
         str1 = "line1\nline2\nline3\n"
@@ -134,42 +88,37 @@ class TestDiffGraph(unittest.TestCase):
         self.assertEqual(result, "should_be_called")
 
     def test_get_const_size_with_simple_model(self):
-        """Test get_const_size function with simple model"""
-        const_size = diff_graph.get_const_size(self.exported_program1)
+        """Count the weight matrix and bias of a linear layer."""
+        model = nn.Linear(3, 2, dtype=torch.float32)
+        ep = export(model, (torch.zeros(1, 3, dtype=torch.float32),))
 
-        # Should return a non-negative integer
-        self.assertIsInstance(const_size, int)
-        self.assertGreaterEqual(const_size, 0)
+        size = diff_graph.get_const_size(ep)
+        self.assertIsInstance(size, int)
+        self.assertEqual(size, (3 * 2 + 2) * 4)
 
     def test_get_const_size_with_model_having_state_dict(self):
-        """Test get_const_size function with model having state_dict"""
-        # Create a model with more complex state_dict
-        complex_model = nn.Sequential(
-            nn.Linear(10, 20), nn.BatchNorm1d(20), nn.ReLU(), nn.Linear(20, 5)
-        )
+        """Include running statistics and the int64 batch counter."""
+        model = nn.BatchNorm1d(2, dtype=torch.float32)
+        ep = export(model, (torch.zeros(2, 2, dtype=torch.float32),))
 
-        sample_input = torch.randn(4, 10)
-        exported_program = export(complex_model, (sample_input,))
-
-        const_size = diff_graph.get_const_size(exported_program)
-
-        # Should return a positive integer for models with parameters
-        self.assertIsInstance(const_size, int)
-        self.assertGreater(const_size, 0)
+        # Two parameters and two running statistics, each with two channels.
+        size = diff_graph.get_const_size(ep)
+        self.assertIsInstance(size, int)
+        self.assertEqual(size, 4 * 2 * 4 + 8)
 
     def test_get_const_size_with_scalar_tensors(self):
-        """Test get_const_size function handling scalar tensors"""
-        # Create a model with scalar constants
-        model_with_scalar = nn.Sequential(nn.Linear(10, 5), nn.ReLU())
+        """Count both a scalar buffer and a lifted tensor constant."""
 
-        # Add a scalar constant to the model
-        model_with_scalar.register_buffer("scalar_const", torch.tensor(1.0))
+        class Affine(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.register_buffer("scale", torch.tensor(2.0, dtype=torch.float32))
 
-        sample_input = torch.randn(2, 10)
-        exported_program = export(model_with_scalar, (sample_input,))
+            def forward(self, x):
+                return x * self.scale + torch.tensor([1.0, 2.0], dtype=torch.float32)
 
-        const_size = diff_graph.get_const_size(exported_program)
+        ep = export(Affine(), (torch.zeros(2, dtype=torch.float32),))
 
-        # Should handle scalar tensors correctly
-        self.assertIsInstance(const_size, int)
-        self.assertGreaterEqual(const_size, 0)
+        size = diff_graph.get_const_size(ep)
+        self.assertIsInstance(size, int)
+        self.assertEqual(size, 4 + 2 * 4)

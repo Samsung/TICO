@@ -25,7 +25,6 @@ from tico.circle.builder import CircleBuilder
 from tico.circle.document import CircleDocument
 from tico.circle.errors import CircleRewriteError
 from tico.circle.graph import as_indices, as_list
-from tico.circle.passes.base import CirclePass, CirclePassContext, CirclePassResult
 from tico.circle.passes.optimization._utils import (
     AppendedObjectCheckpoint,
     contract_is_fully_static,
@@ -942,7 +941,7 @@ class _CommuteReshapeThroughMeanRule(_ViewRule):
         )
 
 
-class SimplifyViewOpsPass(CirclePass):
+class SimplifyViewOpsPass(CircleRulePass):
     """Simplify identity, chained, and movable RESHAPE and TRANSPOSE operations."""
 
     def __init__(
@@ -957,9 +956,6 @@ class SimplifyViewOpsPass(CirclePass):
     ) -> None:
         """Create view rules with schema or test enum mappings."""
 
-        self.maximum_rewrites = int(maximum_rewrites)
-        if self.maximum_rewrites <= 0:
-            raise ValueError("maximum_rewrites must be positive.")
         self.codec = codec or TensorValueCodec()
         self.schema = OptimizationSchemaResolver(
             builtin_codes=builtin_codes,
@@ -967,28 +963,19 @@ class SimplifyViewOpsPass(CirclePass):
             tensor_types=tensor_types,
             object_factory=object_factory,
         )
-        self.rules = (
-            _RemoveIdentityReshapeRule(self.schema, self.codec),
-            _ComposeReshapeChainRule(self.schema, self.codec),
-            _RemoveIdentityTransposeRule(self.schema, self.codec),
-            _BypassMemoryOrderTransposeRule(self.schema, self.codec),
-            _RemoveInverseTransposePairRule(self.schema, self.codec),
-            _ComposeTransposeChainRule(self.schema, self.codec),
-            _CommuteReshapeThroughElementwiseRule(self.schema, self.codec),
-            _CommuteReshapeThroughMeanRule(self.schema, self.codec),
+        super().__init__(
+            [
+                _RemoveIdentityReshapeRule(self.schema, self.codec),
+                _ComposeReshapeChainRule(self.schema, self.codec),
+                _RemoveIdentityTransposeRule(self.schema, self.codec),
+                _BypassMemoryOrderTransposeRule(self.schema, self.codec),
+                _RemoveInverseTransposePairRule(self.schema, self.codec),
+                _ComposeTransposeChainRule(self.schema, self.codec),
+                _CommuteReshapeThroughElementwiseRule(self.schema, self.codec),
+                _CommuteReshapeThroughMeanRule(self.schema, self.codec),
+            ],
+            maximum_rewrites=maximum_rewrites,
         )
-
-    def run(
-        self,
-        document: CircleDocument,
-        context: CirclePassContext,
-    ) -> CirclePassResult:
-        """Rewire supported view patterns without performing dead-code cleanup."""
-
-        return CircleRulePass(
-            self.rules,
-            maximum_rewrites=self.maximum_rewrites,
-        ).run(document, context)
 
 
 def _reshape_target(
