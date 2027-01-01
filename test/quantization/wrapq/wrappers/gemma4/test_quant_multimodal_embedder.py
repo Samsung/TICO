@@ -25,6 +25,8 @@ from tico.quantization.wrapq.wrappers.gemma4.quant_multimodal_embedder import (
 )
 from tico.quantization.wrapq.wrappers.ptq_wrapper import PTQWrapper
 
+from test.support.quantization.gemma4 import make_text_config, make_vision_config
+
 _SKIP_MSG = "required transformers Gemma4 modules are not installed"
 
 
@@ -39,75 +41,12 @@ def _has_gemma4() -> bool:
     return True
 
 
-def _make_vision_config(**overrides):
-    """Create a tiny Gemma4 vision config for synthetic tests."""
-    from transformers.models.gemma4.configuration_gemma4 import Gemma4VisionConfig
-
-    kwargs = dict(
-        hidden_size=32,
-        intermediate_size=64,
-        num_hidden_layers=1,
-        num_attention_heads=4,
-        num_key_value_heads=2,
-        head_dim=8,
-        patch_size=4,
-        position_embedding_size=8,
-        pooling_kernel_size=2,
-        attention_dropout=0.0,
-        max_position_embeddings=128,
-        rms_norm_eps=1e-6,
-        use_clipped_linears=False,
-        rope_parameters={"rope_type": "default", "rope_theta": 100.0},
-        standardize=True,
-    )
-    kwargs.update(overrides)
-    cfg = Gemma4VisionConfig.from_dict(kwargs)
-    if hasattr(cfg, "_attn_implementation"):
-        cfg._attn_implementation = "eager"
-    else:
-        setattr(cfg, "_attn_implementation", "eager")
-    return cfg
-
-
-def _make_text_config(**overrides):
-    """Create a tiny Gemma4 text config for synthetic tests."""
-    from transformers.models.gemma4.configuration_gemma4 import Gemma4TextConfig
-
-    kwargs = dict(
-        vocab_size=256,
-        hidden_size=64,
-        intermediate_size=128,
-        num_hidden_layers=1,
-        num_attention_heads=2,
-        num_key_value_heads=2,
-        num_global_key_value_heads=2,
-        head_dim=32,
-        global_head_dim=32,
-        max_position_embeddings=128,
-        layer_types=["full_attention"],
-        rope_parameters={
-            "full_attention": {"rope_type": "default", "rope_theta": 10000.0}
-        },
-        attention_bias=False,
-        attention_dropout=0.0,
-        use_cache=False,
-        enable_moe_block=False,
-    )
-    kwargs.update(overrides)
-    cfg = Gemma4TextConfig.from_dict(kwargs)
-    if hasattr(cfg, "_attn_implementation"):
-        cfg._attn_implementation = "eager"
-    else:
-        setattr(cfg, "_attn_implementation", "eager")
-    return cfg
-
-
 def _make_multimodal_embedder(vision_cfg=None, text_cfg=None):
     """Create a tiny Gemma4MultimodalEmbedder for testing."""
     from transformers.models.gemma4.modeling_gemma4 import Gemma4MultimodalEmbedder
 
-    vision_cfg = vision_cfg if vision_cfg is not None else _make_vision_config()
-    text_cfg = text_cfg if text_cfg is not None else _make_text_config()
+    vision_cfg = vision_cfg if vision_cfg is not None else make_vision_config()
+    text_cfg = text_cfg if text_cfg is not None else make_text_config()
     return Gemma4MultimodalEmbedder(vision_cfg, text_cfg).eval()
 
 
@@ -118,8 +57,8 @@ class TestQuantGemma4MultimodalEmbedder(unittest.TestCase):
     def setUp(self):
         """Create deterministic inputs."""
         torch.manual_seed(2026)
-        self.vision_cfg = _make_vision_config()
-        self.text_cfg = _make_text_config()
+        self.vision_cfg = make_vision_config()
+        self.text_cfg = make_text_config()
         self.batch_size = 1
         self.seq_len = 16
         self.multimodal_hidden_size = self.vision_cfg.hidden_size
@@ -161,7 +100,7 @@ class TestQuantGemma4MultimodalEmbedder(unittest.TestCase):
         inputs = self._sample_inputs()
         for hidden_size in (self.text_hidden_size, 1536, 2560):
             with self.subTest(hidden_size=hidden_size):
-                text_cfg = _make_text_config(hidden_size=hidden_size)
+                text_cfg = make_text_config(hidden_size=hidden_size)
                 fp_module = _make_multimodal_embedder(self.vision_cfg, text_cfg)
                 q_module = QuantGemma4MultimodalEmbedder(fp_module).eval()
                 with torch.no_grad():

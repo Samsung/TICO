@@ -24,6 +24,8 @@ from tico.quantization.config.ptq import PTQConfig
 from tico.quantization.wrapq.mode import Mode
 from tico.quantization.wrapq.wrappers.ptq_wrapper import PTQWrapper
 
+from test.support.quantization.gemma4 import make_text_config
+
 _SKIP_MSG = "required transformers Gemma4 modules are not installed"
 
 
@@ -38,46 +40,11 @@ def _has_gemma4() -> bool:
     return True
 
 
-def _make_text_config():
-    """Create a tiny Gemma4 text config for synthetic smoke tests."""
-    from transformers.models.gemma4.configuration_gemma4 import Gemma4TextConfig
-
-    cfg = Gemma4TextConfig.from_dict(
-        dict(
-            vocab_size=256,
-            hidden_size=64,
-            intermediate_size=128,
-            num_hidden_layers=1,
-            num_attention_heads=2,
-            num_key_value_heads=2,
-            num_global_key_value_heads=2,
-            head_dim=32,
-            global_head_dim=32,
-            max_position_embeddings=128,
-            layer_types=["full_attention"],
-            rope_parameters={
-                "full_attention": {"rope_type": "default", "rope_theta": 10000.0}
-            },
-            attention_bias=False,
-            attention_dropout=0.0,
-            use_cache=False,
-            enable_moe_block=False,
-            # Enable logit softcapping to exercise that code path.
-            final_logit_softcapping=30.0,
-        )
-    )
-    if not hasattr(cfg, "_attn_implementation"):
-        setattr(cfg, "_attn_implementation", "eager")
-    else:
-        cfg._attn_implementation = "eager"
-    return cfg
-
-
 def _make_gemma4_for_causal_lm():
     """Create a tiny Gemma4ForCausalLM for testing."""
     from transformers.models.gemma4.modeling_gemma4 import Gemma4ForCausalLM
 
-    config = _make_text_config()
+    config = make_text_config(final_logit_softcapping=30.0)
     return Gemma4ForCausalLM(config).eval()
 
 
