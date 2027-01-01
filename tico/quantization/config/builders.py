@@ -15,7 +15,7 @@
 import copy
 from typing import Any, Dict, Mapping, Optional, Tuple
 
-from tico.quantization.config.llama_attention import (
+from tico.quantization.config.execution_profile import (
     DEFAULT_EXECUTION_PROFILE,
     ExecutionProfile,
     normalize_execution_profile,

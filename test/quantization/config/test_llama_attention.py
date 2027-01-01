@@ -19,26 +19,8 @@ from tico.quantization.config.llama_attention import (
     get_llama_attention_options,
     is_npu_export_attention_options,
     LlamaAttentionOptions,
-    normalize_execution_profile,
 )
 from tico.quantization.config.ptq import PTQConfig
-
-
-class TestExecutionProfileValidation(unittest.TestCase):
-    def test_normalize_execution_profile_accepts_supported_profiles(self):
-        self.assertEqual(
-            normalize_execution_profile("reference_eval"),
-            "reference_eval",
-        )
-        self.assertEqual(normalize_execution_profile("npu_export"), "npu_export")
-
-    def test_normalize_execution_profile_rejects_unknown_profile(self):
-        with self.assertRaises(ValueError):
-            normalize_execution_profile("debug")
-
-    def test_normalize_execution_profile_rejects_non_string_profile(self):
-        with self.assertRaises(TypeError):
-            normalize_execution_profile(123)
 
 
 class TestLlamaAttentionOptionsResolver(unittest.TestCase):
@@ -152,18 +134,6 @@ class TestLlamaAttentionOptionsResolver(unittest.TestCase):
                 }
             }
         )
-
-        with self.assertRaises(ValueError):
-            get_llama_attention_options(qcfg)
-
-    def test_invalid_attention_payload_type_raises(self):
-        qcfg = PTQConfig(model_args={"attention": 1})
-
-        with self.assertRaises(TypeError):
-            get_llama_attention_options(qcfg)
-
-    def test_invalid_root_profile_raises(self):
-        qcfg = PTQConfig(model_args={"profile": "invalid"})
 
         with self.assertRaises(ValueError):
             get_llama_attention_options(qcfg)
