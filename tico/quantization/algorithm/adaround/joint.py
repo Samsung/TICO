@@ -24,13 +24,18 @@ from typing import Mapping, Sequence
 import torch
 from torch import nn
 
+from tico.quantization.algorithm.adaround._weight_utils import (
+    _broadcast_qparams,
+    _observer_attribute_names,
+    _replace_observer_attributes,
+)
 from tico.quantization.wrapq.control import (
     iter_quantization_sites,
     QuantizationSite,
     SiteRole,
 )
 from tico.quantization.wrapq.observers.affine_base import AffineObserverBase
-from tico.quantization.wrapq.observers.base import FrozenObserverState, ObserverBase
+from tico.quantization.wrapq.observers.base import FrozenObserverState
 
 _SUPPORTED_FAMILIES = frozenset({"regular_conv", "depthwise_conv"})
 
@@ -729,58 +734,3 @@ def _conv_family(module: nn.Conv2d) -> str:
     ):
         return "depthwise_conv"
     return "regular_conv"
-
-
-def _broadcast_qparams(
-    weight: torch.Tensor,
-    scale: torch.Tensor,
-    zero_point: torch.Tensor,
-    *,
-    channel_axis: int | None,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    if channel_axis is None:
-        return (
-            scale.to(device=weight.device, dtype=weight.dtype),
-            zero_point.to(device=weight.device, dtype=weight.dtype),
-        )
-    axis = channel_axis % weight.ndim
-    shape = [1] * weight.ndim
-    shape[axis] = -1
-    return (
-        scale.reshape(shape).to(device=weight.device, dtype=weight.dtype),
-        zero_point.reshape(shape).to(device=weight.device, dtype=weight.dtype),
-    )
-
-
-def _observer_attribute_names(
-    owner: nn.Module,
-    observer: ObserverBase,
-) -> tuple[str, ...]:
-    return tuple(name for name, child in owner._modules.items() if child is observer)
-
-
-def _replace_observer_attributes(
-    owner: nn.Module,
-    attribute_names: tuple[str, ...],
-    *,
-    expected: ObserverBase,
-    replacement: ObserverBase,
-    site_path: str,
-) -> None:
-    mismatched = tuple(
-        name for name in attribute_names if getattr(owner, name, None) is not expected
-    )
-    if mismatched:
-        raise RuntimeError(
-            f"Observer aliases {mismatched} for {site_path!r} no longer "
-            "reference the expected object."
-        )
-    replaced: list[str] = []
-    try:
-        for name in attribute_names:
-            setattr(owner, name, replacement)
-            replaced.append(name)
-    except Exception:
-        for name in replaced:
-            setattr(owner, name, expected)
-        raise
