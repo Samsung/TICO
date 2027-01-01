@@ -14,7 +14,6 @@
 
 from copy import deepcopy
 from difflib import ndiff
-from functools import reduce
 from logging import DEBUG
 from typing import Optional, TYPE_CHECKING
 
@@ -63,29 +62,12 @@ const_size_captured: Optional[int] = None
 
 
 def get_const_size(ep: torch.export.ExportedProgram) -> int:
-    """
-    Return const tensor's size in **byte**
-    """
-
-    def const_size(items):
-        const_sum = 0
-        for _, tensor in items:
-            if len(tensor.size()) == 0:
-                # scalar tensor
-                const_sum += tensor.dtype.itemsize
-            else:
-                const_sum += (
-                    reduce(lambda x, y: x * y, list(tensor.size()))
-                    * tensor.dtype.itemsize
-                )
-        return const_sum
-
-    constant_tensor_sum = 0
-
-    constant_tensor_sum += const_size(ep.state_dict.items())
-    constant_tensor_sum += const_size(ep.constants.items())
-
-    return constant_tensor_sum
+    """Return the total bytes of state tensors and lifted constants."""
+    return sum(
+        tensor.numel() * tensor.element_size()
+        for tensors in (ep.state_dict, ep.constants)
+        for tensor in tensors.values()
+    )
 
 
 @disable_when(LOG_LEVEL > LOGGER_THRESHOLD)
