@@ -24,7 +24,6 @@ from tico.circle._object import ObjectFactory
 from tico.circle.builder import CircleBuilder
 from tico.circle.document import CircleDocument
 from tico.circle.graph import as_indices, as_list, CircleGraph
-from tico.circle.passes.base import CirclePass, CirclePassContext, CirclePassResult
 from tico.circle.passes.optimization._utils import (
     AppendedObjectCheckpoint,
     constant_represents_real_zero,
@@ -697,7 +696,7 @@ class _UniformSplitVToSplitRule(_EquivalentRule):
         )
 
 
-class CanonicalizeEquivalentOpsPass(CirclePass):
+class CanonicalizeEquivalentOpsPass(CircleRulePass):
     """Replace equivalent Circle operators with a smaller canonical vocabulary."""
 
     def __init__(
@@ -712,9 +711,6 @@ class CanonicalizeEquivalentOpsPass(CirclePass):
     ) -> None:
         """Create equivalent-op rules with schema or test enum mappings."""
 
-        self.maximum_rewrites = int(maximum_rewrites)
-        if self.maximum_rewrites <= 0:
-            raise ValueError("maximum_rewrites must be positive.")
         self.codec = codec or TensorValueCodec()
         self.schema = OptimizationSchemaResolver(
             builtin_codes=builtin_codes,
@@ -722,27 +718,18 @@ class CanonicalizeEquivalentOpsPass(CirclePass):
             tensor_types=tensor_types,
             object_factory=object_factory,
         )
-        self.rules = (
-            _ExpandDimsToReshapeRule(self.schema, self.codec),
-            _SingleInputPackToReshapeRule(self.schema, self.codec),
-            _ZeroPadV2ToPadRule(self.schema, self.codec),
-            _UniformSplitVToSplitRule(self.schema, self.codec),
-            _SqueezeToReshapeRule(self.schema, self.codec),
-            _ViewOnlyStridedSliceToReshapeRule(self.schema, self.codec),
-            _ViewOnlyTransposeToReshapeRule(self.schema, self.codec),
+        super().__init__(
+            [
+                _ExpandDimsToReshapeRule(self.schema, self.codec),
+                _SingleInputPackToReshapeRule(self.schema, self.codec),
+                _ZeroPadV2ToPadRule(self.schema, self.codec),
+                _UniformSplitVToSplitRule(self.schema, self.codec),
+                _SqueezeToReshapeRule(self.schema, self.codec),
+                _ViewOnlyStridedSliceToReshapeRule(self.schema, self.codec),
+                _ViewOnlyTransposeToReshapeRule(self.schema, self.codec),
+            ],
+            maximum_rewrites=maximum_rewrites,
         )
-
-    def run(
-        self,
-        document: CircleDocument,
-        context: CirclePassContext,
-    ) -> CirclePassResult:
-        """Canonicalize all supported equivalent operators to a fixed point."""
-
-        return CircleRulePass(
-            self.rules,
-            maximum_rewrites=self.maximum_rewrites,
-        ).run(document, context)
 
 
 def _resolve_split_sizes(

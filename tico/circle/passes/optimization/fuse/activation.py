@@ -22,7 +22,6 @@ from tico.circle._object import ObjectFactory
 from tico.circle.document import CircleDocument
 from tico.circle.errors import CircleRewriteError
 from tico.circle.graph import as_indices, as_list
-from tico.circle.passes.base import CirclePass, CirclePassContext, CirclePassResult
 from tico.circle.passes.optimization._utils import (
     operator_builtin_code,
     operator_is_plain,
@@ -202,7 +201,7 @@ class _FuseActivationRule(CircleRewriteRule[_ActivationFusePlan]):
         )
 
 
-class FuseActivationFunctionPass(CirclePass):
+class FuseActivationFunctionPass(CircleRulePass):
     """Fold standalone RELU/RELU6 operators into fusable producer options.
 
     Fusing removes the producer's intermediate pre-activation tensor, so a
@@ -219,23 +218,11 @@ class FuseActivationFunctionPass(CirclePass):
     ) -> None:
         """Create the fuse rule with schema or test enum mappings."""
 
-        self.maximum_rewrites = int(maximum_rewrites)
-        if self.maximum_rewrites <= 0:
-            raise ValueError("maximum_rewrites must be positive.")
         self.schema = OptimizationSchemaResolver(
             builtin_codes=builtin_codes,
             object_factory=object_factory,
         )
-        self.rules = (_FuseActivationRule(self.schema),)
-
-    def run(
-        self,
-        document: CircleDocument,
-        context: CirclePassContext,
-    ) -> CirclePassResult:
-        """Fuse supported activation operators to a fixed point."""
-
-        return CircleRulePass(
-            self.rules,
-            maximum_rewrites=self.maximum_rewrites,
-        ).run(document, context)
+        super().__init__(
+            [_FuseActivationRule(self.schema)],
+            maximum_rewrites=maximum_rewrites,
+        )

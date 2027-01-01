@@ -22,7 +22,6 @@ import numpy as np
 from tico.circle._object import ObjectFactory
 from tico.circle.document import CircleDocument
 from tico.circle.graph import as_indices, as_list
-from tico.circle.passes.base import CirclePass, CirclePassContext, CirclePassResult
 from tico.circle.passes.optimization._utils import (
     constant_represents_real_zero,
     contract_is_fully_static,
@@ -528,7 +527,7 @@ class _RemoveSingleOutputSplitRule(_BypassRule):
         )
 
 
-class EliminateIdentityOpsPass(CirclePass):
+class EliminateIdentityOpsPass(CircleRulePass):
     """Remove operators that provably preserve the complete tensor contract."""
 
     def __init__(
@@ -542,32 +541,20 @@ class EliminateIdentityOpsPass(CirclePass):
     ) -> None:
         """Create no-op rules with schema or test enum mappings."""
 
-        self.maximum_rewrites = int(maximum_rewrites)
-        if self.maximum_rewrites <= 0:
-            raise ValueError("maximum_rewrites must be positive.")
         self.codec = codec or TensorValueCodec()
         self.schema = OptimizationSchemaResolver(
             builtin_codes=builtin_codes,
             activation_none=activation_none,
             object_factory=object_factory,
         )
-        self.rules = (
-            _RemoveAddZeroRule(self.schema, self.codec),
-            _RemoveMulOneRule(self.schema, self.codec),
-            _RemoveSameTypeCastRule(self.schema),
-            _RemoveFullRangeSliceRule(self.schema, self.codec),
-            _RemoveIdentityStridedSliceRule(self.schema, self.codec),
-            _RemoveSingleOutputSplitRule(self.schema, self.codec),
+        super().__init__(
+            [
+                _RemoveAddZeroRule(self.schema, self.codec),
+                _RemoveMulOneRule(self.schema, self.codec),
+                _RemoveSameTypeCastRule(self.schema),
+                _RemoveFullRangeSliceRule(self.schema, self.codec),
+                _RemoveIdentityStridedSliceRule(self.schema, self.codec),
+                _RemoveSingleOutputSplitRule(self.schema, self.codec),
+            ],
+            maximum_rewrites=maximum_rewrites,
         )
-
-    def run(
-        self,
-        document: CircleDocument,
-        context: CirclePassContext,
-    ) -> CirclePassResult:
-        """Remove supported no-op operators to a fixed point."""
-
-        return CircleRulePass(
-            self.rules,
-            maximum_rewrites=self.maximum_rewrites,
-        ).run(document, context)

@@ -117,19 +117,6 @@ def _remap_vector(
     return remapped, changes
 
 
-def _replace_tensor_index(
-    value: Any,
-    old_index: int,
-    new_index: int,
-) -> tuple[list[int], int]:
-    """Replace one tensor index in a vector and return the number of changes."""
-
-    return _replace_tensor_indices(
-        value,
-        {int(old_index): int(new_index)},
-    )
-
-
 def _replace_tensor_indices(
     value: Any,
     mapping: dict[int, int],
@@ -216,7 +203,6 @@ def replace_tensor_uses_many(
             )
         mapping[old_index] = new_index
 
-    mapping = {old: new for old, new in mapping.items() if old != new}
     if not mapping:
         return RewriteStats()
 

@@ -21,7 +21,6 @@ from tico.circle._object import ObjectFactory
 from tico.circle.document import CircleDocument
 from tico.circle.errors import CircleRewriteError
 from tico.circle.graph import as_indices, as_list
-from tico.circle.passes.base import CirclePass, CirclePassContext, CirclePassResult
 from tico.circle.passes.optimization._utils import (
     operator_builtin_code,
     operator_is_plain,
@@ -172,7 +171,7 @@ class _FuseOutputRequantizeRule(CircleRewriteRule[_RequantizeFoldPlan]):
         )
 
 
-class FuseOutputRequantizePass(CirclePass):
+class FuseOutputRequantizePass(CircleRulePass):
     """Fold trailing per-tensor QUANTIZE operators into requantizing producers."""
 
     def __init__(
@@ -184,23 +183,11 @@ class FuseOutputRequantizePass(CirclePass):
     ) -> None:
         """Create the fold rule with schema or test enum mappings."""
 
-        self.maximum_rewrites = int(maximum_rewrites)
-        if self.maximum_rewrites <= 0:
-            raise ValueError("maximum_rewrites must be positive.")
         self.schema = OptimizationSchemaResolver(
             builtin_codes=builtin_codes,
             object_factory=object_factory,
         )
-        self.rules = (_FuseOutputRequantizeRule(self.schema),)
-
-    def run(
-        self,
-        document: CircleDocument,
-        context: CirclePassContext,
-    ) -> CirclePassResult:
-        """Fold supported QUANTIZE operators to a fixed point."""
-
-        return CircleRulePass(
-            self.rules,
-            maximum_rewrites=self.maximum_rewrites,
-        ).run(document, context)
+        super().__init__(
+            [_FuseOutputRequantizeRule(self.schema)],
+            maximum_rewrites=maximum_rewrites,
+        )
