@@ -145,6 +145,70 @@ class CastMixedTypeArgsTest(unittest.TestCase):
         self.assertFalse(cast.call(ep).modified)
         torch.testing.assert_close(ep.module()(*args), model(*args), atol=0, rtol=0)
 
+    def test_equal_integer_true_division_casts_only_div_inputs(self):
+        class Divide(torch.nn.Module):
+            def forward(self, x, y, z):
+                return x / y, x + y, z / z
+
+        args = (
+            torch.tensor([[-3], [3]], dtype=torch.int32),
+            torch.tensor([2, -4], dtype=torch.int32),
+            torch.tensor([1.0, 2.0]),
+        )
+        model = Divide().eval()
+        ep = torch.export.export(model, args)
+        x, y, z = (n for n in ep.graph.nodes if n.op == "placeholder")
+        cast = CastMixedTypeArgs()
+        self.assertTrue(cast.call(ep).modified)
+        ep.validate()
+        output = next(n for n in ep.graph.nodes if n.op == "output")
+        quotient, total, floating = output.args[0]
+        self.assertEqual(quotient.target, torch.ops.aten.div.Tensor)
+        for operand, source in zip(quotient.args, (x, y)):
+            self.assertEqual(operand.target, torch.ops.aten._to_copy.default)
+            self.assertIs(operand.args[0], source)
+            self.assertEqual(operand.meta["val"].dtype, quotient.meta["val"].dtype)
+        self.assertEqual(quotient.meta["val"].shape, (2, 2))
+        self.assertEqual(total.args, (x, y))
+        self.assertEqual(floating.args, (z, z))
+        self.assertFalse(cast.call(ep).modified)
+        torch.testing.assert_close(ep.module()(*args), model(*args), atol=0, rtol=0)
+
+    def test_integer_division_literals(self):
+        class Divide(torch.nn.Module):
+            def forward(self, x):
+                return x / 2, torch.div(2, x)
+
+        x = torch.tensor([-3, 3], dtype=torch.int64)
+        model = Divide().eval()
+        ep = torch.export.export(model, (x,))
+        strict = CastMixedTypeArgs()
+        self.assertTrue(strict.call(ep).modified)
+        self.assertFalse(strict.call(ep).modified)
+        ep.validate()
+        output = next(n for n in ep.graph.nodes if n.op == "output")
+        left, right = output.args[0]
+        self.assertEqual((left.args[1], right.args[0]), (2, 2))
+        relaxed = CastMixedTypeArgs(preserve_ep_invariant=False)
+        self.assertTrue(relaxed.call(ep).modified)
+        self.assertFalse(relaxed.call(ep).modified)
+        for literal in (left.args[1], right.args[0]):
+            self.assertEqual(literal.shape, ())
+            self.assertEqual(literal.dtype, torch.get_default_dtype())
+        actual = torch.fx.Interpreter(ep.graph_module).run(x)
+        torch.testing.assert_close(actual, model(x), atol=0, rtol=0)
+
+    def test_true_division_rejects_integral_result_metadata(self):
+        class Divide(torch.nn.Module):
+            def forward(self, x):
+                return x / 2
+
+        ep = torch.export.export(Divide(), (torch.tensor([1, 3]),))
+        div = next(n for n in ep.graph.nodes if n.target == torch.ops.aten.div.Tensor)
+        div.meta["val"] = div.meta["val"].to(torch.int64)
+        with self.assertRaisesRegex(RuntimeError, "True division.*dtype"):
+            CastMixedTypeArgs().call(ep)
+
     def test_mixed_integer_true_division(self):
         class Divide(torch.nn.Module):
             def forward(self, x, y):

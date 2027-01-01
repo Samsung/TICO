@@ -284,6 +284,11 @@ shape is not a valid size argument.
 needed before either reusing it for equal shapes or expanding it to the destination
 shape. The cast does not change other users of the source tensor.
 
+`CastMixedTypeArgs` casts integer operands to the true division result dtype
+before Circle `DIV`, even when both inputs have the same dtype. This preserves
+fractional quotients and leaves other uses of the integer inputs unchanged.
+An integral result dtype for true division is rejected during legalization.
+
 `ConvertToReLU6` preserves the exported result dtype when replacing HardTanh,
 Clamp, or two nested Clamps with the equivalent `[0, 6]` activation. Scalar Clamp
 promotion is made explicit with a cast before ReLU6, including boolean-to-integer
