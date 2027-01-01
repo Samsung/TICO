@@ -26,6 +26,7 @@ import json
 import os
 import sys
 import unittest
+from pathlib import Path
 
 _NATIVE_DURATIONS = hasattr(unittest.TestResult, "addDuration")
 
@@ -127,20 +128,40 @@ def _fixture_groups(suite):
     return groups
 
 
-def partition_suite(suite, count):
-    """Greedily balance class/module groups by count; never reload tests by ID.
+def _load_durations() -> tuple[int, dict[str, int]]:
+    # All workers must use the same snapshot, even when running from another cwd.
+    path = Path(__file__).with_name("unittest_durations.json")
+    with path.open(encoding="utf-8") as stream:
+        snapshot = json.load(stream)
+    default_ms = snapshot["default_ms"]
+    tests_ms = snapshot["tests_ms"]
+    if not isinstance(tests_ms, dict) or any(
+        type(ms) is not int or ms <= 0 for ms in (default_ms, *tests_ms.values())
+    ):
+        raise ValueError(f"{path}: expected positive integer durations in milliseconds")
+    return default_ms, tests_ms
 
-    Largest groups go first, ties follow discovery order. The least populated
+
+def partition_suite(suite, count):
+    """Greedily balance fixture groups by estimated duration.
+
+    Longest groups go first, ties follow discovery order. The least loaded
     shard wins, breaking ties by index. Retain original stream order and all
     duplicate occurrences, including fixture transitions in interleaved suites.
     """
     groups = _fixture_groups(suite)
+    default_ms, tests_ms = _load_durations()
+    # IDs are opaque lookup keys. Count every occurrence, including duplicates.
+    weights = [
+        sum(tests_ms.get(test.id(), default_ms) for test in group) for group in groups
+    ]
     loads = [0] * count
     assignments = {}
-    for index in sorted(range(len(groups)), key=lambda index: -len(groups[index])):
+    for index in sorted(range(len(groups)), key=weights.__getitem__, reverse=True):
         shard = min(range(count), key=lambda shard: loads[shard])
         assignments[index] = shard
-        loads[shard] += len(groups[index])
+        loads[shard] += weights[index]
+    print(f"Shard plan (estimated ms): {loads}", file=sys.stderr)
     partitions = [unittest.TestSuite() for _ in range(count)]
     for index, group in enumerate(groups):
         partitions[assignments[index]].addTests(group)

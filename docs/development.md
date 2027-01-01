@@ -237,18 +237,25 @@ The allocation unit is a `TestCase` class. Modules defining `setUpModule` or
 `tearDownModule` stay together to preserve module fixtures. If a `load_tests` hook
 interleaves classes or fixture-bearing modules (for example, A, B, A), overlapping
 occurrence spans stay together, including intervening groups, so filtering cannot
-merge separate fixture lifecycles. Groups are assigned from largest to smallest by discovered test count to the shard with the fewest assigned
-tests. Ties use discovery order and then shard index. Each shard retains the original
-discovery order. New tests participate automatically, including quantization tests;
-there is no maintained directory list, randomized hash, or timing weight. Reproduce an
-assignment with the same revision, dependencies, selection, environment flags, and
-shard count. Adding tests or changing the configuration can move existing groups.
+merge separate fixture lifecycles.
 
-Shard diagnostics report the selected count, allocation counts, collection time, and
-suite elapsed time including class/module fixtures. An empty partition of a nonempty
-suite is reported explicitly and succeeds. An empty keyword selection is reported
-separately. An unexpectedly empty full selection or a discovery/import error fails
-before partitioning, including in inventory mode.
+The runner sums the estimated durations of all occurrences in each group using the
+[checked-in snapshot](../infra/scripts/unittest_durations.json). It assigns the
+longest group first to the shard with the lowest estimated total. Ties use discovery
+order for groups and the lowest index for shards. Each shard executes its groups in
+discovery order. New or renamed tests each receive the same default duration, so a
+selection with no measured IDs uses the original count-based allocation.
+
+To reproduce an assignment, use the same revision, dependencies, selection,
+environment flags, and shard count. Listing and execution use the same snapshot.
+Adding tests or changing the snapshot can move existing groups.
+
+Shard diagnostics report the selected count, estimated milliseconds and test counts
+per shard, collection time, and suite elapsed time including class/module fixtures.
+An empty partition of a nonempty suite is reported explicitly and succeeds. The
+runner reports an empty keyword selection separately. An unexpectedly empty full
+selection or a discovery/import error fails before partitioning, including in
+inventory mode.
 
 ### Inspect assignments and reproduce a shard
 
@@ -623,10 +630,22 @@ artifact. Neither benchmark is part of the current PR matrix.
 Use the shard logs and distinct `full-test-shard-<index>` artifacts to compare assigned
 counts and complete suite elapsed times. Individual `--durations` values exclude
 class/module fixtures, so use suite or test-step elapsed time to identify the slowest
-shard. Equal test counts do not imply equal execution time. If repeated comparable
-runs show imbalance, a follow-up can use a reviewed, fixed duration input shared by
-all shards, with deterministic assignment for tests missing from that input. Do not
-update allocation inputs independently during a workflow run.
+shard. Compare the estimated loads with actual suite times across several runs.
+
+If the same groups repeatedly cause imbalance, refresh the snapshot in a reviewed
+commit. All shards read it from the checkout. A missing or invalid snapshot fails
+sharded runs. Never update it from live timings during a run.
+
+1. Collect the slowest tests from all four shards of comparable successful PR runs
+   using the existing `--durations 10` reports. Keep full IDs exactly as printed.
+2. For IDs in the current inventory observed in at least three runs, set
+   `tests_ms` to the median observed duration per ID, rounded to whole milliseconds.
+3. For each run, subtract the estimates for measured occurrences from the total
+   suite time across shards and divide by the remaining test count. Set
+   `default_ms` to the rounded median of those per-run estimates. All durations
+   must be positive integers.
+4. [Check the inventory](#inspect-assignments-and-reproduce-a-shard) and compare
+   the slowest shard across runs before and after the update.
 
 For an actual GitHub Actions comparison, record the revision, Torch/Python versions,
 runner type, cache conditions, and these timestamps or durations from the run's job

@@ -42,7 +42,8 @@ class UnittestShardingTest(unittest.TestCase):
         (self.project / "test").mkdir()
         self.write("test/__init__.py", "")
         (self.project / "infra/scripts").mkdir(parents=True)
-        shutil.copy2(_SCRIPTS / "unittest_run.py", self.project / "infra/scripts")
+        for name in ("unittest_run.py", "unittest_durations.json"):
+            shutil.copy2(_SCRIPTS / name, self.project / "infra/scripts")
         self.env = os.environ.copy()
         for name in ("RUN_INTERNAL_TESTS", "CCEX_TEST_MODEL", "CCEX_RUNTIME"):
             self.env.pop(name, None)
@@ -59,7 +60,7 @@ class UnittestShardingTest(unittest.TestCase):
         return subprocess.run(
             [
                 sys.executable,
-                str(_SCRIPTS / "unittest_run.py"),
+                str(self.project / "infra/scripts/unittest_run.py"),
                 "discover",
                 "-s",
                 "test",
@@ -193,6 +194,46 @@ class UnittestShardingTest(unittest.TestCase):
             for index in range(4)
         ]
         self.assertEqual(after, sum((Counter(p) for p in partitions), Counter()))
+
+    def test_durations_balance_whole_groups_and_count_duplicate_ids(self):
+        self.simple_suite()
+        self.fixture_suite(module_fixtures=False)
+        whole = self.inventory()
+        first = [key for key in whole if ".First." in key]
+        repeated = "test_generated.generated.alpha.test.first.with.dots"
+        self.assertEqual(whole.count(repeated), 2)
+        self.assertEqual(len(first), 2)
+        # First costs 20 ms, Second costs 4 ms. The interleaved generated
+        # group costs 2 * 5 + 3 * 2 = 16 ms and must stay together.
+        self.write(
+            "infra/scripts/unittest_durations.json",
+            json.dumps(
+                {"default_ms": 2, "tests_ms": {first[0]: 18, repeated: 5, "stale": 99}}
+            ),
+        )
+        expected = [first, [key for key in whole if key not in first]]
+        for index, ids in enumerate(expected):
+            options = ("--shard-index", str(index), "--shard-count", "2")
+            result = self.command("--list-tests", *options)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(result.stdout), ids)
+            self.assertIn("Shard plan (estimated ms): [20, 20]", result.stderr)
+            result = self.worker(*options)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(self.events()[0][0], ("First", "Second")[index])
+
+    def test_invalid_duration_snapshot_fails_only_sharded_runs(self):
+        self.simple_suite()
+        for default, measured in ((0, 1), (1, -1), (1, True), (1, 1.5)):
+            with self.subTest(default=default, measured=measured):
+                self.write(
+                    "infra/scripts/unittest_durations.json",
+                    json.dumps({"default_ms": default, "tests_ms": {"x": measured}}),
+                )
+                result = self.worker("--shard-index", "0", "--shard-count", "2")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("positive integer durations", result.stderr)
+        self.assertEqual(len(self.inventory()), 5)
 
     def fixture_suite(self, module_fixtures):
         self.write(

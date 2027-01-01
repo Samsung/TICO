@@ -329,8 +329,9 @@ The PR Full suite runs as four partitions of the normal discovery result. Each t
 occurrence belongs to one shard; skips and the explicit model/internal opt-in
 boundaries remain part of the existing selection contract. Classes stay together,
 and modules with module fixtures stay together. Original order is preserved within
-each partition. Allocation uses discovered test counts, so it includes new tests
-automatically without assuming that generated IDs are importable names.
+each partition. Allocation balances estimated group durations using a shared
+snapshot keyed by full test ID. New tests receive a fixed default duration and
+participate automatically.
 
 Use [Parallel test shards](development.md#parallel-test-shards) for the interface,
 fixture grouping, empty-shard behavior, and supported options. Use
