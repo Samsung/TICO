@@ -14,7 +14,6 @@
 
 """Smoke tests for QuantGemma4ForCausalLM wrapper."""
 
-import copy
 import unittest
 from unittest import mock
 
@@ -95,7 +94,6 @@ class TestQuantGemma4ForCausalLMSmoke(unittest.TestCase):
         """Create deterministic tiny Gemma4ForCausalLM modules."""
         torch.manual_seed(2026)
         self.fp_model = _make_gemma4_for_causal_lm()
-        self.fp_ref = copy.deepcopy(self.fp_model).eval()
         self.config = self.fp_model.config
         self.seq_len = 8
         self.batch_size = 1
@@ -108,17 +106,6 @@ class TestQuantGemma4ForCausalLMSmoke(unittest.TestCase):
                 0, self.config.vocab_size, (self.batch_size, self.seq_len)
             ),
         }
-
-    def test_prepare_returns_correct_wrapper(self):
-        """prepare() should return a PTQWrapper wrapping QuantGemma4ForCausalLM."""
-
-        from tico.quantization.wrapq.wrappers.gemma4.quant_for_causal_lm import (
-            QuantGemma4ForCausalLM,
-        )
-
-        qmodel = prepare(self.fp_model, self.qcfg)
-        self.assertIsInstance(qmodel, PTQWrapper)
-        self.assertIsInstance(qmodel.wrapped, QuantGemma4ForCausalLM)
 
     def test_logits_to_keep(self):
         """logits_to_keep=1 should produce logits only for the last position."""
@@ -138,36 +125,20 @@ class TestQuantGemma4ForCausalLMSmoke(unittest.TestCase):
             (self.batch_size, 1, self.config.vocab_size),
         )
 
-    def test_logit_softcapping_applied(self):
-        """When final_logit_softcapping is set, logits should be bounded."""
-        qmodel = prepare(self.fp_model, self.qcfg).eval()
-        sample = self._text_only_sample()
-
-        with torch.no_grad():
-            for _ in range(3):
-                qmodel(**sample)
-
-        quantized = convert(qmodel)
-        with torch.no_grad():
-            out = quantized(**sample)
-
-        softcap = self.config.final_logit_softcapping
-        if softcap is not None:
-            self.assertTrue(out.logits.abs().max().item() <= softcap + 1e-5)
-
     def test_text_only_ptq_flow_preserves_logits_contract(self):
-        """Public inference PTQ preserves wrapper, lifecycle, shape and finite logits."""
+        """PTQ preserves wrapper type, lifecycle, logits shape and softcap."""
         from tico.quantization.wrapq.wrappers.gemma4.quant_for_causal_lm import (
             QuantGemma4ForCausalLM,
         )
 
-        qmodel = prepare(self.fp_model, self.qcfg).eval()
+        qmodel = prepare(self.fp_model, self.qcfg)
         self.assertIsInstance(qmodel, PTQWrapper, "prepare must return a PTQWrapper")
         self.assertIsInstance(
             qmodel.wrapped,
             QuantGemma4ForCausalLM,
             "prepare must dispatch to the model-family wrapper",
         )
+        qmodel.eval()
         self.assertIs(qmodel._mode, Mode.CALIB, "prepare must enable calibration")
         self.assertFalse(qmodel.training, "calibration must use inference mode")
 
@@ -192,6 +163,9 @@ class TestQuantGemma4ForCausalLMSmoke(unittest.TestCase):
             torch.isfinite(out.logits).all(),
             "PTQ logits must contain only finite values",
         )
+        softcap = self.config.final_logit_softcapping
+        self.assertIsNotNone(softcap)
+        self.assertLessEqual(out.logits.abs().max().item(), softcap + 1e-5)
 
     def test_observers_calibrated(self):
         """After convert, the softcapping and logits observers should have qparams."""
@@ -224,7 +198,6 @@ class TestQuantGemma4ForCausalLMGeneration(unittest.TestCase):
         """Create deterministic tiny Gemma4ForCausalLM modules."""
         torch.manual_seed(2026)
         self.fp_model = _make_gemma4_for_causal_lm()
-        self.fp_ref = copy.deepcopy(self.fp_model).eval()
         self.config = self.fp_model.config
         self.seq_len = 4
         self.batch_size = 1
@@ -247,24 +220,6 @@ class TestQuantGemma4ForCausalLMGeneration(unittest.TestCase):
                 qmodel(**sample)
         return convert(qmodel)
 
-    # --- End-to-end generation ---------------------------------------------
-
-    def test_generate_returns_tensor(self):
-        """generate() should return a tensor of token ids."""
-        quantized = self._make_quantized()
-        sample = self._text_only_sample()
-
-        with torch.no_grad():
-            out = quantized.generate(
-                **sample,
-                max_new_tokens=1,
-                do_sample=False,
-            )
-
-        self.assertIsInstance(out, torch.Tensor)
-        # Output should be at least as long as the input.
-        self.assertGreaterEqual(out.shape[1], sample["input_ids"].shape[1])
-
     def test_generate_extends_sequence(self):
         """generate(max_new_tokens=N) should add exactly N new tokens."""
         quantized = self._make_quantized()
@@ -278,7 +233,8 @@ class TestQuantGemma4ForCausalLMGeneration(unittest.TestCase):
                 do_sample=False,
             )
 
-        self.assertEqual(out.shape[1], self.seq_len + max_new)
+        self.assertIsInstance(out, torch.Tensor)
+        self.assertEqual(out.shape, (self.batch_size, self.seq_len + max_new))
 
 
 @unittest.skipUnless(_has_gemma4(), _SKIP_MSG)

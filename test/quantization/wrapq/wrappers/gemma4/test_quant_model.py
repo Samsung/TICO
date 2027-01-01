@@ -14,7 +14,6 @@
 
 """Smoke tests for QuantGemma4Model wrapper and _get_placeholder_mask helper."""
 
-import copy
 import unittest
 
 import torch
@@ -299,7 +298,6 @@ class TestQuantGemma4ModelSmoke(unittest.TestCase):
         """Create deterministic tiny Gemma4Model modules."""
         torch.manual_seed(2026)
         self.fp_model = _make_gemma4_model()
-        self.fp_ref = copy.deepcopy(self.fp_model).eval()
         self.config = self.fp_model.config
         self.text_config = self.config.get_text_config()
         self.seq_len = 8
@@ -368,7 +366,6 @@ class TestQuantGemma4ModelSmoke(unittest.TestCase):
         """Image placeholder tokens should be replaced with pad_token_id before embedding."""
         qmodel = prepare(self.fp_model, self.qcfg).eval()
         sample = self._text_with_image_sample()
-        input_ids = sample["input_ids"]
 
         # Calibrate and convert
         with torch.no_grad():
