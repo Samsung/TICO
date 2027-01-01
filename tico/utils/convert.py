@@ -103,85 +103,47 @@ from tico.utils.utils import has_quantization_ops, SuppressWarning
 # ordinary Circle document saves retain their existing layout budgets.
 _FILE_OUTPUT_INLINE_BUDGET = 64 << 20
 
+# PyTorch 2.5 uses _preserve_ops instead of a decomposition table.
+_DECOMP_TABLE_VERSION_PREFIXES = tuple(f"2.{minor}" for minor in range(6, 18))
+
 
 @trace_const_diff_on_func
 @trace_graph_diff_on_func
 def traced_run_decompositions(exported_program: ExportedProgram):
-    """
-    Let's preserve convolution operators.
-    `run_decompositions()` converts all Conv-related Ops to generic `aten.convolution`.
-    But, we should re-convert them to specific circle ops such as CircleConv2D, TransposeConv, etc.
-    Therefore, we do not decompose Conv-related Ops and convert them directly to circle ops.
-    """
-
-    def run_decompositions_v25(ep: ExportedProgram):
-        _preserve_ops = (
-            torch.ops.aten.conv2d.default,
-            torch.ops.aten.conv2d.padding,
-            torch.ops.aten.conv1d.default,
-            torch.ops.aten.conv1d.padding,
-            torch.ops.aten.conv3d.default,
-            torch.ops.aten.conv3d.padding,
-            torch.ops.aten.conv_transpose2d.input,
-            torch.ops.aten.elu.default,
-            torch.ops.aten.instance_norm.default,
-            torch.ops.aten._safe_softmax.default,
-            torch.ops.aten.relu6.default,  # Do not decompose to hardtanh
-            torch.ops.aten.prelu.default,
-            torch.ops.aten.linear.default,
-            torch.ops.aten.upsample_nearest2d.vec,
-            torch.ops.aten.rms_norm.default,
-        )
-        ep = ep.run_decompositions(_preserve_ops=_preserve_ops)
-
-        return ep
-
-    def run_decompositions(ep: ExportedProgram):
-        _decomp_table = torch.export.default_decompositions()  # type: ignore[attr-defined]
-        _preserve_ops = (
-            torch.ops.aten.conv2d.default,
-            torch.ops.aten.conv2d.padding,
-            torch.ops.aten.conv1d.default,
-            torch.ops.aten.conv1d.padding,
-            torch.ops.aten.conv3d.default,
-            torch.ops.aten.conv3d.padding,
-            torch.ops.aten.conv_transpose2d.input,
-            torch.ops.aten.elu.default,
-            torch.ops.aten.instance_norm.default,
-            torch.ops.aten._safe_softmax.default,
-            torch.ops.aten.relu6.default,  # Do not decompose to hardtanh
-            torch.ops.aten.prelu.default,
-            torch.ops.aten.linear.default,
-            torch.ops.aten.upsample_nearest2d.vec,
-            torch.ops.aten.rms_norm.default,
-        )
-        for op in _preserve_ops:
-            if op in _decomp_table:
-                del _decomp_table[op]
-
-        with SuppressWarning(FutureWarning, ".*LeafSpec"):
-            ep = ep.run_decompositions(decomp_table=_decomp_table)
-        return ep
-
-    if torch.__version__.startswith("2.5"):
-        return run_decompositions_v25(exported_program)
-    elif (
-        torch.__version__.startswith("2.6")
-        or torch.__version__.startswith("2.7")
-        or torch.__version__.startswith("2.8")
-        or torch.__version__.startswith("2.9")
-        or torch.__version__.startswith("2.10")
-        or torch.__version__.startswith("2.11")
-        or torch.__version__.startswith("2.12")
-        or torch.__version__.startswith("2.13")
-        or torch.__version__.startswith("2.14")
-        or torch.__version__.startswith("2.15")
-        or torch.__version__.startswith("2.16")
-        or torch.__version__.startswith("2.17")
+    """Keep operators with dedicated TICO legalization or serialization paths."""
+    use_preserve_ops = torch.__version__.startswith("2.5")
+    if not use_preserve_ops and not torch.__version__.startswith(
+        _DECOMP_TABLE_VERSION_PREFIXES
     ):
-        return run_decompositions(exported_program)
-    else:
         raise RuntimeError(f"Unsupported PyTorch version: {torch.__version__}")
+
+    preserve_ops = (
+        torch.ops.aten.conv2d.default,
+        torch.ops.aten.conv2d.padding,
+        torch.ops.aten.conv1d.default,
+        torch.ops.aten.conv1d.padding,
+        torch.ops.aten.conv3d.default,
+        torch.ops.aten.conv3d.padding,
+        torch.ops.aten.conv_transpose2d.input,
+        torch.ops.aten.elu.default,
+        torch.ops.aten.instance_norm.default,
+        torch.ops.aten._safe_softmax.default,
+        torch.ops.aten.relu6.default,  # Do not decompose to hardtanh
+        torch.ops.aten.prelu.default,
+        torch.ops.aten.linear.default,
+        torch.ops.aten.upsample_nearest2d.vec,
+        torch.ops.aten.rms_norm.default,
+    )
+    if use_preserve_ops:
+        return exported_program.run_decompositions(_preserve_ops=preserve_ops)
+
+    decomp_table = torch.export.default_decompositions()  # type: ignore[attr-defined]
+    for op in preserve_ops:
+        if op in decomp_table:
+            del decomp_table[op]
+
+    with SuppressWarning(FutureWarning, ".*LeafSpec"):
+        return exported_program.run_decompositions(decomp_table=decomp_table)
 
 
 def check_unsupported_target(exported_program: ExportedProgram):
@@ -408,6 +370,23 @@ def convert_exported_module_to_circle(
     return circle_program
 
 
+def _export_module(
+    mod: torch.nn.Module,
+    args: Tuple[Any, ...],
+    kwargs: Optional[Dict[str, Any]],
+    dynamic_shapes: Optional[dict],
+    strict: bool,
+) -> ExportedProgram:
+    if hasattr(mod, "training") and mod.training:
+        logger = logging.getLogger(__name__)
+        logger.fatal(
+            "Your model is in TRAINING MODE. PLEASE CHECK IF YOU FORGOT `model.eval()`."
+        )
+
+    with torch.no_grad():
+        return export(mod, args, kwargs, dynamic_shapes=dynamic_shapes, strict=strict)
+
+
 def convert(
     mod: torch.nn.Module,
     args: Tuple[Any, ...],
@@ -416,16 +395,7 @@ def convert(
     strict: bool = True,
     config: CompileConfigBase = get_default_config(),
 ) -> CircleModel:
-    if hasattr(mod, "training") and mod.training:
-        logger = logging.getLogger(__name__)
-        logger.fatal(
-            "Your model is in TRAINING MODE. PLEASE CHECK IF YOU FORGOT `model.eval()`."
-        )
-
-    with torch.no_grad():
-        exported_program = export(
-            mod, args, kwargs, dynamic_shapes=dynamic_shapes, strict=strict
-        )
+    exported_program = _export_module(mod, args, kwargs, dynamic_shapes, strict)
 
     with SuppressWarning(FutureWarning, ".*LeafSpec"):
         circle_binary = convert_exported_module_to_circle(
@@ -448,9 +418,7 @@ def convert_from_pt2(
     pt2_path: str | os.PathLike, config: CompileConfigBase = get_default_config()
 ) -> CircleModel:
     exported_program = torch.export.load(pt2_path)
-    circle_binary = convert_exported_module_to_circle(exported_program, config=config)
-
-    return CircleModel(circle_binary)
+    return convert_from_exported_program(exported_program, config=config)
 
 
 def convert_to_file(
@@ -468,16 +436,7 @@ def convert_to_file(
     :func:`convert`. The output is saved atomically after successful conversion.
     Source tensors and conversion/pass intermediates still require memory.
     """
-    if hasattr(mod, "training") and mod.training:
-        logger = logging.getLogger(__name__)
-        logger.fatal(
-            "Your model is in TRAINING MODE. PLEASE CHECK IF YOU FORGOT `model.eval()`."
-        )
-
-    with torch.no_grad():
-        exported_program = export(
-            mod, args, kwargs, dynamic_shapes=dynamic_shapes, strict=strict
-        )
+    exported_program = _export_module(mod, args, kwargs, dynamic_shapes, strict)
     with SuppressWarning(FutureWarning, ".*LeafSpec"):
         convert_from_exported_program_to_file(exported_program, output_path, config)
 
